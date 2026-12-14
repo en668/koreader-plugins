@@ -29,10 +29,10 @@
     {
       "name": "booksearch",
       "fullname": "著者・題名で本を探す",
-      "version": "1.10.0",
+      "version": "1.11.0",
       "zip_url": "booksearch.koplugin.zip",
-      "sha256": "c273c64c371dab58659207d26524b874ec492b1f6776f6ed686f2cc29c92ea1f",
-      "notes": "著書一覧の並び順を切り替えボタン方式に変更（名前順／自由／更新順、著者ごとに記憶、手動順は消えない）"
+      "sha256": "91fba9c97f957cb88c7ec7ead82253c8542f83a2ff8fc70933de1920bd84dd27",
+      "notes": "著者一覧に並び順切り替え（名前順／履歴順／冊数順）を追加。履歴順は最後に著書一覧を開いた著者が先頭"
     },
     {
       "name": "pluginupdater",
