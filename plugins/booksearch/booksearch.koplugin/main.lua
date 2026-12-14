@@ -119,6 +119,10 @@ local BookSearch = WidgetContainer:extend{
 -- ページ切替だけは重なりを深くしないため同一Menu内の差し替えとし、
 -- 従来どおり defer する (その分、ページ切替時のみ点滅しうる)。
 -- TouchMenuや検索ダイアログが閉じる処理と重なる表示も defer する。
+-- 起動時の著者一覧表示は、ファイルブラウザと読書画面で
+-- 複数回initされても1回の起動で1度だけにするための共有状態。
+local startup_authors_state = { scheduled = false, done = false }
+
 local function defer(fn)
     if UIManager.nextTick then
         local ok = pcall(UIManager.nextTick, UIManager, fn)
@@ -317,6 +321,14 @@ function BookSearch:init()
             logger.warn("BookSearch: registerToMainMenu failed", err)
         end
     end
+    -- 起動時の著者一覧表示 (設定オンの場合のみ、少し遅らせて出す)
+    local ok_startup, err_startup = pcall(function()
+        self:scheduleStartupAuthors()
+    end)
+    if not ok_startup then
+        logger.warn("BookSearch: scheduleStartupAuthors failed",
+            err_startup)
+    end
 end
 
 function BookSearch:addToMainMenu(menu_items)
@@ -372,6 +384,16 @@ function BookSearch:addToMainMenu(menu_items)
                         callback = function() self:setOpenNextMode("auto") end,
                     },
                 },
+            },
+            {
+                text = "起動時に著者一覧を表示（2冊以上）",
+                checked_func = function()
+                    return self:startupAuthorsEnabled()
+                end,
+                callback = function()
+                    self:setStartupAuthorsEnabled(
+                        not self:startupAuthorsEnabled())
+                end,
             },
             {
                 text = "索引を再スキャン",
@@ -695,6 +717,22 @@ function BookSearch.groupByAuthor(books)
         order[#order + 1] = unknown
     end
     return order
+end
+
+-- 起動時の著者一覧用に、著書がmin_books冊以上ある著者だけ残す。
+-- 「(著者不明)」は著者ではないため、冊数が多くても表示しない。
+function BookSearch.filterAuthorGroups(groups, min_books)
+    local filtered = {}
+    if type(groups) ~= "table" then return filtered end
+    local minimum = tonumber(min_books) or 1
+    for _, group in ipairs(groups) do
+        if type(group) == "table" and group.name ~= "(著者不明)"
+                and type(group.books) == "table"
+                and #group.books >= minimum then
+            filtered[#filtered + 1] = group
+        end
+    end
+    return filtered
 end
 
 -- 部分一致検索。field: "title" | "authors" | "all"
@@ -1850,6 +1888,7 @@ function BookSearch:loadOrders()
     self._author_list_sort_mode = "name"
     self._open_next_mode = "off"
     self._open_next_chain = nil
+    self._startup_authors = false
     local ok, settings = pcall(LuaSettings.open, LuaSettings,
         self:orderPath())
     if ok and settings then
@@ -1888,6 +1927,12 @@ function BookSearch:loadOrders()
         end)
         if ok_next_mode and BookSearch.isOpenNextMode(next_mode) then
             self._open_next_mode = next_mode
+        end
+        local ok_startup, startup_authors = pcall(function()
+            return settings:readSetting("startup_authors")
+        end)
+        if ok_startup and startup_authors == true then
+            self._startup_authors = true
         end
         local ok_chain, chain = pcall(function()
             return settings:readSetting("open_next_chain")
@@ -1939,6 +1984,8 @@ function BookSearch:saveOrderFile()
     settings:saveSetting("open_next_mode", self:openNextMode())
     -- nil の保存は環境により扱いが違うため、無い場合は false にする
     settings:saveSetting("open_next_chain", self._open_next_chain or false)
+    settings:saveSetting("startup_authors",
+        self:startupAuthorsEnabled())
     settings:flush()
 end
 
@@ -1991,6 +2038,7 @@ function BookSearch:reloadOrders()
     self._author_list_sort_mode = nil
     self._open_next_mode = nil
     self._open_next_chain = nil
+    self._startup_authors = nil
     return self:loadOrders()
 end
 
@@ -2011,6 +2059,81 @@ function BookSearch:setOpenNextMode(mode)
         logger.warn("BookSearch: open-next mode save failed", err)
         showInfo("設定を保存できませんでした。", 4)
     end
+end
+
+-- 起動時に著者一覧 (著書2冊以上の著者のみ) を表示するか。
+-- 既定はオフ。通常の著者一覧の表示には影響しない。
+function BookSearch:startupAuthorsEnabled()
+    self:loadOrders()
+    return self._startup_authors == true
+end
+
+function BookSearch:setStartupAuthorsEnabled(enabled)
+    self:reloadOrders()
+    self._startup_authors = enabled == true
+    local ok, err = pcall(function() self:saveOrderFile() end)
+    if not ok then
+        logger.warn("BookSearch: startup authors save failed", err)
+        showInfo("設定を保存できませんでした。", 4)
+        return
+    end
+    if self._startup_authors then
+        showInfo("次回起動時から、著書が2冊以上ある著者の\n"
+            .. "一覧を表示します。", 4)
+    else
+        showInfo("起動時の著者一覧表示をオフにしました。", 3)
+    end
+end
+
+-- 起動時の著者一覧表示本体。索引が無い・対象の著者がいない場合は
+-- 起動のたびに邪魔をしないよう何も表示しない (索引作成の提案もしない)。
+function BookSearch:showStartupAuthors()
+    if startup_authors_state.done then return end
+    startup_authors_state.done = true
+    if not self:startupAuthorsEnabled() then return end
+    if not essential_ok() then return end
+    local ok, index = pcall(function() return self:loadIndex() end)
+    if not ok or not index or type(index.books) ~= "table"
+            or #index.books == 0 then
+        if not ok then
+            logger.warn("BookSearch: startup authors loadIndex failed",
+                index)
+        end
+        return
+    end
+    local groups = BookSearch.filterAuthorGroups(
+        BookSearch.groupByAuthor(index.books), 2)
+    if #groups == 0 then return end
+    self:showAuthors(1, false, { min_books = 2 })
+end
+
+function BookSearch:scheduleStartupAuthors()
+    if startup_authors_state.scheduled
+            or startup_authors_state.done then
+        return
+    end
+    -- 最初のinitで判定する。オフならこの起動では表示せず、
+    -- 後からオンにしても次回起動時から反映する。
+    if not self:startupAuthorsEnabled() then
+        startup_authors_state.done = true
+        return
+    end
+    startup_authors_state.scheduled = true
+    local function run()
+        startup_authors_state.scheduled = false
+        local ok, err = pcall(function() self:showStartupAuthors() end)
+        if not ok then
+            logger.warn("BookSearch: startup authors failed", err)
+        end
+    end
+    -- 起動直後の画面 (ファイルブラウザ／最後に開いた書籍／履歴等) が
+    -- 落ち着いてから、その上に重ねて表示する。閉じれば元の画面に戻る。
+    if UIManager.scheduleIn then
+        local ok = pcall(UIManager.scheduleIn, UIManager, 1, run)
+        if ok then return end
+    end
+    startup_authors_state.scheduled = false
+    defer(run)
 end
 
 -- 自由順の著書一覧から本を開くときに、その並びを覚える。
@@ -2756,8 +2879,11 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
         { on_hold = on_hold })
 end
 
-function BookSearch:showAuthors(offset, replace)
+-- opts.min_books を指定すると、その冊数以上の著者だけ表示する
+-- (起動時の著者一覧用)。指定が無ければ従来どおり全著者を表示する。
+function BookSearch:showAuthors(offset, replace, opts)
     offset = offset or 1
+    local min_books = opts and tonumber(opts.min_books) or nil
     safe_call(function()
         local index = self:loadIndex()
         if not index then
@@ -2766,8 +2892,16 @@ function BookSearch:showAuthors(offset, replace)
             return
         end
         local groups = BookSearch.groupByAuthor(index.books)
+        if min_books and min_books > 1 then
+            groups = BookSearch.filterAuthorGroups(groups, min_books)
+        end
         if #groups == 0 then
-            showInfo("索引に本がありません。\n索引を再スキャンしてください。", 5)
+            if min_books and min_books > 1 then
+                showInfo(string.format(
+                    "著書が%d冊以上ある著者はいません。", min_books), 5)
+            else
+                showInfo("索引に本がありません。\n索引を再スキャンしてください。", 5)
+            end
             return
         end
         -- 並び順 (名前順 / 履歴順 / 冊数順) を切り替えボタンで選べる。
@@ -2780,10 +2914,21 @@ function BookSearch:showAuthors(offset, replace)
         local total = #groups
         if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
         local last = math.min(total, offset + LIST_CHUNK - 1)
-        local list_title = string.format("著者一覧（%d 人）", total)
-        if total > LIST_CHUNK then
-            list_title = string.format("著者一覧（%d〜%d / %d 人）",
-                offset, last, total)
+        local list_title
+        if min_books and min_books > 1 then
+            list_title = string.format("著者一覧（%d冊以上・%d 人）",
+                min_books, total)
+            if total > LIST_CHUNK then
+                list_title = string.format(
+                    "著者一覧（%d冊以上・%d〜%d / %d 人）",
+                    min_books, offset, last, total)
+            end
+        else
+            list_title = string.format("著者一覧（%d 人）", total)
+            if total > LIST_CHUNK then
+                list_title = string.format("著者一覧（%d〜%d / %d 人）",
+                    offset, last, total)
+            end
         end
         local items = {}
         if total > 1 then
@@ -2799,7 +2944,7 @@ function BookSearch:showAuthors(offset, replace)
                     defer(function()
                         safe_call(function()
                             self:setAuthorListSortMode(next_mode)
-                            self:showAuthors(1, true)
+                            self:showAuthors(1, true, opts)
                         end, "著者一覧の並び順の切り替え")
                     end)
                 end,
@@ -2810,7 +2955,8 @@ function BookSearch:showAuthors(offset, replace)
                 text = string.format("← 前の %d 人", LIST_CHUNK),
                 callback = function()
                     defer(function()
-                        self:showAuthors(math.max(1, offset - LIST_CHUNK), true)
+                        self:showAuthors(math.max(1, offset - LIST_CHUNK),
+                            true, opts)
                     end)
                 end,
             }
@@ -2839,7 +2985,9 @@ function BookSearch:showAuthors(offset, replace)
                 text = string.format("次の %d 人 →（残り %d 人）",
                     LIST_CHUNK, total - last),
                 callback = function()
-                    defer(function() self:showAuthors(last + 1, true) end)
+                    defer(function()
+                        self:showAuthors(last + 1, true, opts)
+                    end)
                 end,
             }
         end
