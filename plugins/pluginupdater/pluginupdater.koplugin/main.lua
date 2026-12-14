@@ -36,6 +36,15 @@
   5. 更新後はKOReaderの再起動を案内する (再起動するまで
      旧コードが動き続けるため)。
 
+起動時の自動確認 (既定オン、1日1回):
+  KOReader起動の少し後 (5秒後) に、画面表示なしで更新を確認し、
+  導入済みプラグインに更新がある場合だけ「N件の更新があります。
+  まとめて更新しますか？」と尋ねる。更新が無い場合と、オフライン
+  等で確認に失敗した場合は何も表示しない (失敗時は1時間後に再試行
+  できるよう記録する)。確認間隔は毎起動 / 1日1回 / 1週間1回から
+  選べ、自動確認自体をオフにもできる。未導入プラグインは自動確認
+  では対象にせず、手動の「更新を確認する」でのみ導入できる。
+
 ダウンロードはKOReader同梱のLuaSocket (socket.http / ssl.https)、
 zip展開はKOReader本体の ffi/archiver (libarchive、2025.08以降。
 それ以前は Device:unpackArchive) を使う。どちらも公式の
@@ -159,6 +168,27 @@ local SETTING_SOURCE_TYPE = "pluginupdater_source_type" -- "drive" / "url" / "fo
 local SETTING_SOURCE_FOLDER = "pluginupdater_source_folder"
 local SETTING_DRIVE_FOLDER_ID = "pluginupdater_drive_folder_id"
 local SETTING_DRIVE_API_KEY = "pluginupdater_drive_api_key"
+local SETTING_AUTO_CHECK = "pluginupdater_auto_check_on_startup"
+local SETTING_AUTO_CHECK_INTERVAL = "pluginupdater_auto_check_interval"
+local SETTING_LAST_AUTO_CHECK = "pluginupdater_last_auto_check"
+
+-- 起動時の自動確認。既定はオンで、間隔は1日1回。
+-- 未保存 (nil) の場合は既定値として扱う。
+local DEFAULT_AUTO_CHECK_ENABLED = true
+local DEFAULT_AUTO_CHECK_INTERVAL = "daily"
+local AUTO_CHECK_INTERVALS = {
+    startup = 0,        -- 起動のたび
+    daily = 86400,      -- 1日1回
+    weekly = 604800,    -- 1週間1回
+}
+local AUTO_CHECK_DELAY_SECONDS = 5
+-- 自動確認に失敗したら、次回起動時にこの秒数だけ空けて再試行する
+-- (オフラインのたびに確認を繰り返して起動を重くしないため)。
+local AUTO_CHECK_RETRY_SECONDS = 3600
+
+-- ファイルマネージャと読書画面の両方でinitが呼ばれても、
+-- 自動確認は1回の起動で1度だけにするための共有状態。
+local auto_check_state = { scheduled = false, done = false }
 
 -- 未設定時の既定の更新元。ユーザーが設定を保存している場合は
 -- 保存済み設定を優先する。
@@ -247,6 +277,36 @@ local function decide_update(installed_version, latest_version, installed)
     if cmp == nil then return "unknown" end
     if cmp < 0 then return "update" end
     return "latest"
+end
+
+-- 起動時の自動確認を実行してよいか判定する。
+-- enabled: オン/オフ、interval: "startup"/"daily"/"weekly"、
+-- last_check: 前回確認した時刻 (epoch秒、未確認なら nil)、
+-- now: 現在時刻 (epoch秒)。
+local function should_auto_check(enabled, interval, last_check, now)
+    if not enabled then return false end
+    local seconds = AUTO_CHECK_INTERVALS[interval]
+    if seconds == nil then
+        seconds = AUTO_CHECK_INTERVALS[DEFAULT_AUTO_CHECK_INTERVAL]
+    end
+    if seconds == 0 then return true end
+    if type(last_check) ~= "number" or type(now) ~= "number" then
+        return true
+    end
+    -- 時計が巻き戻った場合は確認し直す (確認後に記録が更新される)
+    if last_check > now then return true end
+    return now - last_check >= seconds
+end
+
+-- 自動確認に失敗したときに記録する「前回確認時刻」。
+-- 次回起動時、AUTO_CHECK_RETRY_SECONDS 後から再試行できるようにする。
+local function auto_check_retry_timestamp(interval, now)
+    local seconds = AUTO_CHECK_INTERVALS[interval]
+    if seconds == nil then
+        seconds = AUTO_CHECK_INTERVALS[DEFAULT_AUTO_CHECK_INTERVAL]
+    end
+    if seconds <= AUTO_CHECK_RETRY_SECONDS then return now end
+    return now - seconds + AUTO_CHECK_RETRY_SECONDS
 end
 
 -- マニフェスト (デコード済みテーブル) を検証し、対象プラグインの
@@ -781,8 +841,10 @@ end
 
 -- URLを取得する。dest_path があればファイルへ、無ければ文字列で返す。
 -- リダイレクト (GitHub Releases等) は最大5回まで手動で追う。
+-- opts.block_timeout / opts.total_timeout でタイムアウトを短くできる
+-- (起動時の自動確認で、オフライン時に画面を長く止めないため)。
 -- 戻り値: data_or_true, error_message
-local function fetch_url(url, dest_path)
+local function fetch_url(url, dest_path, opts)
     local mods = http_modules()
     if not mods then
         return nil, "通信用モジュール (ltn12) が読み込めません。"
@@ -798,8 +860,11 @@ local function fetch_url(url, dest_path)
             return nil, scheme .. " 通信用モジュールが読み込めません。"
         end
         if mods.socketutil and mods.socketutil.set_timeout then
+            local block_timeout = (opts and opts.block_timeout)
+                or mods.socketutil.FILE_BLOCK_TIMEOUT or 15
+            local total_timeout = (opts and opts.total_timeout) or 120
             pcall(mods.socketutil.set_timeout, mods.socketutil,
-                mods.socketutil.FILE_BLOCK_TIMEOUT or 15, 120)
+                block_timeout, total_timeout)
         end
         local chunks = {}
         local file, sink
@@ -1324,7 +1389,7 @@ end
 
 -- 更新元からマニフェスト本文を取得する。
 -- 戻り値: text / nil, error_message
-function PluginUpdater:fetchManifestText(source, progress)
+function PluginUpdater:fetchManifestText(source, progress, fetch_opts)
     if source.kind == "drive" then
         progress("Google Driveのフォルダを確認中…")
         local files_map = {}
@@ -1332,7 +1397,7 @@ function PluginUpdater:fetchManifestText(source, progress)
         for _ = 1, 10 do
             local list_url = build_drive_list_url(
                 source.folder_id, source.api_key, page_token)
-            local text, fetch_err = fetch_url(list_url)
+            local text, fetch_err = fetch_url(list_url, nil, fetch_opts)
             if not text then
                 return nil, "Google Driveの一覧取得に失敗しました。\n"
                     .. tostring(fetch_err)
@@ -1365,7 +1430,7 @@ function PluginUpdater:fetchManifestText(source, progress)
         end
         progress("Google Driveからマニフェストを取得中…")
         local text, fetch_err = fetch_url(build_drive_download_url(
-            manifest_file.id, source.api_key))
+            manifest_file.id, source.api_key), nil, fetch_opts)
         if not text then
             return nil, "マニフェストの取得に失敗しました。\n"
                 .. tostring(fetch_err)
@@ -1384,7 +1449,7 @@ function PluginUpdater:fetchManifestText(source, progress)
         return text
     end
     progress("マニフェストを取得中…")
-    local text, fetch_err = fetch_url(source.manifest_url)
+    local text, fetch_err = fetch_url(source.manifest_url, nil, fetch_opts)
     if not text then return nil, fetch_err end
     if looks_like_html(text) then
         if is_drive_url(source.manifest_url) then
@@ -1410,6 +1475,12 @@ function PluginUpdater:init()
             logger.warn("PluginUpdater: registerToMainMenu failed", err)
         end
     end
+    -- 起動直後の操作を邪魔しないよう、少し遅らせて自動確認する。
+    -- ファイルマネージャと読書画面で複数回initされても1度だけ。
+    local ok, err = pcall(function() self:scheduleAutoCheck() end)
+    if not ok then
+        logger.warn("PluginUpdater: scheduleAutoCheck failed", err)
+    end
 end
 
 function PluginUpdater:addToMainMenu(menu_items)
@@ -1420,6 +1491,80 @@ function PluginUpdater:addToMainMenu(menu_items)
             {
                 text = "更新を確認する",
                 callback = function() self:checkForUpdates() end,
+            },
+            {
+                text_func = function()
+                    return "起動時に更新を確認: "
+                        .. (self:autoCheckEnabled() and "オン" or "オフ")
+                end,
+                sub_item_table = {
+                    {
+                        text = "オン（更新があれば知らせる）",
+                        checked_func = function()
+                            return self:autoCheckEnabled()
+                        end,
+                        callback = function()
+                            self:setAutoCheckEnabled(true)
+                            showInfo("起動時の自動確認をオンにしました。\n"
+                                .. "次回起動時から、更新がある場合だけ"
+                                .. "知らせます。", 4)
+                        end,
+                    },
+                    {
+                        text = "オフ",
+                        checked_func = function()
+                            return not self:autoCheckEnabled()
+                        end,
+                        callback = function()
+                            self:setAutoCheckEnabled(false)
+                            showInfo("起動時の自動確認をオフにしました。", 3)
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            return "確認間隔: "
+                                .. self:autoCheckIntervalLabel()
+                        end,
+                        sub_item_table = {
+                            {
+                                text = "起動のたび",
+                                checked_func = function()
+                                    return self:autoCheckInterval()
+                                        == "startup"
+                                end,
+                                callback = function()
+                                    self:setAutoCheckInterval("startup")
+                                    showInfo("確認間隔を「起動のたび」"
+                                        .. "にしました。", 3)
+                                end,
+                            },
+                            {
+                                text = "1日1回（おすすめ）",
+                                checked_func = function()
+                                    return self:autoCheckInterval()
+                                        == "daily"
+                                end,
+                                callback = function()
+                                    self:setAutoCheckInterval("daily")
+                                    showInfo("確認間隔を「1日1回」"
+                                        .. "にしました。", 3)
+                                end,
+                            },
+                            {
+                                text = "1週間1回",
+                                checked_func = function()
+                                    return self:autoCheckInterval()
+                                        == "weekly"
+                                end,
+                                callback = function()
+                                    self:setAutoCheckInterval("weekly")
+                                    showInfo("確認間隔を「1週間1回」"
+                                        .. "にしました。", 3)
+                                end,
+                            },
+                        },
+                    },
+                },
             },
             {
                 text_func = function()
@@ -1773,8 +1918,171 @@ function PluginUpdater:checkForUpdates()
             showInfo("更新確認に失敗しました。\n" .. tostring(err), 8)
             return
         end
+        -- 手動で確認した直後に自動確認で重ねて知らせない
+        self:recordAutoCheck(os.time())
         self:showUpdateList(entries, source)
     end)
+end
+
+----------------------------------------------------------------------
+-- 起動時の自動確認
+----------------------------------------------------------------------
+
+function PluginUpdater:autoCheckEnabled()
+    local value = G_reader_settings:readSetting(SETTING_AUTO_CHECK)
+    if value == nil then return DEFAULT_AUTO_CHECK_ENABLED end
+    return value == true
+end
+
+function PluginUpdater:setAutoCheckEnabled(enabled)
+    G_reader_settings:saveSetting(SETTING_AUTO_CHECK, enabled == true)
+    if enabled then
+        -- 次回起動時に必ず確認できるよう、前回記録を消す
+        G_reader_settings:saveSetting(SETTING_LAST_AUTO_CHECK, nil)
+    end
+end
+
+function PluginUpdater:autoCheckInterval()
+    local value = G_reader_settings:readSetting(SETTING_AUTO_CHECK_INTERVAL)
+    if AUTO_CHECK_INTERVALS[value] ~= nil then return value end
+    return DEFAULT_AUTO_CHECK_INTERVAL
+end
+
+function PluginUpdater:setAutoCheckInterval(interval)
+    if AUTO_CHECK_INTERVALS[interval] == nil then return end
+    G_reader_settings:saveSetting(SETTING_AUTO_CHECK_INTERVAL, interval)
+end
+
+function PluginUpdater:autoCheckIntervalLabel()
+    local labels = {
+        startup = "起動のたび",
+        daily = "1日1回",
+        weekly = "1週間1回",
+    }
+    return labels[self:autoCheckInterval()] or "1日1回"
+end
+
+function PluginUpdater:lastAutoCheck()
+    local value = G_reader_settings:readSetting(SETTING_LAST_AUTO_CHECK)
+    if type(value) == "number" then return value end
+    return nil
+end
+
+function PluginUpdater:recordAutoCheck(timestamp)
+    G_reader_settings:saveSetting(SETTING_LAST_AUTO_CHECK, timestamp)
+end
+
+-- 導入済みで更新があるものだけを集める (未導入・現在版不明は
+-- 自動確認では対象にしない。手動の一覧から導入・更新できる)。
+-- 戻り値: { { entry = entry, installed_version = "..." }, ... }
+function PluginUpdater:collectInstalledUpdates(entries)
+    local updates = {}
+    for _, allow in ipairs(ALLOWLIST) do
+        local entry = entries[allow.name]
+        if entry then
+            local installed_version, installed =
+                self:installedVersion(allow.name)
+            if decide_update(installed_version, entry.version, installed)
+                    == "update" then
+                updates[#updates + 1] = {
+                    entry = entry,
+                    installed_version = installed_version,
+                }
+            end
+        end
+    end
+    return updates
+end
+
+function PluginUpdater:scheduleAutoCheck()
+    if auto_check_state.scheduled or auto_check_state.done then return end
+    if #essential_errors > 0 then return end
+    if not should_auto_check(self:autoCheckEnabled(),
+            self:autoCheckInterval(), self:lastAutoCheck(), os.time()) then
+        return
+    end
+    auto_check_state.scheduled = true
+    local function run()
+        auto_check_state.scheduled = false
+        local ok, err = pcall(function() self:runAutoCheck() end)
+        if not ok then
+            logger.warn("PluginUpdater: auto check failed", err)
+        end
+    end
+    if UIManager.scheduleIn then
+        local ok = pcall(UIManager.scheduleIn, UIManager,
+            AUTO_CHECK_DELAY_SECONDS, run)
+        if ok then return end
+    end
+    auto_check_state.scheduled = false
+    defer(run)
+end
+
+-- 起動時の自動確認本体。更新がある場合だけ確認ダイアログを出し、
+-- それ以外 (更新なし・オフライン・設定不足) は何も表示しない。
+function PluginUpdater:runAutoCheck()
+    if auto_check_state.done or self._running then return end
+    if #essential_errors > 0 then return end
+    local now = os.time()
+    if not should_auto_check(self:autoCheckEnabled(),
+            self:autoCheckInterval(), self:lastAutoCheck(), now) then
+        return
+    end
+    local source, source_err = self:currentSource()
+    if not source then
+        logger.warn("PluginUpdater: auto check skipped:", source_err)
+        return
+    end
+    auto_check_state.done = true
+    -- 進捗表示は出さず、短いタイムアウトで静かに確認する
+    local text, fetch_err = self:fetchManifestText(source,
+        function() end, { block_timeout = 5, total_timeout = 15 })
+    local entries, validate_err
+    if text then
+        local data, decode_err = decode_json(text)
+        if data then
+            entries, validate_err = validate_manifest(data)
+        else
+            validate_err = decode_err
+        end
+    end
+    if not entries then
+        logger.warn("PluginUpdater: auto check failed:",
+            tostring(fetch_err or validate_err))
+        self:recordAutoCheck(auto_check_retry_timestamp(
+            self:autoCheckInterval(), now))
+        return
+    end
+    self:recordAutoCheck(now)
+    local updates = self:collectInstalledUpdates(entries)
+    if #updates == 0 then return end
+    local lines = {
+        string.format("自作プラグインに %d件の更新があります。",
+            #updates),
+        "まとめて更新しますか？",
+        "",
+    }
+    for _, update in ipairs(updates) do
+        lines[#lines + 1] = string.format("・%s: %s → %s",
+            update.entry.fullname,
+            update.installed_version or "不明",
+            update.entry.version)
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "更新前にバックアップを取ります。"
+    lines[#lines + 1] = "更新後はKOReaderの再起動が必要です。"
+    UIManager:show(ConfirmBox:new{
+        text = table.concat(lines, "\n"),
+        ok_text = "まとめて更新",
+        cancel_text = "あとで",
+        ok_callback = function()
+            local to_install = {}
+            for _, update in ipairs(updates) do
+                to_install[#to_install + 1] = update.entry
+            end
+            self:runInstall(to_install, source)
+        end,
+    })
 end
 
 -- 更新一覧を表示する。更新できる項目をタップすると確認のうえ更新。
@@ -2019,6 +2327,11 @@ PluginUpdater._test = {
     allowlist = ALLOWLIST,
     default_source_type = DEFAULT_SOURCE_TYPE,
     default_manifest_url = DEFAULT_MANIFEST_URL,
+    should_auto_check = should_auto_check,
+    auto_check_retry_timestamp = auto_check_retry_timestamp,
+    auto_check_intervals = AUTO_CHECK_INTERVALS,
+    default_auto_check_enabled = DEFAULT_AUTO_CHECK_ENABLED,
+    default_auto_check_interval = DEFAULT_AUTO_CHECK_INTERVAL,
 }
 
 return PluginUpdater
