@@ -14,7 +14,12 @@ Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
     含めない (選べばホームフォルダ配下の本も含める)。
   - 保存先は既定で <データフォルダ>/backups/ (変更可能)。
     ファイル名は localbackup-YYYYMMDD-HHMMSS.zip。
-  - 保持数 (最新N件) を設定でき、古いものは自動削除する。
+  - 保持数 (最新N件、既定5件) を設定でき、超えた分は古いものから
+    自動削除する。手動と自動の通常バックアップを合算して数え、
+    復元前スナップショットは別枠 (最新3件) で数える。
+  - 1日1回の自動バックアップ (既定オン): 起動の少し後に、その日
+    まだバックアップ (手動含む) が無ければ自動で取る。失敗時は
+    画面に出さず記録だけ残し、その日は再試行しない。
   - zip作成・展開はKOReader公式の ffi/archiver
     (Archiver.Writer / Reader、2025.08以降) を使う。
     古いKOReaderでは ffi/zipwriter (作成) と
@@ -23,7 +28,8 @@ Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
     できる。復元前に現在の状態のスナップショット
     (snapshot-YYYYMMDD-HHMMSS.zip、最新3件保持) を自動で作る。
   - 定期リマインダー: 前回バックアップから設定日数経つと、
-    起動時に知らせる (無人自動実行はしない)。
+    起動時に知らせる。1日1回の自動バックアップがオンの間は
+    自動で取るため、リマインダーは出さない。
 
 Wi-Fi同期:
   - 手動実行のみ (自動常駐はしない)。片方の端末で「受付を開始」し、
@@ -182,6 +188,8 @@ local SETTING_CATEGORIES = "localbackup_categories"
 local SETTING_REMINDER_DAYS = "localbackup_reminder_days"
 local SETTING_LAST_BACKUP = "localbackup_last_backup"
 local SETTING_LAST_REMIND = "localbackup_last_remind"
+local SETTING_AUTO_DAILY = "localbackup_auto_daily"
+local SETTING_LAST_AUTO_ATTEMPT = "localbackup_last_auto_attempt"
 -- Wi-Fi同期用。旧 lansync と同じキーを使い、設定を引き継ぐ。
 local SYNC_PORT = 47123
 local SYNC_PROTOCOL = 1
@@ -195,6 +203,12 @@ local SEARCH_KEY_WIRE = "__search__"
 local SEARCH_KEY_LOCAL = "\0search"
 
 local DEFAULT_KEEP = 5
+-- 1日1回の自動バックアップ。既定オンで、起動の少し後に実行する。
+local DEFAULT_AUTO_DAILY = true
+local AUTO_BACKUP_DELAY_SECONDS = 20
+-- ファイルマネージャと読書画面の両方でinitが呼ばれても、
+-- 自動バックアップは1回の起動で1度だけにするための共有状態。
+local auto_backup_state = { scheduled = false, done = false, retries = 0 }
 local SNAPSHOT_KEEP = 3
 local BACKUP_PREFIX = "localbackup-"
 local SNAPSHOT_PREFIX = "snapshot-"
@@ -367,6 +381,20 @@ local function reminder_due(last_backup, now, days)
     return (now - last_backup) >= days * 86400
 end
 
+-- 1日1回の自動バックアップを実行すべきか。
+-- last_backup_date / last_attempt_date / today は "YYYY-MM-DD"
+-- (無ければ nil)。その日に手動でも自動でもバックアップ済みなら
+-- 実行しない。自動実行に失敗した日も再試行しない (起動のたびに
+-- 重い処理を繰り返して読書を邪魔しないため)。
+local function auto_backup_due(enabled, last_backup_date,
+        last_attempt_date, today)
+    if not enabled then return false end
+    if type(today) ~= "string" or today == "" then return false end
+    if last_attempt_date == today then return false end
+    if last_backup_date == today then return false end
+    return true
+end
+
 ----------------------------------------------------------------------
 -- 設定
 ----------------------------------------------------------------------
@@ -418,6 +446,20 @@ end
 
 function LocalBackup:reminderDays()
     return tonumber(G_reader_settings:readSetting(SETTING_REMINDER_DAYS)) or 0
+end
+
+function LocalBackup:autoDailyEnabled()
+    local value = G_reader_settings:readSetting(SETTING_AUTO_DAILY)
+    if value == nil then return DEFAULT_AUTO_DAILY end
+    return value == true
+end
+
+function LocalBackup:setAutoDailyEnabled(enabled)
+    G_reader_settings:saveSetting(SETTING_AUTO_DAILY, enabled == true)
+    if enabled then
+        -- 次回起動時に必ず実行できるよう、前回の試行記録を消す
+        G_reader_settings:saveSetting(SETTING_LAST_AUTO_ATTEMPT, nil)
+    end
 end
 
 function LocalBackup:essentialErrorText()
@@ -1437,6 +1479,8 @@ function LocalBackup:showStatus()
             backup_count, keep <= 0 and "無制限" or (keep .. "件")),
         "最終バックアップ: " .. (last
             and os.date("%Y-%m-%d %H:%M", last) or "まだありません"),
+        "1日1回の自動バックアップ: "
+            .. (self:autoDailyEnabled() and "オン" or "オフ"),
     }
     showInfo(table.concat(lines, "\n"), 8)
 end
@@ -4438,6 +4482,8 @@ end
 ----------------------------------------------------------------------
 
 function LocalBackup:checkReminder()
+    -- 自動バックアップがオンなら自動で取るため知らせない
+    if self:autoDailyEnabled() then return end
     local days = self:reminderDays()
     if days <= 0 then return end
     local last = tonumber(
@@ -4461,6 +4507,94 @@ function LocalBackup:checkReminder()
 end
 
 ----------------------------------------------------------------------
+-- 1日1回の自動バックアップ
+----------------------------------------------------------------------
+
+function LocalBackup:scheduleAutoBackup(delay)
+    if auto_backup_state.scheduled or auto_backup_state.done then return end
+    if #essential_errors > 0 then return end
+    if not self:autoDailyEnabled() then return end
+    auto_backup_state.scheduled = true
+    local function run()
+        auto_backup_state.scheduled = false
+        local ok, err = pcall(function() self:runAutoBackup() end)
+        if not ok then
+            logger.warn("LocalBackup: auto backup failed", err)
+        end
+    end
+    if UIManager.scheduleIn then
+        local ok = pcall(UIManager.scheduleIn, UIManager,
+            delay or AUTO_BACKUP_DELAY_SECONDS, run)
+        if ok then return end
+    end
+    auto_backup_state.scheduled = false
+    defer(run)
+end
+
+-- 自動バックアップ本体。その日まだバックアップが無ければ取る。
+-- 失敗時は画面に出さず記録だけ残す (読書を邪魔しない)。
+-- 保持数を超えた分は、手動・自動を合算して古いものから削除する。
+function LocalBackup:runAutoBackup()
+    if auto_backup_state.done then return end
+    if #essential_errors > 0 then return end
+    if not self:autoDailyEnabled() then return end
+    if self._running then
+        -- 手動バックアップや同期の最中なら少し待って再試行する
+        if auto_backup_state.retries < 5 then
+            auto_backup_state.retries = auto_backup_state.retries + 1
+            self:scheduleAutoBackup(60)
+        end
+        return
+    end
+    -- 保持数を超えた分は、バックアップが要らない日でも掃除する
+    pcall(function() self:pruneBackups() end)
+    local today = os.date("%Y-%m-%d")
+    local last = tonumber(
+        G_reader_settings:readSetting(SETTING_LAST_BACKUP))
+    local last_date = last and os.date("%Y-%m-%d", last) or nil
+    local last_attempt = G_reader_settings:readSetting(
+        SETTING_LAST_AUTO_ATTEMPT)
+    if not auto_backup_due(true, last_date, last_attempt, today) then
+        auto_backup_state.done = true
+        return
+    end
+    local selected = self:selectedCategories()
+    local any = false
+    for _, cat in ipairs(CATEGORIES) do
+        if selected[cat.id] then any = true end
+    end
+    auto_backup_state.done = true
+    -- 失敗してもその日は再試行しないよう、先に試行日を記録する
+    G_reader_settings:saveSetting(SETTING_LAST_AUTO_ATTEMPT, today)
+    if not any then
+        logger.warn("LocalBackup: auto backup skipped:"
+            .. " no category selected")
+        return
+    end
+    self:runWithProgress("自動バックアップ中…", function(progress)
+        local path, count_or_err = self:createBackup(
+            selected, "localbackup", progress)
+        if not path then return nil, count_or_err end
+        local deleted = self:pruneBackups()
+        return { path = path, count = count_or_err, deleted = deleted }
+    end, function(result, err)
+        if err then
+            logger.warn("LocalBackup: auto backup failed:",
+                tostring(err))
+            return
+        end
+        G_reader_settings:saveSetting(SETTING_LAST_BACKUP, os.time())
+        local text = "自動バックアップが完了しました。"
+        if result.deleted > 0 then
+            text = text .. string.format(
+                "\n古いバックアップを%d件削除しました。",
+                result.deleted)
+        end
+        showInfo(text, 4)
+    end)
+end
+
+----------------------------------------------------------------------
 -- メニュー登録
 ----------------------------------------------------------------------
 
@@ -4480,6 +4614,14 @@ function LocalBackup:init()
                 pcall(function() self:checkReminder() end)
             end)
         end)
+    end
+    -- 1日1回の自動バックアップ (ファイルマネージャと読書画面で
+    -- 複数回initされても1度だけ)
+    local ok_auto, err_auto = pcall(function()
+        self:scheduleAutoBackup()
+    end)
+    if not ok_auto then
+        logger.warn("LocalBackup: scheduleAutoBackup failed", err_auto)
     end
 end
 
@@ -4619,6 +4761,25 @@ function LocalBackup:addToMainMenu(menu_items)
                         sub_item_table = keep_items,
                     },
                     {
+                        text = "1日1回自動でバックアップ",
+                        checked_func = function()
+                            return self:autoDailyEnabled()
+                        end,
+                        callback = function()
+                            local enabled = not self:autoDailyEnabled()
+                            self:setAutoDailyEnabled(enabled)
+                            showInfo(enabled
+                                and "1日1回の自動バックアップを"
+                                    .. "オンにしました。\n"
+                                    .. "次回起動時から、その日まだ"
+                                    .. "バックアップが無ければ自動で"
+                                    .. "取ります。"
+                                or "1日1回の自動バックアップを"
+                                    .. "オフにしました。", 4)
+                        end,
+                        keep_menu_open = true,
+                    },
+                    {
                         text = "定期リマインダー",
                         sub_item_table = reminder_items,
                     },
@@ -4640,6 +4801,8 @@ LocalBackup._test = {
     parse_backup_name = parse_backup_name,
     rotation_targets = rotation_targets,
     reminder_due = reminder_due,
+    auto_backup_due = auto_backup_due,
+    default_auto_daily = DEFAULT_AUTO_DAILY,
     safe_relpath = safe_relpath,
     format_size = format_size,
     categories = CATEGORIES,
