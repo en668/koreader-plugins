@@ -22,6 +22,7 @@ PLUGINS = [
     ("fixepubdates", "EPUBの異常な日時を修正"),
     ("booksearch", "著者・題名で本を探す"),
     ("localbackup", "ローカルバックアップ"),
+    ("dictselect", "辞書の選択範囲調整"),
     ("pluginupdater", "自作プラグインの更新"),
 ]
 
