@@ -10,7 +10,8 @@
   左+1字 / 右+1字   選択範囲を左/右へ1文字広げる
   左-1字 / 右-1字   選択範囲の左端/右端を1文字戻す (縮める)
   単語全体          選択位置を含む単語全体まで広げる
-                    (日本語は連続する漢字・かな、英語は英字の連続)
+                    (日本語は漢字だけ／カタカナだけの連続で判定し、
+                     ひらがなでは広げない。英語は英字の連続)
 
 仕組み:
   - ReaderDictionary:onLookupWord を包んで、辞書を引いた時点の
@@ -28,9 +29,11 @@
 制限:
   - 辞書ポップアップ内の定義文中の単語をタップして引いた場合は、
     本の選択範囲と対応しないためボタンは出ない。
-  - 「単語全体」の日本語判定は漢字・かなの連続という単純な規則で、
-    助詞なども含めて広がることがある (片側最大12文字まで)。
-    広げ過ぎたら「左-1字」「右-1字」で戻せる。
+  - 「単語全体」の日本語判定は、漢字だけの連続／カタカナだけの連続
+    という単純な規則 (片側最大12文字まで)。ひらがな (助詞・送り仮名)
+    では広げず、漢字とカタカナが混ざる場合は文字種の境目で止まる。
+    ひらがなを選択している場合は広げないので、必要なら
+    「左+1字」「右+1字」で調整する。
 
 @module koplugin.DictSelect
 --]]
@@ -122,20 +125,32 @@ local function codepoint(ch)
         + ((ch:byte(4) or 0x80) - 0x80)
 end
 
--- 文字種: "ja" (漢字・かな) / "latin" / "digit" / nil (句読点・空白等)
+-- 文字種: "kanji" / "katakana" / "hiragana" / "latin" / "digit"
+--         / nil (句読点・空白等)
+-- 「単語全体」は漢字だけ／カタカナだけの連続で判定するので、
+-- 漢字とカタカナは別クラスにし、ひらがなでは広げない。
 local function char_class(ch)
     local cp = codepoint(ch)
     if not cp then return nil end
     if (cp >= 0x4E00 and cp <= 0x9FFF)      -- CJK統合漢字
         or (cp >= 0x3400 and cp <= 0x4DBF)  -- 拡張A
         or (cp >= 0xF900 and cp <= 0xFAFF)  -- 互換漢字
-        or cp == 0x3005                     -- 々
-        or (cp >= 0x3040 and cp <= 0x309F)  -- ひらがな
-        or (cp >= 0x30A0 and cp <= 0x30FF)  -- カタカナ (ー含む)
-        or (cp >= 0xFF66 and cp <= 0xFF9D)  -- 半角カナ
+        or cp == 0x3005                     -- 々 (繰り返し記号)
+        or cp == 0x3006                     -- 〆
+        or cp == 0x3007                     -- 〇
+        or cp == 0x30F5 or cp == 0x30F6     -- ヵ ヶ (漢字と使う小書き)
+    then
+        return "kanji"
+    end
+    if ((cp >= 0x30A0 and cp <= 0x30FF) and cp ~= 0x30FB)
+                                            -- カタカナ (ー・ヽヾ含む、・除く)
+        or (cp >= 0xFF66 and cp <= 0xFF9D)  -- 半角カナ (ｰ含む)
         or (cp >= 0x31F0 and cp <= 0x31FF)  -- カタカナ拡張
     then
-        return "ja"
+        return "katakana"
+    end
+    if cp >= 0x3040 and cp <= 0x309F then   -- ひらがな
+        return "hiragana"
     end
     if (cp >= 0x41 and cp <= 0x5A) or (cp >= 0x61 and cp <= 0x7A)
         or (cp >= 0xC0 and cp <= 0x24F)     -- アクセント付きラテン
@@ -155,6 +170,26 @@ end
 -- 英語の単語内部に入り得る記号 (don't / well-known)
 local function is_latin_joiner(ch)
     return ch == "'" or ch == "’" or ch == "-"
+end
+
+-- カタカナ語の内部に入り得る記号 (カタカナ・ワード)
+-- 中黒の先もカタカナの場合だけ、まとめて取り込む。
+local function is_katakana_joiner(ch)
+    return ch == "・" or ch == "･"
+end
+
+-- その文字種で「単語全体」として広げてよいか
+-- (ひらがなでは広げない: 助詞・送り仮名まで広がらないように)
+local function is_expandable_class(class)
+    return class == "kanji" or class == "katakana"
+        or class == "latin" or class == "digit"
+end
+
+-- class の単語内部に入り得る記号か
+local function is_joiner_for(class, ch)
+    if class == "latin" then return is_latin_joiner(ch) end
+    if class == "katakana" then return is_katakana_joiner(ch) end
+    return false
 end
 
 ----------------------------------------------------------------------
@@ -221,7 +256,9 @@ function DictSelect:addToMainMenu(menu_items)
                             .. "辞書ポップアップに調整ボタンが出ます。\n\n"
                             .. "左+1字 / 右+1字: 選択範囲を1文字広げる\n"
                             .. "左-1字 / 右-1字: 選択範囲を1文字縮める\n"
-                            .. "単語全体: 単語全体まで広げる\n\n"
+                            .. "単語全体: 単語全体まで広げる"
+                            .. "（漢字だけ／カタカナだけの連続で判定。"
+                            .. "ひらがなでは広がりません）\n\n"
                             .. "ボタンを押すと、その範囲で辞書を引き直します。\n"
                             .. "EPUB等のリフロー文書のみ対応です。",
                     })
@@ -339,48 +376,49 @@ local function added_char(old_text, new_text, side)
 end
 
 -- 単語全体まで広げる
+-- 日本語は漢字だけ／カタカナだけの連続で判定し、文字種の境目
+-- (漢字⇔カタカナ、ひらがな等) で止まる。ひらがなを選択している
+-- 場合は広げない。英語は従来通り英字の連続
+-- (don't / well-known のような記号入りも含む)。
 function DictSelect:expandToWord(sel)
     local chars = utf8_chars(sel.text)
     if #chars == 0 then return nil end
     local left_class = char_class(chars[1])
     local right_class = char_class(chars[#chars])
-    -- 端がアポストロフィ等なら英語の単語として扱う (don't の n' 等)
-    if not left_class and is_latin_joiner(chars[1]) then
-        left_class = "latin"
+    -- 端が単語内部の記号なら、その文字種の単語として扱う
+    -- (don't の n'、カタカナ・の・等)
+    if not left_class then
+        if is_latin_joiner(chars[1]) then left_class = "latin"
+        elseif is_katakana_joiner(chars[1]) then left_class = "katakana" end
     end
-    if not right_class and is_latin_joiner(chars[#chars]) then
-        right_class = "latin"
+    if not right_class then
+        if is_latin_joiner(chars[#chars]) then right_class = "latin"
+        elseif is_katakana_joiner(chars[#chars]) then
+            right_class = "katakana"
+        end
     end
+    -- ひらがな等の端は広げない
+    if not is_expandable_class(left_class) then left_class = nil end
+    if not is_expandable_class(right_class) then right_class = nil end
     if not left_class and not right_class then return nil end
 
     local cur = sel
     local changed = false
-    -- 左へ
-    if left_class then
+    -- side 方向へ class の連続を取り込む
+    -- (単語内部の記号は、その先も同じ文字種ならまとめて取り込む)
+    local function expand_side(side, class)
         for _ = 1, WORD_EXPAND_MAX do
-            local cand = self:stepSelection(cur, "left", 1)
+            local cand = self:stepSelection(cur, side, 1)
             if not cand then break end
-            local ch = added_char(cur.text, cand.text, "left")
-            if char_class(ch) ~= left_class then break end
-            cur = cand
-            changed = true
-        end
-    end
-    -- 右へ (英語はアポストロフィ/ハイフンの先も続ける)
-    if right_class then
-        for _ = 1, WORD_EXPAND_MAX do
-            local cand = self:stepSelection(cur, "right", 1)
-            if not cand then break end
-            local ch = added_char(cur.text, cand.text, "right")
-            if char_class(ch) == right_class then
+            local ch = added_char(cur.text, cand.text, side)
+            if char_class(ch) == class then
                 cur = cand
                 changed = true
-            elseif right_class == "latin" and is_latin_joiner(ch) then
-                -- joiner の次が英字ならまとめて取り込む
-                local cand2 = self:stepSelection(cand, "right", 1)
+            elseif is_joiner_for(class, ch) then
+                local cand2 = self:stepSelection(cand, side, 1)
                 if not cand2 then break end
-                local ch2 = added_char(cand.text, cand2.text, "right")
-                if char_class(ch2) ~= "latin" then break end
+                local ch2 = added_char(cand.text, cand2.text, side)
+                if char_class(ch2) ~= class then break end
                 cur = cand2
                 changed = true
             else
@@ -388,6 +426,8 @@ function DictSelect:expandToWord(sel)
             end
         end
     end
+    if left_class then expand_side("left", left_class) end
+    if right_class then expand_side("right", right_class) end
     if not changed then return nil end
     return cur
 end
@@ -581,6 +621,8 @@ DictSelect._internals = {
     utf8_len = utf8_len,
     codepoint = codepoint,
     char_class = char_class,
+    is_expandable_class = is_expandable_class,
+    is_joiner_for = is_joiner_for,
     added_char = added_char,
     BUTTONS = BUTTONS,
 }
