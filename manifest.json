@@ -37,10 +37,10 @@
     {
       "name": "localbackup",
       "fullname": "ローカルバックアップ",
-      "version": "1.2.3",
+      "version": "1.2.4",
       "zip_url": "localbackup.koplugin.zip",
-      "sha256": "a91e3239997a55b0831e551a90d9af1baa54dd194b96f4ea8a95ba89ab061121",
-      "notes": "Wi-Fi同期の発見主経路をTCP接続走査に変更（UDPが届かない環境対策、診断表示強化）"
+      "sha256": "5ea4f187179131ecc3b54d8d307c2b094535840bdd14323c97963d1706088f51",
+      "notes": "Wi-Fi同期の根本修正（tcp4/udp4使用でIPv4送信全滅・受付無応答を解消、自己接続テスト追加）"
     },
     {
       "name": "pluginupdater",
