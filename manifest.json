@@ -37,10 +37,10 @@
     {
       "name": "localbackup",
       "fullname": "ローカルバックアップ",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "zip_url": "localbackup.koplugin.zip",
-      "sha256": "646d750715fa78ebe341e67b22a4f95d1f16a9c36ce55ae4694dacbc29034cc6",
-      "notes": "Wi-Fi同期で相手が見つからない問題を修正（ユニキャスト走査・存在通知、IP候補表示とWi-Fi候補優先、受付成否表示、IP直接入力への誘導）"
+      "sha256": "4579b298638c522d05f02c0b27b2927e7b5acf66a47ce07053c091bba8f4ae05",
+      "notes": "Wi-Fi同期の発見をさらに修正（存在通知の受信、発見待ち延長、診断表示）"
     },
     {
       "name": "pluginupdater",
