@@ -1,1 +1,1 @@
-Google Drive／ローカルフォルダ方式を廃止し、更新元をmanifest URL方式（既定GitHub）のみに整理。旧設定は起動時に削除
+更新対象に未翻訳部分の日本語化（jatranslation）を追加し、対象を8件に拡大
