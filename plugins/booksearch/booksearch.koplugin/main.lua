@@ -297,6 +297,39 @@ function BookSearch:addToMainMenu(menu_items)
                 callback = function() defer(function() self:withIndex(function() self:promptSearch("all") end) end) end,
             },
             {
+                text_func = function()
+                    local labels = { off = "オフ", confirm = "確認して開く",
+                        auto = "自動で開く" }
+                    return "読了後に次の作品（自由順のみ）: "
+                        .. (labels[self:openNextMode()] or "オフ")
+                end,
+                sub_item_table = {
+                    {
+                        text = "オフ",
+                        checked_func = function()
+                            return self:openNextMode() == "off"
+                        end,
+                        callback = function() self:setOpenNextMode("off") end,
+                    },
+                    {
+                        text = "確認して開く",
+                        checked_func = function()
+                            return self:openNextMode() == "confirm"
+                        end,
+                        callback = function()
+                            self:setOpenNextMode("confirm")
+                        end,
+                    },
+                    {
+                        text = "自動で開く",
+                        checked_func = function()
+                            return self:openNextMode() == "auto"
+                        end,
+                        callback = function() self:setOpenNextMode("auto") end,
+                    },
+                },
+            },
+            {
                 text = "索引を再スキャン",
                 callback = function() defer(function() self:confirmScan(true) end) end,
             },
@@ -1599,6 +1632,37 @@ function BookSearch.sortAuthorGroups(groups, mode, history)
     return out
 end
 
+-- 読了後に自由順の次の作品を開く設定 (v1.13.0)。
+-- 著書一覧を「自由」(手動順) で表示して本を開いた場合だけ、
+-- その並びを覚えておき、読了 (EndOfBook) 時に次の作品を
+-- 確認して開く / 自動で開く。名前順・更新順・検索結果から
+-- 開いた場合は対象外。既定はオフ。
+BookSearch.OPEN_NEXT_MODES = { "off", "confirm", "auto" }
+
+function BookSearch.isOpenNextMode(mode)
+    return mode == "off" or mode == "confirm" or mode == "auto"
+end
+
+-- chain の entries から current_path の次の作品を返す。
+-- 戻り値: 次の entry (無ければ nil), 現在の番号, 総数
+function BookSearch.nextInChain(chain, current_path)
+    if type(chain) ~= "table" or chain.sort_mode ~= "manual"
+            or type(chain.entries) ~= "table"
+            or type(current_path) ~= "string" then
+        return nil, nil, 0
+    end
+    local total = #chain.entries
+    for i, entry in ipairs(chain.entries) do
+        if type(entry) == "table" and entry.path == current_path then
+            if i < total then
+                return chain.entries[i + 1], i, total
+            end
+            return nil, i, total
+        end
+    end
+    return nil, nil, total
+end
+
 function BookSearch.authorOrderKey(author_name)
     return BookSearch.normalize(author_name)
 end
@@ -1740,6 +1804,8 @@ function BookSearch:loadOrders()
     self._author_history = {}
     self._author_history_seq = 0
     self._author_list_sort_mode = "name"
+    self._open_next_mode = "off"
+    self._open_next_chain = nil
     local ok, settings = pcall(LuaSettings.open, LuaSettings,
         self:orderPath())
     if ok and settings then
@@ -1772,6 +1838,20 @@ function BookSearch:loadOrders()
         end)
         if ok_mode and BookSearch.isAuthorSortMode(mode) then
             self._author_list_sort_mode = mode
+        end
+        local ok_next_mode, next_mode = pcall(function()
+            return settings:readSetting("open_next_mode")
+        end)
+        if ok_next_mode and BookSearch.isOpenNextMode(next_mode) then
+            self._open_next_mode = next_mode
+        end
+        local ok_chain, chain = pcall(function()
+            return settings:readSetting("open_next_chain")
+        end)
+        if ok_chain and type(chain) == "table"
+                and chain.sort_mode == "manual"
+                and type(chain.entries) == "table" then
+            self._open_next_chain = chain
         end
     else
         logger.warn("BookSearch: order file open failed", settings)
@@ -1812,6 +1892,9 @@ function BookSearch:saveOrderFile()
         math.floor(self._author_history_seq or 0))
     settings:saveSetting("author_list_sort_mode",
         self:authorListSortMode())
+    settings:saveSetting("open_next_mode", self:openNextMode())
+    -- nil の保存は環境により扱いが違うため、無い場合は false にする
+    settings:saveSetting("open_next_chain", self._open_next_chain or false)
     settings:flush()
 end
 
@@ -1851,6 +1934,86 @@ function BookSearch:setAuthorListSortMode(mode)
     self:loadOrders()
     self._author_list_sort_mode = mode
     self:saveOrderFile()
+end
+
+-- 順序ファイルのキャッシュを捨てて読み直す。ファイルブラウザ側と
+-- 読書画面側で別インスタンスになるため、読了判定や設定変更の前に
+-- 最新の保存内容を取り込む (保存はすべて即時なので失われるものはない)。
+function BookSearch:reloadOrders()
+    self._orders = nil
+    self._sort_modes = nil
+    self._author_history = nil
+    self._author_history_seq = nil
+    self._author_list_sort_mode = nil
+    self._open_next_mode = nil
+    self._open_next_chain = nil
+    return self:loadOrders()
+end
+
+function BookSearch:openNextMode()
+    self:loadOrders()
+    if BookSearch.isOpenNextMode(self._open_next_mode) then
+        return self._open_next_mode
+    end
+    return "off"
+end
+
+function BookSearch:setOpenNextMode(mode)
+    if not BookSearch.isOpenNextMode(mode) then return end
+    self:reloadOrders()
+    self._open_next_mode = mode
+    local ok, err = pcall(function() self:saveOrderFile() end)
+    if not ok then
+        logger.warn("BookSearch: open-next mode save failed", err)
+        showInfo("設定を保存できませんでした。", 4)
+    end
+end
+
+-- 自由順の著書一覧から本を開くときに、その並びを覚える。
+-- ordered_books は自由順の全作品。失敗しても本を開く処理は止めない。
+function BookSearch:rememberOpenNextChain(book, author_name, ordered_books)
+    local ok, err = pcall(function()
+        self:reloadOrders()
+        local entries = {}
+        for _, candidate in ipairs(ordered_books or {}) do
+            if type(candidate) == "table"
+                    and type(candidate.path) == "string" then
+                entries[#entries + 1] = {
+                    path = candidate.path,
+                    title = sanitize_text(candidate.title, 200),
+                }
+            end
+        end
+        if #entries == 0 then
+            self._open_next_chain = nil
+        else
+            self._open_next_chain = {
+                author_name = sanitize_text(author_name, 100),
+                sort_mode = "manual",
+                current_path = book.path,
+                entries = entries,
+                saved_at = os.time(),
+            }
+        end
+        self:saveOrderFile()
+    end)
+    if not ok then
+        logger.warn("BookSearch: open-next chain save failed", err)
+    end
+end
+
+-- 自由順以外 (名前順・更新順・検索結果) から開いた場合は対象外にする
+function BookSearch:clearOpenNextChain()
+    local ok, err = pcall(function()
+        self:reloadOrders()
+        if self._open_next_chain ~= nil then
+            self._open_next_chain = nil
+            self:saveOrderFile()
+        end
+    end)
+    if not ok then
+        logger.warn("BookSearch: open-next chain clear failed", err)
+    end
 end
 
 -- 著書一覧を開いた著者と日時を記録する (履歴順用)。
@@ -1906,7 +2069,9 @@ function BookSearch:saveAuthorOrder(author_name, ordered_books)
 end
 
 -- opts: { position=番号, total=総数, reorder=並び替えモードか,
---         on_move=function() 移動ダイアログを開く end }
+--         on_move=function() 移動ダイアログを開く end,
+--         chain_author=著者名, chain_books=自由順の全作品
+--         (自由順表示の著書一覧からのみ渡す) }
 function BookSearch:bookItem(book, opts)
     opts = opts or {}
     -- 更新日は表示時にファイルから取る。取れなければ索引の値を使う。
@@ -1937,6 +2102,14 @@ function BookSearch:bookItem(book, opts)
                 -- 並び替えモードではタップで移動ダイアログを開く
                 opts.on_move()
                 return
+            end
+            -- 読了後に次の作品を開く対象は、自由順の著書一覧から
+            -- 開いた場合だけ。それ以外から開いたら対象外に戻す。
+            if opts.chain_author and opts.chain_books then
+                self:rememberOpenNextChain(book, opts.chain_author,
+                    opts.chain_books)
+            else
+                self:clearOpenNextChain()
             end
             -- タップ処理の中でMenuを閉じると表示が壊れる経路がある
             -- ため、次のティックで開く (openBook側でもさらに遅らせる)
@@ -2498,6 +2671,10 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
             on_move = author_name and function()
                 open_move_dialog(book)
             end or nil,
+            chain_author = (author_name and sort_mode == "manual"
+                and not reorder) and author_name or nil,
+            chain_books = (author_name and sort_mode == "manual"
+                and not reorder) and manual_ordered or nil,
         })
     end
     if last < total then
@@ -2688,6 +2865,147 @@ function BookSearch:doSearch(query, field)
             string.format("「%s」の検索結果", truncate_middle(query, 40)),
             results)
     end, "検索結果の表示")
+end
+
+-- 現在の本を読了状態にする (本体の読了ダイアログの代わりに
+-- 次の作品を開く場合に使う)。失敗しても開く処理は続ける。
+function BookSearch:markCurrentFinished()
+    pcall(function()
+        local doc_settings = self.ui and self.ui.doc_settings
+        if not doc_settings
+                or type(doc_settings.readSetting) ~= "function"
+                or type(doc_settings.saveSetting) ~= "function" then
+            return
+        end
+        local summary = doc_settings:readSetting("summary")
+        if type(summary) ~= "table" then summary = {} end
+        summary.status = "complete"
+        summary.modified = os.date("%Y-%m-%d", os.time())
+        doc_settings:saveSetting("summary", summary)
+        if type(doc_settings.flush) == "function" then
+            doc_settings:flush()
+        end
+    end)
+end
+
+-- 次の作品を開く。chain の現在位置も次へ進めて保存するので、
+-- 次の作品を読み終わったらさらにその次へつながる。
+function BookSearch:openNextInChain(chain, next_entry)
+    self:markCurrentFinished()
+    local ok, err = pcall(function()
+        self:reloadOrders()
+        local saved = self._open_next_chain
+        if type(saved) == "table" then
+            saved.current_path = next_entry.path
+            saved.saved_at = os.time()
+            self:saveOrderFile()
+        end
+    end)
+    if not ok then
+        logger.warn("BookSearch: open-next chain update failed", err)
+    end
+    self:openBook({ path = next_entry.path, title = next_entry.title })
+end
+
+-- 読了検知。KOReader本体は最終ページの先へ進もうとしたときに
+-- EndOfBook イベントを送る (ReaderPaging/ReaderRolling →
+-- ReaderStatus が読了ダイアログを出す)。
+-- 自由順の著書一覧から開いた本で、設定が確認/自動の場合だけ
+-- 次の作品を提示し、true を返して本体の読了ダイアログと
+-- 重ならないようにする (読了状態は openNextInChain で付ける)。
+-- それ以外 (設定オフ・名前順/更新順/検索結果から開いた・
+-- 最後の作品) は何もせず、本体の通常動作に任せる。
+function BookSearch:onEndOfBook()
+    local handled = false
+    local ok, err = pcall(function()
+        local current_path = self.ui and self.ui.document
+            and self.ui.document.file
+        if type(current_path) ~= "string" then return end
+        self:reloadOrders()
+        local mode = self:openNextMode()
+        if mode == "off" then return end
+        local chain = self._open_next_chain
+        local next_entry, position, total =
+            BookSearch.nextInChain(chain, current_path)
+        if not position then return end -- 対象外の本
+        if not next_entry then
+            -- 自由順の最後の作品。本体の読了ダイアログに任せつつ
+            -- その旨だけ知らせる (同じ本で繰り返し出さない)。
+            if self._open_next_last_notified ~= current_path then
+                self._open_next_last_notified = current_path
+                defer(function()
+                    showInfo("自由順の最後の作品です。", 4)
+                end)
+            end
+            return
+        end
+        -- 次の作品のファイルが無ければ、その先の存在する作品を探す
+        local skipped = 0
+        while next_entry and not is_file(next_entry.path) do
+            skipped = skipped + 1
+            local following, following_position =
+                BookSearch.nextInChain(chain, next_entry.path)
+            if not following then
+                defer(function()
+                    showInfo("次の作品のファイルが見つかりませんでした。", 5)
+                end)
+                return
+            end
+            next_entry = following
+            position = following_position
+        end
+        -- 短時間の二重発火 (ページ送り連打等) では繰り返さない
+        local now = os.time()
+        if self._open_next_prompted_path == current_path
+                and self._open_next_prompted_at
+                and now - self._open_next_prompted_at < 3 then
+            handled = true
+            return
+        end
+        self._open_next_prompted_path = current_path
+        self._open_next_prompted_at = now
+        handled = true
+        local next_title = BookSearch.displayTitle(next_entry)
+        if mode == "auto" then
+            defer(function()
+                safe_call(function()
+                    self:openNextInChain(chain, next_entry)
+                end, "次の作品を開く")
+            end)
+            return
+        end
+        -- 確認モード
+        defer(function()
+            safe_call(function()
+                local dialog
+                dialog = ConfirmBox:new{
+                    text = string.format(
+                        "読み終わりました。\n自由順の次の作品を開きますか？\n\n"
+                        .. "%d / %d: %s%s",
+                        position + 1, total, next_title,
+                        skipped > 0 and string.format(
+                            "\n（ファイルが無い %d 冊を飛ばしました）",
+                            skipped) or ""),
+                    ok_text = "開く",
+                    cancel_text = "開かない",
+                    ok_callback = function()
+                        defer(function()
+                            safe_call(function()
+                                self:openNextInChain(chain, next_entry)
+                            end, "次の作品を開く")
+                        end)
+                    end,
+                }
+                UIManager:show(dialog)
+            end, "次の作品の確認")
+        end)
+    end)
+    if not ok then
+        logger.warn("BookSearch: onEndOfBook failed", err)
+        return nil
+    end
+    if handled then return true end
+    return nil
 end
 
 function BookSearch:openBook(book)
