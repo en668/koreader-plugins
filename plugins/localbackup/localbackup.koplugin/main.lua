@@ -33,7 +33,10 @@ Wi-Fi同期:
     (UDPが届かない環境でもTCPで見つけられるようにするため)。
     見つからない場合はIP直接入力へ誘導する。
     本体の同期はTCPでJSONを1往復する。KOReader同梱のLuaSocket
-    (socket / socket.tcp / socket.udp) と rapidjson を使う。
+    (socket / socket.tcp4 / socket.udp4) と rapidjson を使う。
+    LuaSocket 3 の socket.tcp()/udp() はアドレスファミリー未確定で、
+    bind("*")/setsockname("*") でIPv6側に決まるとIPv4宛て送信が
+    解決失敗し受付もIPv4で待ち受けないため、IPv4専用を使う。
   - 認証はペアリングコード (両端末で同じ数字を設定)。通信は
     暗号化されないため、自宅などの信頼できるWi-Fiでのみ使うこと。
   - 競合解決: 読書位置は進んでいる方、著者履歴は新しい方、
@@ -122,6 +125,25 @@ local lfs = safe_require("libs/libkoreader-lfs", true)
 -- LuaSocket / rapidjson はKOReader同梱。無い環境では同期だけ使えない。
 local ok_socket, socket = pcall(require, "socket")
 if not ok_socket then socket = nil end
+-- IPv4専用ソケットを作る。LuaSocket 3 の socket.tcp()/udp() は
+-- アドレスファミリー未確定のオブジェクトで、内部ソケットが
+-- 無効な間は setoption が必ず失敗し、bind("*")/setsockname("*")
+-- でIPv6側に決まるとIPv4宛て sendto が
+-- "hostname nor servname provided, or not known" で全滅し、
+-- TCP受付もIPv6のみ待ち受けてIPv4の相手が無応答になる
+-- (実機診断 v1.2.3)。tcp4()/udp4() があれば必ずそちらを使う。
+local function new_tcp_socket()
+    if not socket then return nil, "socket unavailable" end
+    if socket.tcp4 then return socket.tcp4() end
+    if socket.tcp then return socket.tcp() end
+    return nil, "socket.tcp4/tcp unavailable"
+end
+local function new_udp_socket()
+    if not socket then return nil, "socket unavailable" end
+    if socket.udp4 then return socket.udp4() end
+    if socket.udp then return socket.udp() end
+    return nil, "socket.udp4/udp unavailable"
+end
 local json = nil
 for _, name in ipairs({ "rapidjson", "dkjson", "json" }) do
     local ok, mod = pcall(require, name)
@@ -1665,7 +1687,8 @@ function LocalBackup:syncEssentialErrorText()
             .. "Wi-Fi同期は使えません。\n"
             .. table.concat(failed, ", ")
     end
-    if not socket or not socket.tcp or not socket.udp then
+    if not socket or not (socket.tcp4 or socket.tcp)
+            or not (socket.udp4 or socket.udp) then
         return "LuaSocket (socket) が使えないため同期できません。"
     end
     if not json then
@@ -2130,14 +2153,14 @@ function LocalBackup:localIPCandidates()
         seen[ip] = true
         candidates[#candidates + 1] = ip
     end
-    if socket and socket.udp then
+    if socket and (socket.udp4 or socket.udp) then
         -- LANのゲートウェイらしき宛先への経路からWi-Fi側IPを拾う
         for _, probe in ipairs({
             "192.168.1.1", "192.168.0.1", "10.0.0.1", "172.16.0.1",
             "8.8.8.8",
         }) do
             pcall(function()
-                local udp = socket.udp()
+                local udp = new_udp_socket()
                 if not udp then return end
                 udp:setpeername(probe, 80)
                 add((udp:getsockname()))
@@ -2258,17 +2281,17 @@ function LocalBackup:discoverPeers(timeout_sec)
         tcp_tried = 0, tcp_connected = 0, tcp_refused = 0,
         tcp_timeout = 0, started = now_sec(),
     }
-    local udp = socket.udp()
+    local udp = new_udp_socket()
     if not udp then return peers, diag end
     diag.udp_options = set_udp_options(udp)
     -- 受付側の存在通知は SYNC_PORT 宛てブロードキャストで届くため、
     -- 探す側も同じポートで待ち受ける (旧版は空きポートで待っていた
     -- ため存在通知を受け取れなかった)。取れなければ空きポートへ。
-    local bind_ok, bind_err = udp:setsockname("*", SYNC_PORT)
+    local bind_ok, bind_err = udp:setsockname("0.0.0.0", SYNC_PORT)
     diag.bind_port = SYNC_PORT
     if not bind_ok then
         diag.bind_error = tostring(bind_err)
-        bind_ok, bind_err = udp:setsockname("*", 0)
+        bind_ok, bind_err = udp:setsockname("0.0.0.0", 0)
         diag.bind_port = 0
         if not bind_ok then diag.bind_error = tostring(bind_err) end
     end
@@ -2362,7 +2385,7 @@ function LocalBackup:discoverPeers(timeout_sec)
         end
     end
     local function tcp_scan()
-        if not socket.tcp then return end
+        if not (socket.tcp4 or socket.tcp) then return end
         local index = 1
         while index <= #unicast and #peers == 0
                 and now_sec() < deadline do
@@ -2371,7 +2394,7 @@ function LocalBackup:discoverPeers(timeout_sec)
                 local target = unicast[index]
                 if not target then break end
                 index = index + 1
-                local conn = socket.tcp()
+                local conn = new_tcp_socket()
                 if conn then
                     diag.tcp_tried = diag.tcp_tried + 1
                     conn:settimeout(0)
@@ -2485,7 +2508,7 @@ function LocalBackup:syncWithPeer(ip)
     if essential then showInfo(essential, 6) return end
     showInfo("同期中…\n相手: " .. ip, 3)
     pcall(function() UIManager:forceRePaint() end)
-    local conn, err = socket.tcp()
+    local conn, err = new_tcp_socket()
     if not conn then
         showInfo("接続を作れませんでした。", 5)
         return
@@ -2594,14 +2617,14 @@ function LocalBackup:startReceiving()
             .. "\nポート: " .. SYNC_PORT, 6)
         return
     end
-    local server, err = socket.tcp()
+    local server, err = new_tcp_socket()
     if not server then
         showInfo("受付を開始できませんでした。\n"
             .. tostring(err), 8)
         return
     end
     pcall(function() server:setoption("reuseaddr", true) end)
-    local ok, bind_err = server:bind("*", SYNC_PORT)
+    local ok, bind_err = server:bind("0.0.0.0", SYNC_PORT)
     if not ok then
         server:close()
         showInfo("受付を開始できませんでした (TCP待ち受け失敗)。\n"
@@ -2623,13 +2646,38 @@ function LocalBackup:startReceiving()
         local _, port = server:getsockname()
         if type(port) == "number" then bound_port = port end
     end)
+    -- 自己接続テスト: 自分のIPv4ポートへ実際に接続して、
+    -- listen成功表示だけでなくIPv4で待ち受けているか実測する。
+    local self_test_ok, self_test_err = false, nil
+    pcall(function()
+        local probe, probe_err = new_tcp_socket()
+        if not probe then
+            self_test_err = tostring(probe_err)
+            return
+        end
+        probe:settimeout(1)
+        local conn_ok, conn_err = probe:connect("127.0.0.1", SYNC_PORT)
+        if not conn_ok then
+            self_test_err = tostring(conn_err)
+            probe:close()
+            return
+        end
+        local accepted = server:accept()
+        if accepted then accepted:close() end
+        -- 接続が成立していれば待ち受けは生きている
+        self_test_ok = true
+        if not accepted then self_test_err = "accept未確認" end
+        probe:close()
+    end)
+    self._self_test_ok = self_test_ok
+    self._self_test_err = self_test_err
     -- 発見要求を受けるUDP。bind失敗を握りつぶさず画面へ出す
-    local udp, udp_err = socket.udp()
+    local udp, udp_err = new_udp_socket()
     local udp_ok = false
     local udp_options = nil
     if udp then
         udp_options = set_udp_options(udp)
-        local ok2, err2 = udp:setsockname("*", SYNC_PORT)
+        local ok2, err2 = udp:setsockname("0.0.0.0", SYNC_PORT)
         if ok2 then
             udp_ok = true
             udp:settimeout(0)
@@ -2672,6 +2720,13 @@ function LocalBackup:startReceiving()
             .. "Wi-Fiに接続されているか、VPNやモバイル回線が"
             .. "優先されていないか確認してください。"
     end
+    if not self_test_ok then
+        warning = warning .. "\n※自己接続テストに失敗しました ("
+            .. tostring(self_test_err) .. ")。"
+            .. "IPv4で待ち受けできていない可能性があります。"
+            .. "KOReaderを完全終了して再起動し、もう一度"
+            .. "受付を開始してください。"
+    end
     if not udp_ok then
         warning = warning .. "\n※自動発見用UDPの待ち受けに"
             .. "失敗しました (" .. tostring(udp_err) .. ")。"
@@ -2682,14 +2737,16 @@ function LocalBackup:startReceiving()
         text = string.format(
             "同期の受付中です。\n\n"
             .. "この端末: %s\nIPアドレス:\n%s\n"
-            .. "ポート: %d (TCP待ち受け: OK / 自動発見UDP: %s)\n"
+            .. "ポート: %d (TCP待ち受け: %s / 自動発見UDP: %s)\n"
             .. "ペアリングコード: %s\n\n"
             .. "もう一方の端末で「同期相手を探して同期」を"
             .. "実行してください。見つからない場合は上の"
             .. "Wi-Fi候補のIPを直接入力してください。\n"
             .. "3分で自動的に受付を終了します。%s",
             self:deviceName(), table.concat(ip_lines, "\n"),
-            bound_port, udp_ok and "OK" or "失敗",
+            bound_port,
+            self_test_ok and "OK (自己接続確認済み)" or "要確認",
+            udp_ok and "OK" or "失敗",
             self:pairingCode(), warning),
         ok_text = "受付をやめる",
         cancel_text = "閉じる（受付は続く）",
@@ -3165,6 +3222,9 @@ function LocalBackup:showSyncStatus()
             lines[#lines + 1] = "UDPオプション: "
                 .. self._udp_options
         end
+        lines[#lines + 1] = "自己接続テスト: "
+            .. (self._self_test_ok and "OK"
+                or ("失敗 (" .. tostring(self._self_test_err) .. ")"))
         if diag.last_error then
             lines[#lines + 1] = "受付中のエラー: "
                 .. tostring(diag.last_error)
@@ -3390,6 +3450,8 @@ LocalBackup._test = {
         build_discover_targets = build_discover_targets,
         classify_connect_error = classify_connect_error,
         udp_sendto = udp_sendto,
+        new_tcp_socket = new_tcp_socket,
+        new_udp_socket = new_udp_socket,
         code_matches = code_matches,
         deep_equal = deep_equal,
     },
