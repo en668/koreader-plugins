@@ -119,9 +119,13 @@ local BookSearch = WidgetContainer:extend{
 -- ページ切替だけは重なりを深くしないため同一Menu内の差し替えとし、
 -- 従来どおり defer する (その分、ページ切替時のみ点滅しうる)。
 -- TouchMenuや検索ダイアログが閉じる処理と重なる表示も defer する。
--- 起動時の著者一覧表示は、ファイルブラウザと読書画面で
--- 複数回initされても1回の起動で1度だけにするための共有状態。
-local startup_authors_state = { scheduled = false, done = false }
+-- 本体の「起動時の画面」(start_with) に追加する選択肢の値。
+-- 本体は未知の値だとファイルブラウザで起動するため、プラグインが
+-- 無効化されても起動できなくなることはない。
+local START_WITH_AUTHORS = "booksearch_authors"
+-- 起動画面としての著者一覧は1回の起動で1度だけ表示する
+-- (本を閉じてファイルブラウザへ戻るたびに出さない)。
+local startup_authors_done = false
 
 local function defer(fn)
     if UIManager.nextTick then
@@ -263,12 +267,68 @@ local function hook_menu_sorter()
     return true
 end
 
+-- 本体の「起動時の画面」選択 (引き出しアイコンの設定メニュー内、
+-- ファイルブラウザ／履歴／お気に入り／フォルダーショートカット／
+-- 最後に開いた書籍) に「著者一覧（2冊以上）」を追加する。
+-- 公式 FileManagerMenu:getStartWithMenuTable が返すテーブルへ
+-- 項目を足し、text_func の表示も差し替える。選択時は本体と
+-- 同じく G_reader_settings の start_with へ値を保存するだけ。
+local function hook_start_with_menu()
+    local ok, FileManagerMenu = pcall(require,
+        "apps/filemanager/filemanagermenu")
+    if not ok or type(FileManagerMenu) ~= "table"
+            or type(FileManagerMenu.getStartWithMenuTable) ~= "function" then
+        return false
+    end
+    if FileManagerMenu._booksearch_start_with_hooked then return true end
+    local original = FileManagerMenu.getStartWithMenuTable
+    FileManagerMenu.getStartWithMenuTable = function(menu_self, ...)
+        local item = original(menu_self, ...)
+        if type(item) ~= "table"
+                or type(item.sub_item_table) ~= "table" then
+            return item
+        end
+        for _, sub in ipairs(item.sub_item_table) do
+            if sub._booksearch_start_with_authors then return item end
+        end
+        table.insert(item.sub_item_table, {
+            text = "著者一覧（2冊以上）",
+            _booksearch_start_with_authors = true,
+            checked_func = function()
+                return G_reader_settings:readSetting("start_with")
+                    == START_WITH_AUTHORS
+            end,
+            callback = function()
+                G_reader_settings:saveSetting("start_with",
+                    START_WITH_AUTHORS)
+            end,
+            radio = true,
+        })
+        local original_text_func = item.text_func
+        item.text_func = function(...)
+            if G_reader_settings:readSetting("start_with")
+                    == START_WITH_AUTHORS then
+                return "起動時の画面: 著者一覧（2冊以上）"
+            end
+            if type(original_text_func) == "function" then
+                return original_text_func(...)
+            end
+            return "起動時の画面"
+        end
+        return item
+    end
+    FileManagerMenu._booksearch_start_with_hooked = true
+    return true
+end
+
 pcall(ensure_default_orders)
 pcall(hook_menu_sorter)
+pcall(hook_start_with_menu)
 
 function BookSearch:init()
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
+    pcall(hook_start_with_menu)
     -- ファイルブラウザで本を長押ししたときのメニューに
     -- 「同作者の著書一覧」を追加する (v1.14.0)。
     -- 公式API FileManager:addFileDialogButtons(row_id, row_func) を使う。
@@ -321,12 +381,16 @@ function BookSearch:init()
             logger.warn("BookSearch: registerToMainMenu failed", err)
         end
     end
-    -- 起動時の著者一覧表示 (設定オンの場合のみ、少し遅らせて出す)
+    -- 本体の「起動時の画面」で著者一覧（2冊以上）が選ばれている
+    -- 場合だけ、起動画面として表示する。ファイルブラウザ側の
+    -- init でのみ判定する (読書画面では出さない)。本体は未知の
+    -- start_with 値ではファイルブラウザで起動するので、その上に
+    -- 一覧を出し、閉じればファイルブラウザに戻る。
     local ok_startup, err_startup = pcall(function()
-        self:scheduleStartupAuthors()
+        self:showStartupAuthorsIfSelected()
     end)
     if not ok_startup then
-        logger.warn("BookSearch: scheduleStartupAuthors failed",
+        logger.warn("BookSearch: showStartupAuthorsIfSelected failed",
             err_startup)
     end
 end
@@ -384,16 +448,6 @@ function BookSearch:addToMainMenu(menu_items)
                         callback = function() self:setOpenNextMode("auto") end,
                     },
                 },
-            },
-            {
-                text = "起動時に著者一覧を表示（2冊以上）",
-                checked_func = function()
-                    return self:startupAuthorsEnabled()
-                end,
-                callback = function()
-                    self:setStartupAuthorsEnabled(
-                        not self:startupAuthorsEnabled())
-                end,
             },
             {
                 text = "索引を再スキャン",
@@ -1888,7 +1942,6 @@ function BookSearch:loadOrders()
     self._author_list_sort_mode = "name"
     self._open_next_mode = "off"
     self._open_next_chain = nil
-    self._startup_authors = false
     local ok, settings = pcall(LuaSettings.open, LuaSettings,
         self:orderPath())
     if ok and settings then
@@ -1927,12 +1980,6 @@ function BookSearch:loadOrders()
         end)
         if ok_next_mode and BookSearch.isOpenNextMode(next_mode) then
             self._open_next_mode = next_mode
-        end
-        local ok_startup, startup_authors = pcall(function()
-            return settings:readSetting("startup_authors")
-        end)
-        if ok_startup and startup_authors == true then
-            self._startup_authors = true
         end
         local ok_chain, chain = pcall(function()
             return settings:readSetting("open_next_chain")
@@ -1984,8 +2031,10 @@ function BookSearch:saveOrderFile()
     settings:saveSetting("open_next_mode", self:openNextMode())
     -- nil の保存は環境により扱いが違うため、無い場合は false にする
     settings:saveSetting("open_next_chain", self._open_next_chain or false)
-    settings:saveSetting("startup_authors",
-        self:startupAuthorsEnabled())
+    -- v1.15.0の起動時表示設定は廃止。残っていたら消す。
+    if type(settings.delSetting) == "function" then
+        pcall(settings.delSetting, settings, "startup_authors")
+    end
     settings:flush()
 end
 
@@ -2038,7 +2087,6 @@ function BookSearch:reloadOrders()
     self._author_list_sort_mode = nil
     self._open_next_mode = nil
     self._open_next_chain = nil
-    self._startup_authors = nil
     return self:loadOrders()
 end
 
@@ -2061,36 +2109,26 @@ function BookSearch:setOpenNextMode(mode)
     end
 end
 
--- 起動時に著者一覧 (著書2冊以上の著者のみ) を表示するか。
--- 既定はオフ。通常の著者一覧の表示には影響しない。
-function BookSearch:startupAuthorsEnabled()
-    self:loadOrders()
-    return self._startup_authors == true
+-- 本体の「起動時の画面」で著者一覧（2冊以上）が選ばれているか。
+function BookSearch:startWithAuthorsSelected()
+    local ok, value = pcall(function()
+        return G_reader_settings:readSetting("start_with")
+    end)
+    return ok and value == START_WITH_AUTHORS
 end
 
-function BookSearch:setStartupAuthorsEnabled(enabled)
-    self:reloadOrders()
-    self._startup_authors = enabled == true
-    local ok, err = pcall(function() self:saveOrderFile() end)
-    if not ok then
-        logger.warn("BookSearch: startup authors save failed", err)
-        showInfo("設定を保存できませんでした。", 4)
+-- 起動画面としての著者一覧表示。索引が無い・対象の著者が
+-- いない場合は何も表示せず、ファイルブラウザのままにする。
+function BookSearch:showStartupAuthorsIfSelected()
+    if startup_authors_done then return end
+    -- 読書画面側 (addFileDialogButtons が無い) では判定しない。
+    -- 起動画面が著者一覧なら本体はファイルブラウザで起動する。
+    if not self.ui
+            or type(self.ui.addFileDialogButtons) ~= "function" then
         return
     end
-    if self._startup_authors then
-        showInfo("次回起動時から、著書が2冊以上ある著者の\n"
-            .. "一覧を表示します。", 4)
-    else
-        showInfo("起動時の著者一覧表示をオフにしました。", 3)
-    end
-end
-
--- 起動時の著者一覧表示本体。索引が無い・対象の著者がいない場合は
--- 起動のたびに邪魔をしないよう何も表示しない (索引作成の提案もしない)。
-function BookSearch:showStartupAuthors()
-    if startup_authors_state.done then return end
-    startup_authors_state.done = true
-    if not self:startupAuthorsEnabled() then return end
+    startup_authors_done = true
+    if not self:startWithAuthorsSelected() then return end
     if not essential_ok() then return end
     local ok, index = pcall(function() return self:loadIndex() end)
     if not ok or not index or type(index.books) ~= "table"
@@ -2104,36 +2142,12 @@ function BookSearch:showStartupAuthors()
     local groups = BookSearch.filterAuthorGroups(
         BookSearch.groupByAuthor(index.books), 2)
     if #groups == 0 then return end
-    self:showAuthors(1, false, { min_books = 2 })
-end
-
-function BookSearch:scheduleStartupAuthors()
-    if startup_authors_state.scheduled
-            or startup_authors_state.done then
-        return
-    end
-    -- 最初のinitで判定する。オフならこの起動では表示せず、
-    -- 後からオンにしても次回起動時から反映する。
-    if not self:startupAuthorsEnabled() then
-        startup_authors_state.done = true
-        return
-    end
-    startup_authors_state.scheduled = true
-    local function run()
-        startup_authors_state.scheduled = false
-        local ok, err = pcall(function() self:showStartupAuthors() end)
-        if not ok then
-            logger.warn("BookSearch: startup authors failed", err)
-        end
-    end
-    -- 起動直後の画面 (ファイルブラウザ／最後に開いた書籍／履歴等) が
-    -- 落ち着いてから、その上に重ねて表示する。閉じれば元の画面に戻る。
-    if UIManager.scheduleIn then
-        local ok = pcall(UIManager.scheduleIn, UIManager, 1, run)
-        if ok then return end
-    end
-    startup_authors_state.scheduled = false
-    defer(run)
+    -- 起動直後のファイルブラウザが落ち着いてから表示する。
+    defer(function()
+        safe_call(function()
+            self:showAuthors(1, false, { min_books = 2 })
+        end, "起動時の著者一覧の表示")
+    end)
 end
 
 -- 自由順の著書一覧から本を開くときに、その並びを覚える。
