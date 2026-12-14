@@ -1397,17 +1397,25 @@ end
 
 ----------------------------------------------------------------------
 -- 著書一覧の並び順切り替えと手動並び替え (v1.9.0、v1.10.0で切り替え化)
+-- 著者一覧の並び順切り替えと履歴順 (v1.11.0)
 --
 -- 作品名にナンバリングが無い著者では名前順が作品順にならないため、
 -- 著者ごとに手動の順序 (自由順) を保存できるようにする。
 -- 表示順は「名前順 / 自由 / 更新順 (新しい順)」を切り替えボタンで
 -- 選べ、切り替えても手動順は消えない。切り替え状態も著者ごとに
 -- 記憶する。検索結果一覧は「名前順 / 更新順」の切り替えのみ。
+-- 著者一覧は「名前順 / 履歴順 / 冊数順」を切り替えボタンで選べ、
+-- 切り替え状態を記憶する。履歴順は、最後に著書一覧を開いた著者が
+-- 先頭に来る順序で、開いたことのない著者は後ろに名前順で並ぶ。
 -- 保存先: settings/booksearch_order.lua
 --   orders = { [著者キー] = { name=著者名,
 --       entries={ {path=, title=, authors=}, ... } } }
 --   sort_modes = { [著者キー] = "name"|"manual"|"updated",
 --       ["\0search"] = "name"|"updated" }
+--   author_history = { [著者キー] = { name=著者名,
+--       last_opened=著書一覧を最後に開いた日時, seq=通し番号 } }
+--   author_history_seq = 履歴の通し番号 (同じ秒に開いた場合の順序用)
+--   author_list_sort_mode = "name"|"history"|"count"
 -- 本の識別はパスを基本とし、パスが変わった (移動・改名) 場合は
 -- 題名＋著者の一致で引き継ぐ。保存順に無い新しい本は末尾へ
 -- 名前順で追加し、消えた本は順序から外れる。
@@ -1434,6 +1442,94 @@ function BookSearch.nextSortMode(mode, allow_manual)
         return "updated"
     end
     return "name"
+end
+
+-- 著者一覧の並び順 (v1.11.0)。履歴順は最後に著書一覧を開いた
+-- 著者が先頭に来る順序、冊数順は冊数の多い順。
+BookSearch.AUTHOR_SORT_MODES = { "name", "history", "count" }
+BookSearch.AUTHOR_SORT_LABELS = {
+    name = "名前順",
+    history = "履歴順",
+    count = "冊数順",
+}
+BookSearch.UNKNOWN_AUTHOR_NAME = "(著者不明)"
+
+function BookSearch.isAuthorSortMode(mode)
+    return mode == "name" or mode == "history" or mode == "count"
+end
+
+-- 著者一覧の次の並び順を返す (名前順 → 履歴順 → 冊数順)。
+function BookSearch.nextAuthorSortMode(mode)
+    if mode == "name" then
+        return "history"
+    elseif mode == "history" then
+        return "count"
+    end
+    return "name"
+end
+
+-- 履歴レコードから「最後に開いた日時」と通し番号を取り出す。
+-- 数値そのものが入っている形にも耐える。
+local function author_history_values(record)
+    if type(record) == "number" then
+        return record, 0
+    end
+    if type(record) == "table" then
+        local opened = record.last_opened or record.opened_at
+        if type(opened) ~= "number" then opened = 0 end
+        local seq = record.seq
+        if type(seq) ~= "number" then seq = 0 end
+        return opened, seq
+    end
+    return 0, 0
+end
+
+-- 著者グループ (groupByAuthor の戻り値) を指定の並び順に並べた
+-- 新しい配列を返す (元の配列は変更しない)。
+--   name:    著者名の正規化順
+--   history: 最後に著書一覧を開いた著者が先頭。開いたことのない
+--            著者は後ろに名前順で並ぶ
+--   count:   冊数の多い順 (同数は名前順)
+-- 「(著者不明)」はどの並び順でも最後に置く。
+function BookSearch.sortAuthorGroups(groups, mode, history)
+    if not BookSearch.isAuthorSortMode(mode) then mode = "name" end
+    if type(history) ~= "table" then history = {} end
+    local sorted = {}
+    for _, group in ipairs(groups or {}) do
+        if type(group) == "table" and type(group.name) == "string" then
+            local opened, seq = author_history_values(
+                history[BookSearch.normalize(group.name)])
+            sorted[#sorted + 1] = {
+                group = group,
+                _key = BookSearch.normalize(group.name),
+                _unknown = group.name == BookSearch.UNKNOWN_AUTHOR_NAME,
+                _opened = opened,
+                _seq = seq,
+                _count = type(group.books) == "table" and #group.books or 0,
+            }
+        end
+    end
+    table.sort(sorted, function(a, b)
+        if a._unknown ~= b._unknown then return b._unknown end
+        if mode == "history" then
+            local a_has = a._opened > 0 or a._seq > 0
+            local b_has = b._opened > 0 or b._seq > 0
+            if a_has ~= b_has then return a_has end
+            if a_has and b_has then
+                if a._opened ~= b._opened then
+                    return a._opened > b._opened
+                end
+                if a._seq ~= b._seq then return a._seq > b._seq end
+            end
+        elseif mode == "count" then
+            if a._count ~= b._count then return a._count > b._count end
+        end
+        if a._key ~= b._key then return a._key < b._key end
+        return a.group.name < b.group.name
+    end)
+    local out = {}
+    for _, entry in ipairs(sorted) do out[#out + 1] = entry.group end
+    return out
 end
 
 function BookSearch.authorOrderKey(author_name)
@@ -1574,6 +1670,9 @@ function BookSearch:loadOrders()
     if type(self._orders) == "table" then return self._orders end
     self._orders = {}
     self._sort_modes = {}
+    self._author_history = {}
+    self._author_history_seq = 0
+    self._author_list_sort_mode = "name"
     local ok, settings = pcall(LuaSettings.open, LuaSettings,
         self:orderPath())
     if ok and settings then
@@ -1589,6 +1688,24 @@ function BookSearch:loadOrders()
         if ok_modes and type(modes) == "table" then
             self._sort_modes = modes
         end
+        local ok_history, history = pcall(function()
+            return settings:readSetting("author_history")
+        end)
+        if ok_history and type(history) == "table" then
+            self._author_history = history
+        end
+        local ok_seq, seq = pcall(function()
+            return settings:readSetting("author_history_seq")
+        end)
+        if ok_seq and type(seq) == "number" and seq > 0 then
+            self._author_history_seq = math.floor(seq)
+        end
+        local ok_mode, mode = pcall(function()
+            return settings:readSetting("author_list_sort_mode")
+        end)
+        if ok_mode and BookSearch.isAuthorSortMode(mode) then
+            self._author_list_sort_mode = mode
+        end
     else
         logger.warn("BookSearch: order file open failed", settings)
     end
@@ -1603,14 +1720,31 @@ function BookSearch:loadSortModes()
     return self._sort_modes
 end
 
--- orders と sort_modes をまとめて保存する。片方だけ書くと
--- もう片方が消える形にはしない (LuaSettingsはキー単位だが、
--- 保存経路を1つにしておく)。
+function BookSearch:loadAuthorHistory()
+    self:loadOrders()
+    if type(self._author_history) ~= "table" then
+        self._author_history = {}
+    end
+    if type(self._author_history_seq) ~= "number"
+            or self._author_history_seq < 0 then
+        self._author_history_seq = 0
+    end
+    return self._author_history
+end
+
+-- orders / sort_modes / 著者履歴 / 著者一覧の並び順をまとめて
+-- 保存する。片方だけ書くと他が消える形にはしない
+-- (LuaSettingsはキー単位だが、保存経路を1つにしておく)。
 function BookSearch:saveOrderFile()
     local settings = LuaSettings:open(self:orderPath())
     if not settings then error("並び順ファイルを開けませんでした") end
     settings:saveSetting("orders", self:loadOrders())
     settings:saveSetting("sort_modes", self:loadSortModes())
+    settings:saveSetting("author_history", self:loadAuthorHistory())
+    settings:saveSetting("author_history_seq",
+        math.floor(self._author_history_seq or 0))
+    settings:saveSetting("author_list_sort_mode",
+        self:authorListSortMode())
     settings:flush()
 end
 
@@ -1633,6 +1767,50 @@ function BookSearch:setSortMode(key, mode)
     if not BookSearch.isSortMode(mode) then return end
     self:loadSortModes()[key] = mode
     self:saveOrderFile()
+end
+
+-- 著者一覧の並び順を返す。未設定・不正な値は名前順。
+function BookSearch:authorListSortMode()
+    self:loadOrders()
+    if BookSearch.isAuthorSortMode(self._author_list_sort_mode) then
+        return self._author_list_sort_mode
+    end
+    return "name"
+end
+
+-- 著者一覧の並び順の切り替え状態を保存する。
+function BookSearch:setAuthorListSortMode(mode)
+    if not BookSearch.isAuthorSortMode(mode) then return end
+    self:loadOrders()
+    self._author_list_sort_mode = mode
+    self:saveOrderFile()
+end
+
+-- 著書一覧を開いた著者と日時を記録する (履歴順用)。
+-- 同じ秒に続けて開いても順序が分かるよう通し番号も付ける。
+-- 記録に失敗しても著書一覧の表示は止めない。
+-- 戻り値: 記録できたか
+function BookSearch:recordAuthorOpened(author_name, opened_at)
+    if type(author_name) ~= "string" or author_name == ""
+            or author_name == BookSearch.UNKNOWN_AUTHOR_NAME then
+        return false
+    end
+    local ok, err = pcall(function()
+        local history = self:loadAuthorHistory()
+        self._author_history_seq = (self._author_history_seq or 0) + 1
+        history[BookSearch.authorOrderKey(author_name)] = {
+            name = sanitize_text(author_name, 100),
+            last_opened = type(opened_at) == "number" and opened_at
+                or os.time(),
+            seq = self._author_history_seq,
+        }
+        self:saveOrderFile()
+    end)
+    if not ok then
+        logger.warn("BookSearch: author history save failed", err)
+        return false
+    end
+    return true
 end
 
 function BookSearch:savedOrderEntries(author_name)
@@ -2304,6 +2482,12 @@ function BookSearch:showAuthors(offset, replace)
             showInfo("索引に本がありません。\n索引を再スキャンしてください。", 5)
             return
         end
+        -- 並び順 (名前順 / 履歴順 / 冊数順) を切り替えボタンで選べる。
+        -- 履歴順は最後に著書一覧を開いた著者が先頭に来る。
+        -- 切り替え状態は記憶され、次回表示時も同じ並び順になる。
+        local author_sort_mode = self:authorListSortMode()
+        groups = BookSearch.sortAuthorGroups(groups, author_sort_mode,
+            self:loadAuthorHistory())
         -- 著者が多い場合もMenuへ一度に渡しすぎないよう分割する
         local total = #groups
         if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
@@ -2314,6 +2498,25 @@ function BookSearch:showAuthors(offset, replace)
                 offset, last, total)
         end
         local items = {}
+        if total > 1 then
+            -- 並び順切り替えボタン。タップで次の並び順へ循環する
+            -- (著書一覧の切り替えボタンと同じ操作感)。
+            local next_mode = BookSearch.nextAuthorSortMode(author_sort_mode)
+            items[#items + 1] = {
+                text = string.format("並び順: %s ▸",
+                    BookSearch.AUTHOR_SORT_LABELS[author_sort_mode]),
+                mandatory = string.format("次は%s",
+                    BookSearch.AUTHOR_SORT_LABELS[next_mode]),
+                callback = function()
+                    defer(function()
+                        safe_call(function()
+                            self:setAuthorListSortMode(next_mode)
+                            self:showAuthors(1, true)
+                        end, "著者一覧の並び順の切り替え")
+                    end)
+                end,
+            }
+        end
         if offset > 1 then
             items[#items + 1] = {
                 text = string.format("← 前の %d 人", LIST_CHUNK),
@@ -2334,6 +2537,9 @@ function BookSearch:showAuthors(offset, replace)
                     -- 上に重ねる。defer しないことで、タップ反転の
                     -- 描画と一覧表示が分かれず点滅しない見込み。
                     safe_call(function()
+                        -- 履歴順用に、著書一覧を開いた著者と日時を
+                        -- 記録する (失敗しても表示は続ける)。
+                        self:recordAuthorOpened(group.name)
                         self:showBookList(group.name, group.books, true, 1, false,
                             { author_name = group.name })
                     end, "著書一覧の表示")
