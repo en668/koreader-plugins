@@ -40,7 +40,10 @@ Wi-Fi同期:
   - 認証はペアリングコード (両端末で同じ数字を設定)。通信は
     暗号化されないため、自宅などの信頼できるWi-Fiでのみ使うこと。
   - 読書履歴は本ごとに最終読書日時の新しい方を採用し、並びは
-    最終読書日時順にする。読書統計はページ単位イベント
+    最終読書日時順にする。端末にファイルが無い本・まだ開いて
+    いない本も履歴に残し、冊数を両端末で揃える (ファイルが
+    無い本は薄く表示され、選択できない。後から同じ場所へ
+    ファイルを置けば通常の履歴として使える)。読書統計はページ単位イベント
     (statistics.sqlite3 の page_stat_data) を和集合で統合し、
     同じ本・同じページ・同じ開始時刻のイベントは重複排除する
     (duration は大きい方)。統計DBが無い端末では統計だけ飛ばす。
@@ -1534,30 +1537,78 @@ local function valid_history(entry)
 end
 
 -- 履歴リスト同士を統合する。本ごとに新しい方を採用し、
--- 最終読書日時の新しい順に並べる。戻り値: 統合リスト, 統計
+-- 最終読書日時の新しい順に並べる。識別キーが端末で違う
+-- (片方だけ partial_md5 が取れている等) 場合も、題名＋著者や
+-- ファイル名で同じ本とみなして二重に数えない。
+-- 戻り値: 統合リスト, 統計
 local function merge_history(local_list, remote_list)
-    local by_key = {}
+    local items = {}
     local stats = { local_only = 0, remote_only = 0, both = 0, invalid = 0 }
+    local function find_existing(entry)
+        for _, item in ipairs(items) do
+            local cur = item.entry
+            if entry.hash and cur.hash and entry.hash == cur.hash then
+                return item
+            end
+            local ta_e = normalize(entry.title) .. "\n"
+                .. normalize(entry.authors)
+            local ta_c = normalize(cur.title) .. "\n"
+                .. normalize(cur.authors)
+            if normalize(entry.title) ~= "" and ta_e == ta_c then
+                return item
+            end
+            -- ファイル名が同じで、少なくとも片方の識別情報が
+            -- 欠けている場合は同じ本とみなす (両方に別々の
+            -- hash/題名がある場合は別本として残す)
+            if normalize(entry.filename) ~= ""
+                    and normalize(entry.filename)
+                        == normalize(cur.filename)
+                    and (not entry.hash or not cur.hash)
+                    and (normalize(entry.title) == ""
+                        or normalize(cur.title) == ""
+                        or normalize(entry.title)
+                            == normalize(cur.title)
+                        or normalize(entry.title)
+                            == normalize(filename_of(entry.filename))
+                        or normalize(cur.title)
+                            == normalize(filename_of(cur.filename))) then
+                return item
+            end
+        end
+        return nil
+    end
     local function add(entry, side)
         if not valid_history(entry) then
             stats.invalid = stats.invalid + 1
             return
         end
-        local key = position_key(entry)
-        local cur = by_key[key]
+        local cur = find_existing(entry)
         if cur then
-            if (tonumber(entry.time) or 0) > (tonumber(cur.entry.time) or 0) then
-                cur.entry = entry
+            if (tonumber(entry.time) or 0)
+                    > (tonumber(cur.entry.time) or 0) then
+                -- 新しい方を採用しつつ、欠けた識別情報は補う
+                local merged_entry = {}
+                for k, v in pairs(cur.entry) do merged_entry[k] = v end
+                for k, v in pairs(entry) do
+                    if v ~= nil and v ~= "" then merged_entry[k] = v end
+                end
+                cur.entry = merged_entry
+            else
+                for k, v in pairs(entry) do
+                    if cur.entry[k] == nil or cur.entry[k] == "" then
+                        cur.entry[k] = v
+                    end
+                end
             end
             if cur.side ~= side then cur.side = "both" end
         else
-            by_key[key] = { entry = entry, side = side }
+            items[#items + 1] = { entry = entry, side = side }
         end
     end
     for _, e in ipairs(local_list or {}) do add(e, "local") end
     for _, e in ipairs(remote_list or {}) do add(e, "remote") end
     local merged = {}
-    for _, v in pairs(by_key) do
+    for _, v in ipairs(items) do
         merged[#merged + 1] = v.entry
         if v.side == "local" then stats.local_only = stats.local_only + 1
         elseif v.side == "remote" then stats.remote_only = stats.remote_only + 1
@@ -2171,12 +2222,34 @@ function LocalBackup:collectHistory(local_entries)
             local known = by_path[item.file]
             if not known and is_file(item.file) then
                 known = self:positionEntry(item.file, nil)
+                if not known then
+                    -- 進捗が無くても hash/題名だけは拾う
+                    -- (相手端末との対応付けに使う)
+                    local ok_ds, ds = pcall(function()
+                        return DocSettings:open(item.file) end)
+                    if ok_ds and ds and type(ds.data) == "table" then
+                        local props = type(ds.data.doc_props) == "table"
+                            and ds.data.doc_props or {}
+                        known = {
+                            hash = type(ds.data.partial_md5_checksum)
+                                    == "string"
+                                and ds.data.partial_md5_checksum or nil,
+                            title = type(props.title) == "string"
+                                    and props.title ~= ""
+                                and props.title or filename_of(item.file),
+                            authors = type(props.authors) == "string"
+                                and props.authors or "",
+                        }
+                    end
+                end
             end
             entries[#entries + 1] = {
                 hash = known and known.hash or nil,
                 title = known and known.title or filename_of(item.file),
                 authors = known and known.authors or "",
                 filename = filename_of(item.file),
+                -- 相手端末でファイルが無い場合の履歴エントリ用パス
+                path = item.file,
                 time = math.floor(item.time),
             }
         end
@@ -2184,53 +2257,189 @@ function LocalBackup:collectHistory(local_entries)
     return entries
 end
 
+-- ホーム配下の書籍ファイルをファイル名で索引する
+-- (まだ開いていない本も履歴へ対応付けるため)。一意なものだけ残す。
+function LocalBackup:homeBookIndexByFilename()
+    local by_file = {}
+    -- ホームフォルダに加え、既存履歴の本があるフォルダも探す
+    -- (DriveSync先がホームフォルダと違う場合でも、まだ開いて
+    -- いない本をファイル名で対応付けられるようにするため)
+    local roots, seen_root = {}, {}
+    local function add_root(dir)
+        dir = normalize_dir(dir)
+        if dir and is_dir(dir) and not seen_root[dir] then
+            seen_root[dir] = true
+            roots[#roots + 1] = dir
+        end
+    end
+    add_root(self:homeDir())
+    local ok_hist, ReadHistory = pcall(require, "readhistory")
+    if ok_hist and ReadHistory and type(ReadHistory.hist) == "table" then
+        for _, item in ipairs(ReadHistory.hist) do
+            if type(item) == "table" and type(item.file) == "string" then
+                add_root(item.file:match("^(.*)/[^/]+$"))
+            end
+        end
+    end
+    local files = {}
+    for _, root in ipairs(roots) do
+        for _, f in ipairs(walk(root, {
+            max_depth = 8,
+            only_ext = BOOK_EXTENSIONS,
+            exclude_prefix = self:backupFolder(),
+            skip_dir = function(name)
+                return name:match("%.sdr$") ~= nil
+                    or name:sub(1, 1) == "."
+            end,
+        })) do
+            files[#files + 1] = f
+        end
+    end
+    for _, f in ipairs(files) do
+        local key = normalize(filename_of(f.src))
+        if key ~= "" then
+            if by_file[key] == nil then by_file[key] = f.src
+            else by_file[key] = false end
+        end
+    end
+    return by_file
+end
+
 -- 統合済み履歴をローカルへ適用する。
--- 戻り値: 適用数, 対象外(端末に無い/開いている本)数
+-- 端末にファイルが無い本・まだ開いていない本・開いている本も
+-- 履歴エントリとして残し、冊数と並びを両端末で揃える。
+-- KOReader本体の ReadHistory:addItem(file, ts) は ts 指定時に
+-- ファイルが存在しないと何もしないため、hist へ直接入れて
+-- _flush する (履歴ファイル自体は無いファイルのエントリを
+-- dim/select_enabled=false で保持できる)。
+-- 戻り値: 適用(新規/更新)数, 対象外数, 内訳テーブル
 function LocalBackup:applyHistory(merged, local_entries)
+    local detail = {
+        total = #(merged or {}), kept = 0, applied = 0,
+        missing_file = 0, unopened = 0, current = 0,
+        truncated = 0, collision = 0, limit = nil,
+        autoremove_missing = false,
+    }
     local ok_hist, ReadHistory = pcall(require, "readhistory")
     if not ok_hist or not ReadHistory
-            or type(ReadHistory.addItem) ~= "function"
             or type(ReadHistory.hist) ~= "table" then
-        return 0, #(merged or {})
+        return 0, detail.total, detail
     end
     local by_hash, by_ta, by_file = local_book_index(
         local_entries or self:collectPositions())
-    local existing_time = {}
+    local home_by_file = self:homeBookIndexByFilename()
+    local existing_by_path, existing_by_file = {}, {}
     for _, item in ipairs(ReadHistory.hist) do
         if type(item) == "table" and type(item.file) == "string" then
-            existing_time[item.file] = tonumber(item.time) or 0
+            existing_by_path[item.file] = item
+            local key = normalize(filename_of(item.file))
+            if key ~= "" then
+                if existing_by_file[key] == nil then
+                    existing_by_file[key] = item
+                else
+                    existing_by_file[key] = false
+                end
+            end
         end
     end
     local current = self.ui and self.ui.document
         and self.ui.document.file
-    local applied, skipped = 0, 0
-    -- 古い順に addItem すると、最後に追加した新しいものが先頭に来る
-    for i = #(merged or {}), 1, -1 do
-        local entry = merged[i]
+    local home_dir = self:homeDir()
+    local limit = tonumber(
+        G_reader_settings:readSetting("history_size")) or 500
+    if limit < 0 then limit = 0 end
+    detail.limit = limit
+    local ok_auto, autoremove = pcall(function()
+        return G_reader_settings:isTrue(
+            "autoremove_deleted_items_from_history")
+    end)
+    detail.autoremove_missing = ok_auto and autoremove or false
+
+    local new_hist, seen_path = {}, {}
+    for _, entry in ipairs(merged or {}) do
         local local_entry = find_local_book(entry, by_hash, by_ta, by_file)
-        if not local_entry or not local_entry._local_path then
-            skipped = skipped + 1
-        elseif current and local_entry._local_path == current then
-            skipped = skipped + 1
-        elseif (tonumber(entry.time) or 0)
-                > (existing_time[local_entry._local_path] or 0) then
-            local ok = pcall(function()
-                return ReadHistory:addItem(local_entry._local_path,
-                    math.floor(tonumber(entry.time)), true)
-            end)
-            if ok then
-                applied = applied + 1
-                existing_time[local_entry._local_path] = entry.time
-            else
-                skipped = skipped + 1
+        local path = local_entry and local_entry._local_path or nil
+        local filename = type(entry.filename) == "string"
+            and entry.filename ~= "" and entry.filename
+            or filename_of(entry.path or "")
+        if not path and filename ~= "" then
+            local cand = home_by_file[normalize(filename)]
+            if cand then
+                path = cand
+                detail.unopened = detail.unopened + 1
             end
         end
+        if not path and filename ~= "" then
+            local cand = existing_by_file[normalize(filename)]
+            if cand then path = cand.file end
+        end
+        if not path then
+            -- ファイルが無い本: ホーム配下の想定パスで履歴に残す。
+            -- 後からそこへファイルを置けば通常表示に戻る。
+            if home_dir and filename ~= "" then
+                path = home_dir .. "/" .. filename
+            elseif type(entry.path) == "string" and entry.path ~= "" then
+                path = entry.path
+            else
+                path = filename
+            end
+        end
+        if path ~= "" and seen_path[path] and filename ~= "" then
+            -- 同名ファイルが複数ある等でパスが衝突したら、
+            -- 冊数を揃えるため一意な仮パスで履歴に残す
+            local uniq = normalize(entry.hash or entry.title or "")
+                :gsub("[^%w%-_]", "")
+            if uniq == "" then uniq = tostring(#new_hist + 1) end
+            local base_dir = home_dir or "/tmp"
+            path = base_dir .. "/.localbackup-history/" .. uniq
+                .. "/" .. filename
+            if seen_path[path] then
+                path = base_dir .. "/.localbackup-history/" .. uniq
+                    .. "-" .. tostring(#new_hist + 1) .. "/" .. filename
+            end
+        end
+        if path == "" or seen_path[path] then
+            detail.collision = detail.collision + 1
+        elseif #new_hist >= limit then
+            detail.truncated = detail.truncated + 1
+        else
+            seen_path[path] = true
+            local time = math.floor(tonumber(entry.time) or 0)
+            local existing = existing_by_path[path]
+            local exists = is_file(path)
+            if not exists then
+                detail.missing_file = detail.missing_file + 1
+            end
+            if current and path == current then
+                detail.current = detail.current + 1
+            end
+            if not existing
+                    or (tonumber(existing.time) or 0) ~= time then
+                detail.applied = detail.applied + 1
+            end
+            new_hist[#new_hist + 1] = {
+                time = time,
+                file = path,
+                text = filename_of(path),
+                dim = not exists,
+                mandatory = existing
+                        and (tonumber(existing.time) or 0) == time
+                        and existing.mandatory
+                    or os.date("%Y-%m-%d %H:%M", time),
+                select_enabled = exists,
+            }
+        end
     end
-    if applied > 0 then
-        if ReadHistory._reduce then pcall(function() ReadHistory:_reduce() end) end
-        if ReadHistory._flush then pcall(function() ReadHistory:_flush() end) end
+    detail.kept = #new_hist
+    ReadHistory.hist = new_hist
+    if ReadHistory._flush then
+        pcall(function() ReadHistory:_flush() end)
     end
-    return applied, skipped
+    if ReadHistory.ensureLastFile then
+        pcall(function() ReadHistory:ensureLastFile() end)
+    end
+    local skipped = detail.truncated + detail.collision
+    return detail.applied, skipped, detail
 end
 
 local STATS_MAX_EVENTS = 60000
@@ -2467,7 +2676,7 @@ function LocalBackup:mergeAndApply(remote_payload)
         merged_positions, local_entries)
     local merged_history, hist_stats = merge_history(
         local_payload.history, remote_payload.history)
-    local hist_applied, hist_skipped = self:applyHistory(
+    local hist_applied, hist_skipped, hist_detail = self:applyHistory(
         merged_history, local_entries)
     local local_stats = type(local_payload.stats) == "table"
         and local_payload.stats or {}
@@ -2516,6 +2725,7 @@ function LocalBackup:mergeAndApply(remote_payload)
         history_total = #merged_history,
         history_applied = hist_applied,
         history_skipped = hist_skipped,
+        history_detail = hist_detail,
         hist_stats = hist_stats,
         stats_total = #merged_events,
         stats_inserted = stats_inserted,
@@ -3073,14 +3283,33 @@ function LocalBackup:showSyncResult(peer_name, stats)
             stats.positions_skipped),
         string.format("著者・著書一覧設定: 著者%d件を統合",
             stats.bs_stats and stats.bs_stats.authors or 0),
-        string.format("読書履歴: 全%d冊（この端末へ適用 %d冊、"
-            .. "対象外 %d冊）",
-            stats.history_total or 0, stats.history_applied or 0,
+        string.format("読書履歴: 全%d冊（この端末の履歴 %d冊、"
+            .. "新規/更新 %d冊、ファイルなし %d冊、対象外 %d冊）",
+            stats.history_total or 0,
+            stats.history_detail and stats.history_detail.kept or 0,
+            stats.history_applied or 0,
+            stats.history_detail
+                and stats.history_detail.missing_file or 0,
             stats.history_skipped or 0),
         string.format("読書統計: 全%d件（追加 %d件、重複 %d件）",
             stats.stats_total or 0, stats.stats_inserted or 0,
             stats.stats_existing or 0),
     }
+    if stats.history_detail
+            and stats.history_detail.truncated > 0 then
+        lines[#lines + 1] = string.format(
+            "履歴の上限（%d冊）を超えた古い%d冊は入りませんでした。"
+            .. "履歴の表示件数を増やすと揃います。",
+            stats.history_detail.limit or 0,
+            stats.history_detail.truncated)
+    end
+    if stats.history_detail
+            and stats.history_detail.autoremove_missing
+            and stats.history_detail.missing_file > 0 then
+        lines[#lines + 1] = "「削除された項目を履歴から自動で除く」"
+            .. "設定が有効なため、ファイルなしの履歴は再起動時に"
+            .. "消える場合があります。"
+    end
     if stats.stats_ok == false then
         lines[#lines + 1] = "読書統計は同期できませんでした: "
             .. tostring(stats.stats_err)
