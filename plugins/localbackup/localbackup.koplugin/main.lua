@@ -28,8 +28,9 @@ Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
 Wi-Fi同期:
   - 手動実行のみ (自動常駐はしない)。片方の端末で「受付を開始」し、
     もう片方で「同期相手を探して同期」する。
-  - 相手の発見はUDPブロードキャスト＋同一サブネットへの
-    ユニキャスト走査。受付側も定期的に存在を通知する。
+  - 相手の発見はTCP接続走査を主経路とし、UDPブロードキャスト＋
+    ユニキャスト走査と受付側の存在通知を補助に使う
+    (UDPが届かない環境でもTCPで見つけられるようにするため)。
     見つからない場合はIP直接入力へ誘導する。
     本体の同期はTCPでJSONを1往復する。KOReader同梱のLuaSocket
     (socket / socket.tcp / socket.udp) と rapidjson を使う。
@@ -2199,6 +2200,50 @@ local function build_discover_targets(my_ips)
     return broadcasts, unicast
 end
 
+-- 接続エラーの種類 (純粋関数、テスト用)
+local function classify_connect_error(err)
+    local text = tostring(err or ""):lower()
+    if text:find("refused", 1, true) then return "refused" end
+    if text:find("timeout", 1, true)
+            or text:find("timed out", 1, true) then
+        return "timeout"
+    end
+    if text:find("unreachable", 1, true) then return "unreachable" end
+    return "other"
+end
+
+-- UDP送信。sendtoが失敗しても例外にはならず nil, err が返るため、
+-- pcallの成否だけで数えると「送ったつもり」で実際は出ていない
+-- 場合を見逃す。戻り値で判定する。
+local function udp_sendto(udp, message, ip, port)
+    local ok, res, err = pcall(function()
+        return udp:sendto(message, ip, port)
+    end)
+    if ok and res then return true end
+    if ok then return false, err end
+    return false, res
+end
+
+-- UDPソケットのオプションを設定し、成否を文字列で返す (診断用)。
+-- Androidではブロードキャスト受信がWi-Fiドライバに落とされる
+-- ことがあり (MulticastLock相当の制約はプラグインからは
+-- 取得できない)、その場合でもユニキャスト/TCPは通ることが多い。
+local function set_udp_options(udp)
+    local results = {}
+    for _, name in ipairs({ "broadcast", "reuseaddr", "reuseport" }) do
+        local ok, res, err = pcall(function()
+            return udp:setoption(name, true)
+        end)
+        if ok and res then
+            results[#results + 1] = name .. "=OK"
+        else
+            results[#results + 1] = name .. "=失敗("
+                .. tostring(ok and err or res) .. ")"
+        end
+    end
+    return table.concat(results, ", ")
+end
+
 -- 相手を探す。ブロードキャスト＋ユニキャスト走査を繰り返し、
 -- 受付側からの存在通知 (lansync_here) も受け取る。
 -- 戻り値: peers, diag {my_ips, sent_broadcast, sent_unicast, replies}
@@ -2208,12 +2253,14 @@ function LocalBackup:discoverPeers(timeout_sec)
     local diag = {
         my_ips = my_ips, sent_broadcast = 0,
         sent_unicast = 0, replies = 0, invalid = 0,
-        started = now_sec(),
+        send_errors = 0, first_send_error = nil,
+        recv_errors = 0, first_recv_error = nil,
+        tcp_tried = 0, tcp_connected = 0, tcp_refused = 0,
+        tcp_timeout = 0, started = now_sec(),
     }
     local udp = socket.udp()
     if not udp then return peers, diag end
-    pcall(function() udp:setoption("broadcast", true) end)
-    pcall(function() udp:setoption("reuseaddr", true) end)
+    diag.udp_options = set_udp_options(udp)
     -- 受付側の存在通知は SYNC_PORT 宛てブロードキャストで届くため、
     -- 探す側も同じポートで待ち受ける (旧版は空きポートで待っていた
     -- ため存在通知を受け取れなかった)。取れなければ空きポートへ。
@@ -2240,11 +2287,35 @@ function LocalBackup:discoverPeers(timeout_sec)
     local own = {}
     for _, ip in ipairs(my_ips) do own[ip] = true end
     local deadline = now_sec() + (timeout_sec or 6)
+    local function send_discover(target, is_broadcast)
+        local ok, err = udp_sendto(udp, message, target, SYNC_PORT)
+        if ok then
+            if is_broadcast then
+                diag.sent_broadcast = diag.sent_broadcast + 1
+            else
+                diag.sent_unicast = diag.sent_unicast + 1
+            end
+        else
+            diag.send_errors = diag.send_errors + 1
+            if not diag.first_send_error then
+                diag.first_send_error = tostring(err)
+            end
+        end
+        return ok
+    end
     local function drain(wait_sec)
         udp:settimeout(wait_sec)
         while true do
-            local data, ip = udp:receivefrom()
-            if not data then break end
+            local data, ip, port_or_err = udp:receivefrom()
+            if not data then
+                if ip and ip ~= "timeout" then
+                    diag.recv_errors = diag.recv_errors + 1
+                    if not diag.first_recv_error then
+                        diag.first_recv_error = tostring(ip)
+                    end
+                end
+                break
+            end
             diag.replies = diag.replies + 1
             if ip and not own[ip] and not seen[ip] then
                 local value = decode_json(data)
@@ -2263,34 +2334,140 @@ function LocalBackup:discoverPeers(timeout_sec)
             if now_sec() >= deadline then break end
         end
     end
-    -- 期限まで繰り返す: ブロードキャスト→ユニキャスト走査
-    -- (旧版は2周で終わり、実質2秒ほどしか待っていなかった。
-    --  受付側のポーリング間隔や存在通知の周期を考え、期限いっぱい待つ)
-    diag.rounds = 0
-    while now_sec() < deadline do
-        diag.rounds = diag.rounds + 1
-        if now_sec() >= deadline then break end
-        for _, target in ipairs(broadcasts) do
-            if pcall(function()
-                    udp:sendto(message, target, SYNC_PORT) end) then
-                diag.sent_broadcast = diag.sent_broadcast + 1
+    -- TCP接続走査 (主経路): 同一/24の各ホストの同期ポートへ
+    -- 非ブロッキング接続を並行に試み、つながった相手へ
+    -- lansync_probe を送って確認する。UDP発見要求が相手に
+    -- 届かない環境 (ブロードキャスト破棄、受付側UDPが読めない等)
+    -- でも、TCPが通れば見つけられる。
+    local function tcp_probe(conn, ip)
+        diag.tcp_connected = diag.tcp_connected + 1
+        local name = ip
+        conn:settimeout(1.5)
+        local sent = send_message(conn, {
+            type = "lansync_probe", protocol = SYNC_PROTOCOL,
+            name = self:deviceName(),
+        })
+        if sent then
+            local response = receive_message(conn)
+            if response and type(response.name) == "string" then
+                name = response.name
             end
+            -- 旧版は probe にエラー応答を返すが、それでも
+            -- 同期ポートで待ち受けている相手だと分かる。
         end
-        drain(0.3)
-        if #peers > 0 then break end
+        conn:close()
+        if not own[ip] and not seen[ip] then
+            seen[ip] = true
+            peers[#peers + 1] = { ip = ip, name = name }
+        end
+    end
+    local function tcp_scan()
+        if not socket.tcp then return end
         local index = 1
-        while index <= #unicast and now_sec() < deadline do
+        while index <= #unicast and #peers == 0
+                and now_sec() < deadline do
+            local pending = {}
             for _ = 1, 48 do
                 local target = unicast[index]
                 if not target then break end
                 index = index + 1
-                if pcall(function()
-                        udp:sendto(message, target, SYNC_PORT) end) then
-                    diag.sent_unicast = diag.sent_unicast + 1
+                local conn = socket.tcp()
+                if conn then
+                    diag.tcp_tried = diag.tcp_tried + 1
+                    conn:settimeout(0)
+                    local ok, err = conn:connect(target, SYNC_PORT)
+                    if ok then
+                        tcp_probe(conn, target)
+                    elseif classify_connect_error(err) == "timeout"
+                            or tostring(err):find("progress", 1, true)
+                            or tostring(err):find("already", 1, true) then
+                        pending[#pending + 1]
+                            = { conn = conn, ip = target }
+                    else
+                        if classify_connect_error(err) == "refused" then
+                            diag.tcp_refused = diag.tcp_refused + 1
+                        end
+                        conn:close()
+                    end
                 end
             end
+            if #peers > 0 then
+                for _, item in ipairs(pending) do
+                    item.conn:close()
+                end
+                break
+            end
+            if #pending > 0 then
+                local writable = nil
+                if socket.select then
+                    local write_set = {}
+                    for _, item in ipairs(pending) do
+                        write_set[#write_set + 1] = item.conn
+                    end
+                    local wait = math.min(0.7,
+                        math.max(0, deadline - now_sec()))
+                    local ok, _, sendt = pcall(socket.select,
+                        nil, write_set, wait)
+                    if ok and type(sendt) == "table" then
+                        writable = {}
+                        for _, conn in ipairs(sendt) do
+                            writable[conn] = true
+                        end
+                    end
+                else
+                    drain(0.3)
+                end
+                for _, item in ipairs(pending) do
+                    local connected = false
+                    if not writable or writable[item.conn] then
+                        local ok_peer, peer_ip = pcall(function()
+                            return item.conn:getpeername()
+                        end)
+                        connected = ok_peer and peer_ip ~= nil
+                    end
+                    if connected and #peers == 0 then
+                        tcp_probe(item.conn, item.ip)
+                    else
+                        if writable and writable[item.conn] then
+                            diag.tcp_refused = diag.tcp_refused + 1
+                        else
+                            diag.tcp_timeout = diag.tcp_timeout + 1
+                        end
+                        item.conn:close()
+                    end
+                end
+            end
+            -- 送信処理で受信を取りこぼさないよう合間に読む
             drain(0.05)
-            if #peers > 0 then break end
+        end
+    end
+    -- まずブロードキャストと存在通知を短く待ち、次にTCP走査、
+    -- 最後に期限までUDP (ブロードキャスト＋ユニキャスト) を繰り返す
+    diag.rounds = 0
+    for _, target in ipairs(broadcasts) do
+        send_discover(target, true)
+    end
+    drain(0.4)
+    if #peers == 0 then tcp_scan() end
+    while #peers == 0 and now_sec() < deadline do
+        diag.rounds = diag.rounds + 1
+        for _, target in ipairs(broadcasts) do
+            send_discover(target, true)
+        end
+        drain(0.3)
+        if #peers > 0 then break end
+        if diag.rounds <= 2 then
+            local index = 1
+            while index <= #unicast and now_sec() < deadline do
+                for _ = 1, 32 do
+                    local target = unicast[index]
+                    if not target then break end
+                    index = index + 1
+                    send_discover(target, false)
+                end
+                drain(0.08)
+                if #peers > 0 then break end
+            end
         end
         if #peers > 0 then break end
         drain(0.5)
@@ -2313,20 +2490,22 @@ function LocalBackup:syncWithPeer(ip)
         showInfo("接続を作れませんでした。", 5)
         return
     end
-    conn:settimeout(10)
+    conn:settimeout(8)
+    local connect_started = now_sec()
     local ok, connect_err = conn:connect(ip, SYNC_PORT)
+    local connect_elapsed = now_sec() - connect_started
     if not ok then
         conn:close()
         local hint
         local err_text = tostring(connect_err)
-        if err_text:find("refused", 1, true) then
+        if classify_connect_error(connect_err) == "refused" then
             hint = "そのIP・ポートでは待ち受けていませんでした。"
                 .. "相手側の受付画面がOK表示でも、IPが違う"
                 .. "(Wi-Fi候補でない)、受付の3分を過ぎた、"
                 .. "相手が別端末、といった場合にこうなります。"
                 .. "受付側のWi-Fi候補IPと残り時間を確認して"
                 .. "ください。"
-        elseif err_text:find("timeout", 1, true) then
+        elseif classify_connect_error(connect_err) == "timeout" then
             hint = "相手に届きませんでした。IPアドレスが合って"
                 .. "いるか、同じWi-Fi (同じSSID) か、VPNや"
                 .. "モバイル回線が邪魔していないか確認して"
@@ -2341,8 +2520,12 @@ function LocalBackup:syncWithPeer(ip)
             hint = hint .. "\nこの端末のIP (" .. my_ip .. ") と"
                 .. "相手 (" .. ip .. ") が別セグメントのようです。"
         end
-        showInfo("相手に接続できませんでした。\n" .. hint .. "\n"
-            .. err_text, 10)
+        showInfo(string.format(
+            "相手に接続できませんでした。\n%s\n"
+            .. "宛先: %s:%d / 種類: %s / %.1f秒 / %s",
+            hint, ip, SYNC_PORT,
+            classify_connect_error(connect_err),
+            connect_elapsed, err_text), 10)
         return
     end
     local sent, send_err = send_message(conn, {
@@ -2443,9 +2626,9 @@ function LocalBackup:startReceiving()
     -- 発見要求を受けるUDP。bind失敗を握りつぶさず画面へ出す
     local udp, udp_err = socket.udp()
     local udp_ok = false
+    local udp_options = nil
     if udp then
-        pcall(function() udp:setoption("reuseaddr", true) end)
-        pcall(function() udp:setoption("broadcast", true) end)
+        udp_options = set_udp_options(udp)
         local ok2, err2 = udp:setsockname("*", SYNC_PORT)
         if ok2 then
             udp_ok = true
@@ -2459,11 +2642,14 @@ function LocalBackup:startReceiving()
     self._server = server
     self._udp = udp
     self._udp_ok = udp_ok
+    self._udp_options = udp_options
     self._receive_deadline = os.time() + 180
     self._announce_at = 0
     self._poll_error_shown = false
     self._sync_diag = {
-        discover = 0, conn = 0, announce = 0, last_error = nil,
+        discover = 0, conn = 0, announce = 0, probe = 0,
+        udp_recv_errors = 0, udp_send_errors = 0,
+        udp_first_error = nil, last_error = nil,
         started = os.time(), last_poll = os.time(),
         last_discover = nil,
     }
@@ -2567,7 +2753,7 @@ function LocalBackup:pollReceiving()
         end
     end
     if self._server and UIManager.scheduleIn then
-        UIManager:scheduleIn(0.25, function()
+        UIManager:scheduleIn(0.1, function()
             self:pollReceiving()
         end)
     end
@@ -2578,7 +2764,17 @@ function LocalBackup:_pollReceivingOnce()
     if self._udp then
         for _ = 1, 64 do
             local data, ip, port = self._udp:receivefrom()
-            if not data then break end
+            if not data then
+                if ip and ip ~= "timeout" and self._sync_diag then
+                    self._sync_diag.udp_recv_errors
+                        = self._sync_diag.udp_recv_errors + 1
+                    if not self._sync_diag.udp_first_error then
+                        self._sync_diag.udp_first_error
+                            = "受信: " .. tostring(ip)
+                    end
+                end
+                break
+            end
             local value = decode_json(data)
             if value and value.type == "lansync_discover"
                     and ip and port then
@@ -2592,11 +2788,19 @@ function LocalBackup:_pollReceivingOnce()
                     name = self:deviceName(),
                 })
                 if reply then
-                    -- 取りこぼし対策に2回送る
-                    pcall(function()
-                        self._udp:sendto(reply, ip, port) end)
-                    pcall(function()
-                        self._udp:sendto(reply, ip, port) end)
+                    -- 取りこぼし対策に2回送る。失敗は記録する
+                    for _ = 1, 2 do
+                        local sent_ok, sent_err = udp_sendto(
+                            self._udp, reply, ip, port)
+                        if not sent_ok and self._sync_diag then
+                            self._sync_diag.udp_send_errors
+                                = self._sync_diag.udp_send_errors + 1
+                            if not self._sync_diag.udp_first_error then
+                                self._sync_diag.udp_first_error
+                                    = "応答送信: " .. tostring(sent_err)
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -2612,23 +2816,49 @@ function LocalBackup:_pollReceivingOnce()
                 local broadcasts = build_discover_targets(
                     self:localIPCandidates())
                 for _, target in ipairs(broadcasts) do
-                    if pcall(function()
-                        self._udp:sendto(announce, target, SYNC_PORT)
-                    end) and self._sync_diag then
+                    local sent_ok, sent_err = udp_sendto(
+                        self._udp, announce, target, SYNC_PORT)
+                    if sent_ok and self._sync_diag then
                         self._sync_diag.announce
                             = self._sync_diag.announce + 1
+                    elseif not sent_ok and self._sync_diag then
+                        self._sync_diag.udp_send_errors
+                            = self._sync_diag.udp_send_errors + 1
+                        if not self._sync_diag.udp_first_error then
+                            self._sync_diag.udp_first_error
+                                = "存在通知送信: " .. tostring(sent_err)
+                        end
                     end
                 end
             end
         end
     end
-    local conn = self._server:accept()
-    if not conn then return end
+    for _ = 1, 4 do
+        local conn = self._server:accept()
+        if not conn then break end
+        if self:_handleSyncConn(conn) then break end
+    end
+end
+
+-- 接続1件を処理する。受付を終了したら true を返す。
+function LocalBackup:_handleSyncConn(conn)
     if self._sync_diag then
         self._sync_diag.conn = self._sync_diag.conn + 1
     end
     conn:settimeout(10)
     local request, recv_err = receive_message(conn)
+    if request and request.type == "lansync_probe" then
+        -- 発見用の確認接続。応答して閉じ、受付は続ける
+        if self._sync_diag then
+            self._sync_diag.probe = self._sync_diag.probe + 1
+        end
+        send_message(conn, {
+            type = "lansync_here", protocol = SYNC_PROTOCOL,
+            name = self:deviceName(),
+        })
+        conn:close()
+        return false
+    end
     if not request then
         pcall(function()
             send_message(conn, {
@@ -2667,7 +2897,9 @@ function LocalBackup:_pollReceivingOnce()
         G_reader_settings:saveSetting(SETTING_SYNC_LAST, os.time())
         self:stopReceiving()
         self:showSyncResult(request.name, stats)
+        return true
     end
+    return false
 end
 
 ----------------------------------------------------------------------
@@ -2680,7 +2912,7 @@ function LocalBackup:findAndSync()
     showInfo("同期相手を探しています…\n"
         .. "相手側で「受付を開始」したまま待ってください。", 8)
     pcall(function() UIManager:forceRePaint() end)
-    local peers, diag = self:discoverPeers(6)
+    local peers, diag = self:discoverPeers(12)
     if #peers == 0 then
         local my_ips = diag and diag.my_ips or {}
         local has_private = false
@@ -2709,14 +2941,28 @@ function LocalBackup:findAndSync()
         end
         if diag then
             lines[#lines + 1] = string.format(
-                "診断: %.1f秒探して、発見要求をブロードキャスト"
-                .. "%d件/ユニキャスト%d件送信、受信%d件"
-                .. " (うち対象外%d件)、待ち受けポート%s",
+                "診断: %.1f秒探して、UDP発見要求をブロードキャスト"
+                .. "%d件/ユニキャスト%d件送信 (送信失敗%d件%s)、"
+                .. "受信%d件 (うち対象外%d件)、待ち受けポート%s",
                 diag.elapsed or 0, diag.sent_broadcast or 0,
-                diag.sent_unicast or 0, diag.replies or 0,
-                diag.invalid or 0,
+                diag.sent_unicast or 0, diag.send_errors or 0,
+                diag.first_send_error
+                    and (": " .. diag.first_send_error) or "",
+                diag.replies or 0, diag.invalid or 0,
                 diag.bind_ok and tostring(diag.bind_port)
                     or ("失敗: " .. tostring(diag.bind_error)))
+            lines[#lines + 1] = string.format(
+                "TCP走査: %d件試行、接続%d件、拒否%d件、"
+                .. "無応答%d件",
+                diag.tcp_tried or 0, diag.tcp_connected or 0,
+                diag.tcp_refused or 0, diag.tcp_timeout or 0)
+            if diag.udp_options then
+                lines[#lines + 1] = "UDPオプション: "
+                    .. diag.udp_options
+            end
+            lines[#lines + 1] = "※IPアドレス末尾の桁数"
+                .. " (83と243など) は関係ありません。"
+                .. "192.168.0.〜同士なら同じ範囲です。"
             lines[#lines + 1] = "受信0件なら発見要求が相手に"
                 .. "届いていないか、応答が戻っていません。"
                 .. "受付側の「状態・説明を表示」で発見要求の"
@@ -2895,10 +3141,11 @@ function LocalBackup:showSyncStatus()
         local diag = self._sync_diag or {}
         lines[#lines + 1] = string.format(
             "受付中: 残り約%d秒 / 発見要求 %d件 / 接続 %d件"
-            .. " / 存在通知 %d件 / 自動発見UDP %s",
+            .. " (確認接続 %d件) / 存在通知 %d件"
+            .. " / 自動発見UDP %s",
             math.max(0, (self._receive_deadline or 0) - os.time()),
             diag.discover or 0, diag.conn or 0,
-            diag.announce or 0,
+            diag.probe or 0, diag.announce or 0,
             self._udp_ok and "OK" or "失敗")
         lines[#lines + 1] = string.format(
             "最後の受付確認: %d秒前 / 最後に発見要求を受けた時刻: %s",
@@ -2906,6 +3153,18 @@ function LocalBackup:showSyncStatus()
             diag.last_discover
                 and os.date("%H:%M:%S", diag.last_discover)
                 or "まだありません")
+        if (diag.udp_recv_errors or 0) > 0
+                or (diag.udp_send_errors or 0) > 0 then
+            lines[#lines + 1] = string.format(
+                "UDPエラー: 受信%d件 / 送信%d件 (%s)",
+                diag.udp_recv_errors or 0,
+                diag.udp_send_errors or 0,
+                tostring(diag.udp_first_error or ""))
+        end
+        if self._udp_options then
+            lines[#lines + 1] = "UDPオプション: "
+                .. self._udp_options
+        end
         if diag.last_error then
             lines[#lines + 1] = "受付中のエラー: "
                 .. tostring(diag.last_error)
@@ -3129,6 +3388,8 @@ LocalBackup._test = {
         subnet_broadcast = subnet_broadcast,
         same_subnet24 = same_subnet24,
         build_discover_targets = build_discover_targets,
+        classify_connect_error = classify_connect_error,
+        udp_sendto = udp_sendto,
         code_matches = code_matches,
         deep_equal = deep_equal,
     },
