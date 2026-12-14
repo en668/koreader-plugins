@@ -45,10 +45,10 @@
     {
       "name": "dictselect",
       "fullname": "辞書の選択範囲調整",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "zip_url": "dictselect.koplugin.zip",
-      "sha256": "da04e1af138ab7f2f29c93ff19b347ec639cbe37ce13dbf2001eb618954b4345",
-      "notes": "初版。辞書ポップアップに左+1字/右+1字/左-1字/右-1字/単語全体のボタンを追加し、選択範囲を調整して引き直せる（EPUB等のリフロー文書のみ）"
+      "sha256": "ac32aa0ecf9136114d825be3ad5363793b13822959a99611a45395d24bddd89f",
+      "notes": "「単語全体」の日本語判定を漢字だけ／カタカナだけの連続に変更（ひらがなでは広がらない）"
     },
     {
       "name": "pluginupdater",
