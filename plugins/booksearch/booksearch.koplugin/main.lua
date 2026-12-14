@@ -1,0 +1,1902 @@
+--[[--
+著者・題名で本を探す単体プラグイン
+
+KOReader標準のファイル検索はファイル名検索が中心で、メタデータ検索を
+有効にしても「著者ごとの一覧」は無い (Calibre連携を使えば著者一覧は
+あるが、Calibreのメタデータが前提)。本プラグインはホームフォルダ
+(と追加したフォルダ) 配下の書籍を走査して索引を作り、
+  - 著者一覧 (冊数付き) → その著者の本一覧
+  - 題名検索 / 著者名検索 (部分一致)
+から本を開けるようにする。
+
+メタデータ (題名・著者) の取得順:
+  1. CoverBrowser のキャッシュ (ui.coverbrowser:getBookInfo)
+  2. 書籍設定の doc_props (ui.bookinfo:getDocProps、開かない)
+  3. それでも無ければ本をメタデータだけ開いて取得
+     (ui.bookinfo:getDocProps の通常経路)
+  4. 取れなければファイル名 (拡張子なし) を題名として使う
+索引は settings/booksearch_index.lua に保存し、パス・サイズ・更新日時が
+変わっていない本は再取得しない。手動で再スキャンもできる。
+
+検索の正規化: 大文字小文字、全角英数→半角、カタカナ→ひらがな、
+空白除去。これで「カタカナで打ってもひらがな題名に当たる」等ができる。
+
+他のプラグインへの依存はない (CoverBrowserがあればキャッシュを
+借りるだけ)。
+
+@module koplugin.BookSearch
+--]]--
+
+-- 読み込み時のrequireが1つでも失敗すると、PluginLoaderはこの
+-- プラグインを有効一覧にも無効一覧にも入れず、プラグイン管理からも
+-- 消えてしまう。そのため読み込み時はすべてpcallで守り、失敗した
+-- モジュールはダミーに差し替えて、少なくともプラグインとして
+-- 表示・登録される状態を保証する (機能はその分だけ使えなくなる)。
+local function stub_module()
+    local stub = {}
+    function stub:extend(o)
+        o = o or {}
+        setmetatable(o, { __index = self })
+        return o
+    end
+    function stub:new(o)
+        o = o or {}
+        setmetatable(o, { __index = self })
+        return o
+    end
+    setmetatable(stub, {
+        __index = function() return function() return 0 end end,
+        __call = function(_, o) return stub:new(o) end,
+    })
+    return stub
+end
+
+local load_errors = {}
+local essential_errors = {}
+-- essential=true のモジュールは、このプラグインの動作に必須。
+-- 読めなかった場合はダミーのまま処理を進めず、メニューから
+-- 使おうとした時点で「どのモジュールが読めないか」を明示して止める
+-- (ダミーで進むと後段で分かりにくいエラーになるため)。
+-- 読み込み自体は落とさないので、プラグイン管理には表示される。
+local function safe_require(name, essential)
+    local ok, mod = pcall(require, name)
+    if ok and mod ~= nil then return mod end
+    load_errors[#load_errors + 1] = name
+    if essential then
+        essential_errors[#essential_errors + 1] = name
+    end
+    return stub_module()
+end
+
+local logger = safe_require("logger")
+if type(logger.warn) ~= "function" then
+    logger = { warn = function() end, info = function() end,
+        dbg = function() end, err = function() end }
+end
+local ConfirmBox = safe_require("ui/widget/confirmbox", true)
+local DataStorage = safe_require("datastorage", true)
+local InfoMessage = safe_require("ui/widget/infomessage", true)
+local InputDialog = safe_require("ui/widget/inputdialog", true)
+local ok_input, InputContainer = pcall(require, "ui/widget/container/inputcontainer")
+if not ok_input then InputContainer = nil end
+local LuaSettings = safe_require("luasettings", true)
+local Menu = safe_require("ui/widget/menu", true)
+-- device は frontend/device.lua なので require("device")。
+-- "ui/device" というモジュールは存在しない (v1.2.0までの誤りで、
+-- 著者一覧が表示できない原因になっていた)。
+local Device = safe_require("device", true)
+local Screen = (type(Device) == "table" and type(Device.screen) == "table")
+    and Device.screen or stub_module()
+local ok_progressbar, ProgressbarDialog = pcall(require, "ui/widget/progressbardialog")
+if not ok_progressbar then ProgressbarDialog = nil end
+local UIManager = safe_require("ui/uimanager", true)
+local WidgetContainer = safe_require("ui/widget/container/widgetcontainer", true)
+local ffiutil = safe_require("ffi/util", true)
+local lfs = safe_require("libs/libkoreader-lfs", true)
+-- 進捗表示用。読めなくても検索自体は使えるので必須にはしない
+-- (その場合、進捗は「-」表示になる)。
+local DocSettings = safe_require("docsettings")
+if #load_errors > 0 then
+    logger.warn("BookSearch: modules failed to load:",
+        table.concat(load_errors, ", "))
+end
+
+local BookSearch = WidgetContainer:extend{
+    name = "booksearch",
+    is_doc_only = false,
+}
+
+-- 画面表示は、必要に応じて次の描画タイミングへ遅らせる。
+-- 一覧内部の遷移 (著者一覧→著書一覧、戻る) はレイヤー方式:
+-- 新しいMenuを UIManager:show で上に重ね、戻るときは下の一覧を
+-- 先に表示してから上のMenuを閉じる (v1.8.0)。タップ処理の
+-- 中で同期的に重ねても、公式Menuのタップ後処理 (反転解除の
+-- 再描画＋forceRePaint) は一番上のMenuを描くため、差し替え方式
+-- (switchItemTable) で起きた「著書一覧が表示されない」経路や、
+-- 次ティック差し替えによる点滅を避けられる見込み。
+-- ページ切替だけは重なりを深くしないため同一Menu内の差し替えとし、
+-- 従来どおり defer する (その分、ページ切替時のみ点滅しうる)。
+-- TouchMenuや検索ダイアログが閉じる処理と重なる表示も defer する。
+local function defer(fn)
+    if UIManager.nextTick then
+        local ok = pcall(UIManager.nextTick, UIManager, fn)
+        if ok then return end
+    end
+    fn()
+end
+
+-- 入口は上部メニューの🔎 (検索) タブの一番上に置く。
+-- KOReader公式のメニュー順序テーブルでは、ファイルブラウザ
+-- (ui/elements/filemanager_menu_order) と読書画面
+-- (ui/elements/reader_menu_order) のどちらにも "search" という
+-- キーのタブがある。
+--
+-- 注意: プラグイン読み込み時に一度だけ既定の順序テーブルへ
+-- 差し込むだけでは表示されないことがある。MenuSorter:mergeAndSort は
+-- ユーザー設定 (settings/reader_menu_order.lua /
+-- settings/filemanager_menu_order.lua) があれば、そのリストで
+-- 既定のリストを丸ごと置き換えるため、既定側への差し込みが
+-- 消えてしまう。また順序テーブルが作り直されても同じことが起きる。
+-- そのため、メニューが構築されるたび (MenuSorter:sort の直前) に、
+-- 実際に使われる order テーブルの search リスト先頭へ自項目キーを
+-- 入れ直す。sorting_hint = "search" も併せて指定する。
+-- 万一🔎タブに出ない環境でも使えるよう、ツール → その他のツール
+-- にも同じ入口を置く (book_search_tools)。
+local MENU_KEY = "book_search"
+local TOOLS_MENU_KEY = "book_search_tools"
+
+local function ensure_search_first(order)
+    if type(order) ~= "table" or type(order.search) ~= "table" then
+        return false
+    end
+    -- 他のタブのリストに残っていたら取り除く (二重表示・迷子防止)。
+    -- "KOMenu:menu_buttons" はタブ自体の並びなので触らない。
+    for tab_key, list in pairs(order) do
+        if tab_key ~= "search" and tab_key ~= "KOMenu:menu_buttons"
+                and type(list) == "table" then
+            for i = #list, 1, -1 do
+                if list[i] == MENU_KEY then
+                    table.remove(list, i)
+                end
+            end
+        end
+    end
+    for i = #order.search, 1, -1 do
+        if order.search[i] == MENU_KEY then
+            table.remove(order.search, i)
+        end
+    end
+    table.insert(order.search, 1, MENU_KEY)
+    return true
+end
+
+local function ensure_default_orders()
+    local ok_r, reader_order = pcall(require, "ui/elements/reader_menu_order")
+    if ok_r then ensure_search_first(reader_order) end
+    local ok_f, fm_order = pcall(require, "ui/elements/filemanager_menu_order")
+    if ok_f then ensure_search_first(fm_order) end
+end
+
+-- MenuSorter:sort を一度だけ包み、構築直前に必ず先頭へ入れ直す。
+-- ユーザー設定で search リストが置き換えられていても、ここで
+-- 実際に使われる order を直せる。mergeAndSort は内部で sort を
+-- 呼ぶため、この1か所で両経路をまかなえる。
+local function hook_menu_sorter()
+    local ok, MenuSorter = pcall(require, "ui/menusorter")
+    if not ok or type(MenuSorter) ~= "table"
+            or type(MenuSorter.sort) ~= "function" then
+        return false
+    end
+    if MenuSorter._booksearch_hooked then return true end
+    local original_sort = MenuSorter.sort
+    MenuSorter.sort = function(sorter, item_table, order, ...)
+        if type(item_table) == "table" and item_table[MENU_KEY] then
+            local ok_ensure, err = pcall(ensure_search_first, order)
+            if not ok_ensure then
+                logger.warn("BookSearch: menu order fix failed", err)
+            end
+        end
+        return original_sort(sorter, item_table, order, ...)
+    end
+    MenuSorter._booksearch_hooked = true
+    return true
+end
+
+pcall(ensure_default_orders)
+pcall(hook_menu_sorter)
+
+function BookSearch:init()
+    pcall(ensure_default_orders)
+    pcall(hook_menu_sorter)
+    if self.ui and self.ui.menu
+            and type(self.ui.menu.registerToMainMenu) == "function" then
+        local ok, err = pcall(self.ui.menu.registerToMainMenu,
+            self.ui.menu, self)
+        if not ok then
+            logger.warn("BookSearch: registerToMainMenu failed", err)
+        end
+    end
+end
+
+function BookSearch:addToMainMenu(menu_items)
+    if type(menu_items) ~= "table" then return end
+    pcall(ensure_default_orders)
+    pcall(hook_menu_sorter)
+    local sub_item_table = {
+            {
+                text = "著者一覧",
+                callback = function() defer(function() self:withIndex(function() self:showAuthors() end) end) end,
+            },
+            {
+                text = "題名で検索",
+                callback = function() defer(function() self:withIndex(function() self:promptSearch("title") end) end) end,
+            },
+            {
+                text = "著者名で検索",
+                callback = function() defer(function() self:withIndex(function() self:promptSearch("authors") end) end) end,
+            },
+            {
+                text = "題名・著者・ファイル名で検索",
+                callback = function() defer(function() self:withIndex(function() self:promptSearch("all") end) end) end,
+            },
+            {
+                text = "索引を再スキャン",
+                callback = function() defer(function() self:confirmScan(true) end) end,
+            },
+            {
+                text = "索引を削除して作り直す",
+                callback = function() defer(function() self:confirmRebuildIndex() end) end,
+            },
+            {
+                text = "対象フォルダを表示",
+                callback = function() defer(function() self:showRoots() end) end,
+            },
+            {
+                text = "対象フォルダを追加",
+                callback = function() defer(function() self:addCustomRoot() end) end,
+            },
+            {
+                text = "追加した対象フォルダを解除",
+                callback = function() defer(function() self:clearCustomRoots() end) end,
+            },
+    }
+    menu_items[MENU_KEY] = {
+        text = "著者・題名で本を探す",
+        sorting_hint = "search",
+        sub_item_table = sub_item_table,
+    }
+    -- 予備の入口: 🔎タブに出ない環境でもツール側から使えるように。
+    menu_items[TOOLS_MENU_KEY] = {
+        text = "著者・題名で本を探す",
+        sorting_hint = "more_tools",
+        sub_item_table = sub_item_table,
+    }
+end
+
+local function showInfo(text, timeout)
+    UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
+end
+
+-- 必須モジュールが読めていない場合は、ダミーのまま進めず明示して止める
+local function essential_ok()
+    if #essential_errors == 0 then return true end
+    pcall(showInfo, "必須モジュールを読み込めなかったため、\n"
+        .. "このプラグインは使えません。\n"
+        .. "読み込みに失敗したモジュール: "
+        .. table.concat(essential_errors, ", ") .. "\n"
+        .. "KOReaderのバージョンが古いか、\n"
+        .. "プラグインのファイルが壊れている可能性があります。", 10)
+    return false
+end
+
+local function is_file(path)
+    return path and lfs.attributes(path, "mode") == "file"
+end
+
+local function is_dir(path)
+    return path and lfs.attributes(path, "mode") == "directory"
+end
+
+local function canonical(path)
+    if not path then return nil end
+    local real = ffiutil.realpath and ffiutil.realpath(path)
+    return real or path
+end
+
+local function filename_of(path)
+    return (path or ""):match("([^/]+)$") or path or ""
+end
+
+local function stem_of(path)
+    local name = filename_of(path)
+    return name:match("^(.*)%.[^%.]+$") or name
+end
+
+----------------------------------------------------------------------
+-- 文字列の無害化
+--
+-- 索引やメタデータには、改行・制御文字・不正なUTF-8・極端に長い
+-- 題名/著者名が混入しうる。そのままMenuのTextBoxWidgetへ渡すと
+-- 描画側 (xtext/FreeType) の負担や不具合の引き金になりうるため、
+-- 表示・保存の前に必ずここを通す。
+----------------------------------------------------------------------
+
+-- UTF-8を1文字読む。戻り値: コードポイント, バイト数, 正常かどうか
+local function decode_utf8(text, i)
+    local n = #text
+    local b = text:byte(i)
+    if b < 0x80 then
+        return b, 1, true
+    elseif b >= 0xC2 and b <= 0xDF and i + 1 <= n then
+        local b2 = text:byte(i + 1)
+        if b2 >= 0x80 and b2 <= 0xBF then
+            return (b - 0xC0) * 0x40 + (b2 - 0x80), 2, true
+        end
+    elseif b >= 0xE0 and b <= 0xEF and i + 2 <= n then
+        local b2, b3 = text:byte(i + 1), text:byte(i + 2)
+        if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+            local cp = (b - 0xE0) * 0x1000 + (b2 - 0x80) * 0x40 + (b3 - 0x80)
+            -- 過長表現とサロゲートは不正
+            if cp >= 0x800 and not (cp >= 0xD800 and cp <= 0xDFFF) then
+                return cp, 3, true
+            end
+        end
+    elseif b >= 0xF0 and b <= 0xF4 and i + 3 <= n then
+        local b2, b3, b4 = text:byte(i + 1), text:byte(i + 2), text:byte(i + 3)
+        if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF
+                and b4 >= 0x80 and b4 <= 0xBF then
+            local cp = (b - 0xF0) * 0x40000 + (b2 - 0x80) * 0x1000
+                + (b3 - 0x80) * 0x40 + (b4 - 0x80)
+            if cp >= 0x10000 and cp <= 0x10FFFF then
+                return cp, 4, true
+            end
+        end
+    end
+    return nil, 1, false
+end
+
+local function utf8_encode(cp)
+    if cp < 0x80 then
+        return string.char(cp)
+    elseif cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 0x40),
+            0x80 + cp % 0x40)
+    elseif cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 0x1000),
+            0x80 + math.floor(cp / 0x40) % 0x40,
+            0x80 + cp % 0x40)
+    else
+        return string.char(0xF0 + math.floor(cp / 0x40000),
+            0x80 + math.floor(cp / 0x1000) % 0x40,
+            0x80 + math.floor(cp / 0x40) % 0x40,
+            0x80 + cp % 0x40)
+    end
+end
+
+-- 制御文字・双方向制御・不正UTF-8を取り除き、空白を整え、
+-- max_chars文字 (コードポイント数) で切り詰める。
+-- preserve_newlines=true のときだけ改行を残す (著者名の区切り用)。
+local function sanitize_text(text, max_chars, preserve_newlines)
+    if type(text) ~= "string" then return "" end
+    local out, count = {}, 0
+    local i, n = 1, #text
+    local pending_space = false
+    while i <= n do
+        local cp, len, valid = decode_utf8(text, i)
+        i = i + len
+        if valid then
+            if cp == 0x0A and preserve_newlines then
+                pending_space = false
+                if count > 0 and out[#out] ~= "\n" then
+                    out[#out + 1] = "\n"
+                    count = count + 1
+                end
+            elseif cp < 0x20 or cp == 0x7F
+                    or (cp >= 0x80 and cp <= 0x9F)
+                    or cp == 0xFEFF
+                    or (cp >= 0x202A and cp <= 0x202E)
+                    or (cp >= 0x2066 and cp <= 0x2069) then
+                -- 制御文字は空白扱い (改行・タブ含む)
+                pending_space = count > 0
+            elseif cp == 0x20 or cp == 0x3000 then
+                pending_space = count > 0
+            else
+                if pending_space then
+                    out[#out + 1] = " "
+                    count = count + 1
+                    pending_space = false
+                end
+                out[#out + 1] = utf8_encode(cp)
+                count = count + 1
+            end
+            if max_chars and count >= max_chars then break end
+        end
+        -- 不正なバイトは読み飛ばす
+    end
+    -- 末尾の改行を取り除く
+    while out[#out] == "\n" do out[#out] = nil end
+    return table.concat(out)
+end
+
+-- 長い文字列を中略して max_chars 文字以内にする (巻数など末尾を残す)
+local function truncate_middle(text, max_chars)
+    text = sanitize_text(text)
+    local chars = {}
+    local i, n = 1, #text
+    while i <= n do
+        local _, len = decode_utf8(text, i)
+        chars[#chars + 1] = text:sub(i, i + len - 1)
+        i = i + len
+    end
+    if #chars <= max_chars then return text end
+    local head = math.ceil((max_chars - 1) * 2 / 3)
+    local tail = max_chars - 1 - head
+    local parts = {}
+    for j = 1, head do parts[#parts + 1] = chars[j] end
+    parts[#parts + 1] = "…"
+    for j = #chars - tail + 1, #chars do parts[#parts + 1] = chars[j] end
+    return table.concat(parts)
+end
+
+-- エラーを握り潰さず、どの段階で何が起きたかを表示する。
+-- (以前は「表示中にエラー」だけ出て原因が分からなかった)
+local function safe_call(fn, stage)
+    local ok, err = pcall(fn)
+    if not ok then
+        logger.warn("BookSearch: error at", stage, err)
+        local lines = {
+            "表示中にエラーが発生しました。",
+            "段階: " .. (stage or "不明"),
+            truncate_middle(tostring(err), 300),
+        }
+        if #load_errors > 0 then
+            lines[#lines + 1] = "読み込みに失敗したモジュール: "
+                .. table.concat(load_errors, ", ")
+        end
+        lines[#lines + 1] = "この画面の内容を教えてもらえると直せます。"
+        lines[#lines + 1] = "索引を再スキャンしても直らない場合は、"
+            .. "「索引を削除して作り直す」も試してください。"
+        pcall(showInfo, table.concat(lines, "\n"), 10)
+    end
+    return ok
+end
+
+----------------------------------------------------------------------
+-- 検索用の正規化
+--
+-- UTF-8 をコードポイント単位で処理し、
+--   全角英数記号 (U+FF01-FF5E) → 半角
+--   カタカナ (U+30A1-30F6) → ひらがな
+--   ASCII 大文字 → 小文字
+--   空白 (半角・全角・タブ) → 除去
+-- する。長音符や中黒はそのまま残す。
+----------------------------------------------------------------------
+
+function BookSearch.normalize(text)
+    if type(text) ~= "string" then return "" end
+    local out = {}
+    local i, n = 1, #text
+    while i <= n do
+        local cp, len, valid = decode_utf8(text, i)
+        i = i + len
+        if valid then
+            if cp >= 0xFF01 and cp <= 0xFF5E then
+                cp = cp - 0xFEE0 -- 全角→半角
+            elseif cp >= 0x30A1 and cp <= 0x30F6 then
+                cp = cp - 0x60 -- カタカナ→ひらがな
+            end
+            if cp >= 0x41 and cp <= 0x5A then
+                cp = cp + 0x20 -- 大文字→小文字
+            end
+            if cp > 0x20 and cp ~= 0x7F and cp ~= 0x3000 then
+                out[#out + 1] = utf8_encode(cp)
+            end
+        end
+        -- 不正なUTF-8バイトは読み飛ばす
+    end
+    return table.concat(out)
+end
+
+-- 著者文字列を個人名の配列に分ける。
+-- CoverBrowser は複数著者を改行区切りで保存する。
+local MAX_AUTHORS_PER_BOOK = 20
+function BookSearch.splitAuthors(authors)
+    local list = {}
+    if type(authors) ~= "string" then return list end
+    for raw_name in authors:gmatch("[^\n]+") do
+        local name = sanitize_text(raw_name, 100)
+        if name ~= "" then
+            list[#list + 1] = name
+            if #list >= MAX_AUTHORS_PER_BOOK then break end
+        end
+    end
+    return list
+end
+
+-- 索引 (books配列) から著者ごとの集計を作る。
+-- 戻り値: { {name=, books={...}}, ... } 著者名の正規化順、
+-- 著者不明は最後に「(著者不明)」としてまとめる。
+-- 異常な項目 (tableでない、pathが無い等) は読み飛ばす。
+function BookSearch.groupByAuthor(books)
+    local by_key, order = {}, {}
+    local unknown = { name = "(著者不明)", books = {} }
+    if type(books) ~= "table" then return order end
+    for _, book in ipairs(books) do
+        if type(book) == "table" and type(book.path) == "string" then
+            local names = BookSearch.splitAuthors(book.authors)
+            if #names == 0 then
+                unknown.books[#unknown.books + 1] = book
+            else
+                local seen = {}
+                for _, name in ipairs(names) do
+                    local key = BookSearch.normalize(name)
+                    if key ~= "" and not seen[key] then
+                        seen[key] = true
+                        if not by_key[key] then
+                            by_key[key] = { name = name, books = {}, _key = key }
+                            order[#order + 1] = by_key[key]
+                        end
+                        local group = by_key[key]
+                        group.books[#group.books + 1] = book
+                    end
+                end
+            end
+        end
+    end
+    table.sort(order, function(a, b) return a._key < b._key end)
+    for _, group in ipairs(order) do group._key = nil end
+    if #unknown.books > 0 then
+        order[#order + 1] = unknown
+    end
+    return order
+end
+
+-- 部分一致検索。field: "title" | "authors" | "all"
+function BookSearch.searchBooks(books, query, field)
+    local needle = BookSearch.normalize(query)
+    local results = {}
+    if needle == "" or type(books) ~= "table" then return results end
+    for _, book in ipairs(books) do
+        if type(book) == "table" and type(book.path) == "string" then
+            local hit = false
+            if field == "title" or field == "all" then
+                hit = BookSearch.normalize(book.title):find(needle, 1, true) ~= nil
+            end
+            if not hit and (field == "authors" or field == "all") then
+                hit = BookSearch.normalize(book.authors):find(needle, 1, true) ~= nil
+            end
+            if not hit and field == "all" then
+                hit = BookSearch.normalize(filename_of(book.path)):find(needle, 1, true) ~= nil
+            end
+            if hit then
+                results[#results + 1] = {
+                    book = book,
+                    _title_key = BookSearch.normalize(book.title),
+                    _authors_key = BookSearch.normalize(book.authors),
+                }
+            end
+        end
+    end
+    table.sort(results, function(a, b)
+        if a._title_key ~= b._title_key then
+            return a._title_key < b._title_key
+        end
+        if a._authors_key ~= b._authors_key then
+            return a._authors_key < b._authors_key
+        end
+        return a.book.path < b.book.path
+    end)
+    local sorted = {}
+    for _, entry in ipairs(results) do sorted[#sorted + 1] = entry.book end
+    return sorted
+end
+
+----------------------------------------------------------------------
+-- 実行中の入力ロックと進捗表示
+-- (fixepubdates / readestbulksync と同じ方式)
+----------------------------------------------------------------------
+
+local InputShield
+if InputContainer then
+    InputShield = InputContainer:extend{ modal = true }
+    function InputShield:handleEvent(event)
+        if event and (event.handler == "Gesture"
+                or event.handler == "KeyPress") then
+            return true
+        end
+        return InputContainer.handleEvent(self, event)
+    end
+end
+
+function BookSearch:showInputShield()
+    if self._input_shield or not InputShield then return end
+    local ok, shield = pcall(function() return InputShield:new{} end)
+    if ok and shield then
+        self._input_shield = shield
+        UIManager:show(shield)
+    else
+        logger.warn("BookSearch: input shield unavailable", shield)
+    end
+end
+
+function BookSearch:hideInputShield()
+    if self._input_shield then
+        local shield = self._input_shield
+        self._input_shield = nil
+        pcall(function() UIManager:close(shield) end)
+    end
+end
+
+local ProgressReporter = {}
+ProgressReporter.__index = ProgressReporter
+
+function ProgressReporter:new(title, total, unit)
+    local self = setmetatable({
+        title = title, total = total, unit = unit or "冊",
+        done = 0, label = nil, dialog = nil, last_shown = 0,
+    }, ProgressReporter)
+    self:render(true)
+    return self
+end
+
+function ProgressReporter:percent()
+    if not self.total or self.total <= 0 then return nil end
+    return math.floor(self.done * 100 / self.total + 0.5)
+end
+
+function ProgressReporter:text()
+    local lines = { self.title }
+    if self.total then
+        lines[#lines + 1] = string.format("%d / %d %s（%d%%）",
+            self.done, self.total, self.unit, self:percent() or 0)
+    else
+        lines[#lines + 1] = string.format("%d %s 処理済み", self.done, self.unit)
+    end
+    if self.label and self.label ~= "" then
+        lines[#lines + 1] = self.label
+    end
+    lines[#lines + 1] = "終わるまで画面は操作できません。"
+    return table.concat(lines, "\n")
+end
+
+function ProgressReporter:render(force)
+    local now = os.time()
+    if not force and not ProgressbarDialog
+            and now == self.last_shown
+            and self.done ~= self.total then
+        return
+    end
+    self.last_shown = now
+    if ProgressbarDialog and self.total and self.total > 0 then
+        if not self.dialog then
+            local ok, dialog = pcall(function()
+                return ProgressbarDialog:new{
+                    title = self.title,
+                    subtitle = string.format("全 %d %s", self.total, self.unit),
+                    progress_max = self.total,
+                    refresh_time_seconds = 1,
+                    modal = true,
+                }
+            end)
+            if ok and dialog then
+                self.dialog = dialog
+                self.is_progressbar = true
+                dialog:show()
+            end
+        end
+        if self.dialog then
+            pcall(function() self.dialog:reportProgress(self.done) end)
+            return
+        end
+    end
+    if self.dialog then
+        UIManager:close(self.dialog)
+        self.dialog = nil
+        self.is_progressbar = false
+    end
+    self.dialog = InfoMessage:new{
+        text = self:text(),
+        dismissable = false,
+        modal = true,
+    }
+    UIManager:show(self.dialog)
+end
+
+function ProgressReporter:update(done, label)
+    if done == self.done and label == self.label then return end
+    self.done = done
+    self.label = label
+    self:render(false)
+end
+
+function ProgressReporter:close()
+    if self.dialog then
+        if self.is_progressbar and self.dialog.close then
+            pcall(function() self.dialog:close() end)
+        else
+            UIManager:close(self.dialog)
+        end
+        self.dialog = nil
+        self.is_progressbar = false
+    end
+end
+
+----------------------------------------------------------------------
+-- 対象フォルダ
+----------------------------------------------------------------------
+
+function BookSearch:customRoots()
+    local roots = G_reader_settings:readSetting("booksearch_roots")
+    if type(roots) ~= "table" then return {} end
+    local out = {}
+    for _, dir in ipairs(roots) do
+        if type(dir) == "string" and dir ~= "" then
+            table.insert(out, dir)
+        end
+    end
+    return out
+end
+
+function BookSearch:roots()
+    local roots, seen = {}, {}
+    local function add(dir)
+        if type(dir) ~= "string" or dir == "" then return end
+        dir = dir:gsub("/+$", "")
+        if dir == "" then dir = "/" end
+        local key = canonical(dir)
+        if not seen[key] and is_dir(dir) then
+            seen[key] = true
+            table.insert(roots, dir)
+        end
+    end
+    add(G_reader_settings:readSetting("home_dir"))
+    for _, dir in ipairs(self:customRoots()) do add(dir) end
+    local current_file = self.ui.document and self.ui.document.file
+    if current_file then add(current_file:match("^(.*)/[^/]+$")) end
+    return roots
+end
+
+function BookSearch:addCustomRoot()
+    if not essential_ok() then return end
+    local ok, PathChooser = pcall(require, "ui/widget/pathchooser")
+    if not ok or not PathChooser then
+        showInfo("このKOReaderではフォルダ選択が使えません。\n"
+            .. "ホームフォルダを設定して使ってください。", 6)
+        return
+    end
+    local start = G_reader_settings:readSetting("home_dir")
+    if not is_dir(start) then start = "/" end
+    local chooser = PathChooser:new{
+        title = "対象フォルダを追加",
+        select_directory = true,
+        select_file = false,
+        show_files = false,
+        path = start,
+        onConfirm = function(dir)
+            if type(dir) ~= "string" or dir == "" then return end
+            dir = dir:gsub("/+$", "")
+            if dir == "" then dir = "/" end
+            local roots = self:customRoots()
+            for _, existing in ipairs(roots) do
+                if canonical(existing) == canonical(dir) then
+                    showInfo("そのフォルダは既に対象に入っています。\n" .. dir, 4)
+                    return
+                end
+            end
+            table.insert(roots, dir)
+            G_reader_settings:saveSetting("booksearch_roots", roots)
+            showInfo("対象フォルダを追加しました。\n" .. dir
+                .. "\n索引を再スキャンすると反映されます。", 5)
+        end,
+    }
+    UIManager:show(chooser)
+end
+
+function BookSearch:clearCustomRoots()
+    if not essential_ok() then return end
+    local roots = self:customRoots()
+    if #roots == 0 then
+        showInfo("追加した対象フォルダはありません。", 3)
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = "追加した対象フォルダ（" .. #roots .. " 件）を\n"
+            .. "すべて解除しますか？\n"
+            .. "ホームフォルダと開いている本のフォルダは\n"
+            .. "引き続き対象になります。",
+        ok_text = "解除する",
+        ok_callback = function()
+            G_reader_settings:saveSetting("booksearch_roots", {})
+            showInfo("追加した対象フォルダを解除しました。\n"
+                .. "索引を再スキャンすると反映されます。", 4)
+        end,
+    })
+end
+
+function BookSearch:showRoots()
+    if not essential_ok() then return end
+    local roots = self:roots()
+    if #roots == 0 then
+        showInfo("対象フォルダが決まっていません。\n"
+            .. "ホームフォルダを設定するか、\n"
+            .. "「対象フォルダを追加」で指定してください。", 6)
+        return
+    end
+    local lines = { "対象フォルダ:" }
+    for _, dir in ipairs(roots) do
+        table.insert(lines, "・" .. dir)
+    end
+    local index = self:loadIndex()
+    if index then
+        table.insert(lines, "")
+        table.insert(lines, string.format("索引: %d 冊", #index.books))
+        if index.scanned_at then
+            table.insert(lines, "最終スキャン: "
+                .. os.date("%Y-%m-%d %H:%M", index.scanned_at))
+        end
+    else
+        table.insert(lines, "")
+        table.insert(lines, "索引はまだ作られていません。")
+    end
+    showInfo(table.concat(lines, "\n"))
+end
+
+----------------------------------------------------------------------
+-- 索引の保存・読み込み
+----------------------------------------------------------------------
+
+function BookSearch:indexPath()
+    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
+    if not ok or type(dir) ~= "string" or dir == "" then
+        error("設定フォルダが取得できません: " .. tostring(dir))
+    end
+    return dir .. "/booksearch_index.lua"
+end
+
+function BookSearch:loadIndex()
+    if self._index then return self._index end
+    local path = self:indexPath()
+    local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
+    if not ok or not settings then
+        -- 索引ファイルが壊れている (Luaとして読めない等) 場合は
+        -- エラーにせず「壊れている」印を付けて作り直しへ回す。
+        logger.warn("BookSearch: index open failed", settings)
+        self._index_corrupt = true
+        return nil
+    end
+    local ok_read, raw_books = pcall(function()
+        return settings:readSetting("books")
+    end)
+    if not ok_read or type(raw_books) ~= "table" then
+        logger.warn("BookSearch: index books unreadable", raw_books)
+        if lfs.attributes(path, "mode") == "file" then
+            self._index_corrupt = true
+        end
+        return nil
+    end
+    -- 索引が壊れていても落ちないよう、項目を検証・無害化する。
+    -- pathが無い項目や重複は捨て、題名・著者は表示可能な文字列にする。
+    local books, seen_paths = {}, {}
+    for _, raw in ipairs(raw_books) do
+        if type(raw) == "table" and type(raw.path) == "string"
+                and raw.path ~= "" and not raw.path:find("%z")
+                and not seen_paths[raw.path] then
+            seen_paths[raw.path] = true
+            local title = sanitize_text(raw.title, 200)
+            if title == "" then title = sanitize_text(stem_of(raw.path), 200) end
+            books[#books + 1] = {
+                path = raw.path,
+                title = title,
+                authors = sanitize_text(raw.authors, 1000, true),
+                size = type(raw.size) == "number" and raw.size or nil,
+                mtime = type(raw.mtime) == "number" and raw.mtime or nil,
+            }
+        end
+    end
+    if #books == 0 then
+        -- 中身があるはずなのに1冊も読めない索引は壊れている扱いにし、
+        -- 作り直しへ回す (古い形式の索引でもここで拾える)。
+        local raw_count = 0
+        for _ in pairs(raw_books) do raw_count = raw_count + 1 end
+        if raw_count > 0 then
+            logger.warn("BookSearch: index has no valid books",
+                raw_count)
+            self._index_corrupt = true
+            return nil
+        end
+    end
+    local scanned_at = settings:readSetting("scanned_at")
+    local roots = settings:readSetting("roots")
+    self._index_corrupt = false
+    self._index = {
+        books = books,
+        scanned_at = type(scanned_at) == "number" and scanned_at or nil,
+        roots = type(roots) == "table" and roots or nil,
+    }
+    return self._index
+end
+
+function BookSearch:saveIndex(books, roots)
+    local settings = LuaSettings:open(self:indexPath())
+    if not settings then error("索引ファイルを開けませんでした") end
+    settings:saveSetting("books", books)
+    settings:saveSetting("scanned_at", os.time())
+    settings:saveSetting("roots", roots)
+    settings:flush()
+    self._index_corrupt = false
+    self._index = { books = books, scanned_at = os.time(), roots = roots }
+end
+
+-- 索引ファイルを削除して、まっさらな状態から作り直す。
+-- 再スキャンでも直らないときの最終手段。
+function BookSearch:confirmRebuildIndex()
+    if not essential_ok() then return end
+    if self._running then
+        showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = "索引ファイルを削除して、\n"
+            .. "まっさらな状態から作り直しますか？\n"
+            .. "本のファイル自体は消えません。\n"
+            .. "メタデータの再取得に時間がかかる場合があります。",
+        ok_text = "削除して作り直す",
+        ok_callback = function()
+            safe_call(function()
+                local path = self:indexPath()
+                self._index = nil
+                self._index_corrupt = false
+                if os.remove then
+                    local ok_remove, err = os.remove(path)
+                    if not ok_remove
+                            and lfs.attributes(path, "mode") == "file" then
+                        error("索引ファイルを削除できませんでした: "
+                            .. tostring(err))
+                    end
+                end
+            end, "索引ファイルの削除")
+            self:runScan()
+        end,
+    })
+end
+
+-- 索引が無ければスキャンを提案し、あればそのまま続行する
+function BookSearch:withIndex(callback)
+    if not essential_ok() then return end
+    local ok, index = pcall(function() return self:loadIndex() end)
+    if not ok then
+        logger.warn("BookSearch: loadIndex failed", index)
+        self._index = nil
+        self._index_corrupt = true
+        index = nil
+    end
+    if index and #index.books > 0 then
+        safe_call(callback, "索引を使った表示")
+        return
+    end
+    local text = "本の索引がまだ作られていません。\n"
+        .. "対象フォルダを走査して索引を作りますか？\n"
+        .. "冊数が多いと時間がかかります。\n"
+        .. "実行中は画面を操作できません。"
+    if self._index_corrupt then
+        text = "索引ファイルが壊れているため、\n"
+            .. "作り直す必要があります。\n"
+            .. "対象フォルダを走査して索引を作り直しますか？\n"
+            .. "冊数が多いと時間がかかります。\n"
+            .. "実行中は画面を操作できません。"
+    end
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = "索引を作る",
+        ok_callback = function()
+            self:runScan(function(scan_ok)
+                if scan_ok then
+                    safe_call(callback, "索引作成後の表示")
+                end
+            end)
+        end,
+    })
+end
+
+function BookSearch:confirmScan(force)
+    if not essential_ok() then return end
+    if self._running then
+        showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
+        return
+    end
+    local roots = self:roots()
+    if #roots == 0 then
+        showInfo("対象フォルダが決まっていません。\n"
+            .. "ファイルブラウザでホームフォルダを設定するか、\n"
+            .. "「対象フォルダを追加」で指定してください。", 6)
+        return
+    end
+    local lines = {
+        "対象フォルダ配下の書籍を走査して、",
+        "著者・題名の索引を作り直します。",
+        "",
+        "対象フォルダ:",
+    }
+    for _, dir in ipairs(roots) do
+        table.insert(lines, "・" .. dir)
+    end
+    table.insert(lines, "")
+    table.insert(lines, "変わっていない本は前回の索引を使います。")
+    table.insert(lines, "実行中は画面を操作できません。")
+    UIManager:show(ConfirmBox:new{
+        text = table.concat(lines, "\n"),
+        ok_text = "再スキャン",
+        ok_callback = function() self:runScan() end,
+    })
+end
+
+----------------------------------------------------------------------
+-- メタデータ取得
+----------------------------------------------------------------------
+
+local BOOK_EXTENSIONS = {
+    epub = true, pdf = true, mobi = true, azw = true, azw3 = true,
+    fb2 = true, cbz = true, cbr = true, txt = true, html = true,
+    htm = true, docx = true, rtf = true, chm = true, djvu = true,
+    xps = true, md = true,
+}
+
+function BookSearch:isBookFile(path)
+    local ext = filename_of(path):match("%.([^%.]+)$")
+    if not ext or not BOOK_EXTENSIONS[ext:lower()] then
+        return false
+    end
+    -- DocumentRegistry が使える環境では、対応形式かも確認する
+    local ok, DocumentRegistry = pcall(require, "document/documentregistry")
+    if ok and DocumentRegistry and DocumentRegistry.hasProvider then
+        local ok2, has = pcall(DocumentRegistry.hasProvider,
+            DocumentRegistry, path)
+        if ok2 and not has then return false end
+    end
+    return true
+end
+
+-- 1冊分の題名・著者を取得する。取れなければファイル名で代替。
+-- 戻り値: title, authors, source ("cache"|"sidecar"|"document"|"filename")
+function BookSearch:fetchMetadata(path)
+    local title, authors, source
+    -- 1. CoverBrowser キャッシュ
+    if self.ui.coverbrowser and self.ui.coverbrowser.getBookInfo then
+        local ok, info = pcall(self.ui.coverbrowser.getBookInfo,
+            self.ui.coverbrowser, path)
+        if ok and type(info) == "table" and (info.title or info.authors) then
+            title, authors, source = info.title, info.authors, "cache"
+        end
+    end
+    -- 2. 書籍設定の doc_props (本を開かない)
+    if not title and not authors
+            and self.ui.bookinfo and self.ui.bookinfo.getDocProps then
+        local ok, props = pcall(self.ui.bookinfo.getDocProps,
+            self.ui.bookinfo, path, nil, true)
+        if ok and type(props) == "table" and (props.title or props.authors) then
+            title, authors, source = props.title, props.authors, "sidecar"
+        end
+    end
+    -- 3. 本をメタデータだけ開いて取得
+    if not title and not authors
+            and self.ui.bookinfo and self.ui.bookinfo.getDocProps then
+        local ok, props = pcall(self.ui.bookinfo.getDocProps,
+            self.ui.bookinfo, path)
+        if ok and type(props) == "table" and (props.title or props.authors) then
+            title, authors, source = props.title, props.authors, "document"
+        end
+    end
+    title = sanitize_text(title, 200)
+    if title == "" then
+        title = sanitize_text(stem_of(path), 200)
+        source = source or "filename"
+    end
+    -- 著者は改行区切りを保ったまま無害化する
+    authors = sanitize_text(authors, 1000, true)
+    return title, authors, source
+end
+
+----------------------------------------------------------------------
+-- スキャン (索引作成)
+----------------------------------------------------------------------
+
+local MAX_SCAN = 30000
+local MAX_DEPTH = 12
+
+function BookSearch:runScan(on_done)
+    if self._running then
+        showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
+        if on_done then on_done(false) end
+        return
+    end
+    local roots = self:roots()
+    if #roots == 0 then
+        showInfo("対象フォルダが決まっていません。\n"
+            .. "ホームフォルダを設定するか、\n"
+            .. "「対象フォルダを追加」で指定してください。", 6)
+        if on_done then on_done(false) end
+        return
+    end
+    self._running = true
+    self:showInputShield()
+    local finished = false
+    local progress = nil
+    local function finish(text, ok)
+        if finished then return end
+        finished = true
+        self._running = false
+        if progress then
+            pcall(function() progress:close() end)
+            progress = nil
+        end
+        self:hideInputShield()
+        if text then pcall(showInfo, text) end
+        if on_done then on_done(ok) end
+    end
+    local function guard(fn)
+        return function(...)
+            local ok, err = pcall(fn, ...)
+            if not ok then
+                logger.warn("BookSearch: scan error", err)
+                finish("スキャン中にエラーが発生しました。\n"
+                    .. truncate_middle(tostring(err), 300) .. "\n"
+                    .. "もう一度実行してください。", false)
+            end
+        end
+    end
+
+    -- 前回の索引 (パス → 項目)。サイズと更新日時が同じなら再利用。
+    -- 壊れた索引は再利用せず、まっさらな状態から作り直す。
+    local previous = {}
+    local ok_old, old_index = pcall(function() return self:loadIndex() end)
+    if not ok_old then
+        logger.warn("BookSearch: old index unreadable", old_index)
+        old_index = nil
+    end
+    self._index = nil
+    if old_index then
+        for _, book in ipairs(old_index.books) do
+            previous[book.path] = book
+        end
+    end
+
+    -- まずファイル一覧を集める
+    local files, truncated = {}, false
+    local seen_files, seen_dirs = {}, {}
+    local stack = {}
+    for i = #roots, 1, -1 do
+        table.insert(stack, { dir = roots[i], depth = 0 })
+    end
+    while #stack > 0 do
+        local entry = table.remove(stack)
+        local dir_key = canonical(entry.dir)
+        if not seen_dirs[dir_key] then
+            seen_dirs[dir_key] = true
+            local ok, iter, dir_obj = pcall(lfs.dir, entry.dir)
+            if ok then
+                for entry_name in iter, dir_obj do
+                    if entry_name ~= "." and entry_name ~= ".."
+                            and not entry_name:match("^%.") then
+                        local path = entry.dir .. "/" .. entry_name
+                        local mode = lfs.attributes(path, "mode")
+                        if mode == "directory" then
+                            if entry.depth < MAX_DEPTH
+                                    and not entry_name:match("%.sdr$") then
+                                table.insert(stack,
+                                    { dir = path, depth = entry.depth + 1 })
+                            end
+                        elseif mode == "file" and self:isBookFile(path) then
+                            local key = canonical(path)
+                            if not seen_files[key] then
+                                seen_files[key] = true
+                                table.insert(files, path)
+                                if #files >= MAX_SCAN then
+                                    truncated = true
+                                end
+                            end
+                        end
+                    end
+                    if truncated then break end
+                end
+            end
+        end
+        if truncated then break end
+    end
+    table.sort(files)
+
+    progress = ProgressReporter:new("本の索引を作成中…", #files, "冊")
+    local books, reused, fetched, filename_only = {}, 0, 0, 0
+    local index = 1
+    local function step()
+        local budget = 10
+        while index <= #files and budget > 0 do
+            local path = files[index]
+            progress:update(index - 1, filename_of(path))
+            local size = lfs.attributes(path, "size")
+            local mtime = lfs.attributes(path, "modification")
+            local old = previous[path]
+            if old and old.size == size and old.mtime == mtime
+                    and old.title then
+                books[#books + 1] = old
+                reused = reused + 1
+            else
+                local title, authors, source = self:fetchMetadata(path)
+                if source == "filename" then
+                    filename_only = filename_only + 1
+                else
+                    fetched = fetched + 1
+                end
+                books[#books + 1] = {
+                    path = path,
+                    title = title,
+                    authors = authors,
+                    size = size,
+                    mtime = mtime,
+                }
+            end
+            index = index + 1
+            budget = budget - 1
+        end
+        progress:update(index - 1, files[index] and filename_of(files[index]))
+        if index <= #files then
+            UIManager:nextTick(guard(step))
+            return
+        end
+        progress:close()
+        progress = nil
+        local ok_save, save_err = pcall(function()
+            self:saveIndex(books, roots)
+        end)
+        if not ok_save then
+            logger.warn("BookSearch: saveIndex failed", save_err)
+            finish("索引の保存に失敗しました。\n"
+                .. truncate_middle(tostring(save_err), 300), false)
+            return
+        end
+        local lines = {
+            string.format("索引を作りました: %d 冊", #books),
+            string.format("前回の索引を再利用: %d 冊", reused),
+            string.format("メタデータを取得: %d 冊", fetched),
+        }
+        if filename_only > 0 then
+            table.insert(lines, string.format(
+                "メタデータが取れずファイル名で表示: %d 冊", filename_only))
+        end
+        if truncated then
+            table.insert(lines, "※ 件数が多いため途中で打ち切りました。")
+        end
+        finish(table.concat(lines, "\n"), true)
+    end
+    guard(step)()
+end
+
+----------------------------------------------------------------------
+-- 一覧表示と検索
+--
+-- 画面遷移の作法 (レイヤー方式):
+--   - 著者一覧→著書一覧のような階層遷移は、新しいMenuを
+--     UIManager:show で上に重ねて表示する。戻るときは、下の一覧を
+--     新しいMenuとして先に表示してから、上のMenuと下の古いMenuを
+--     閉じる (v1.8.0)。タップ処理の中で同期的に行うことで、
+--     公式Menuのタップ後処理 (反転解除の再描画＋forceRePaint) が
+--     最終的に一番上にある下の一覧を1回描くだけになり、
+--     「閉じてから表示」でファイルブラウザが一瞬描かれる点滅や、
+--     下の一覧まで閉じてしまう問題を避けられる。
+--   - close_callback / onReturn / 「← 戻る」は自分の entry を
+--     捕捉し、entry が既に外れていたら何もしない。Menuの閉じ処理
+--     が連鎖しても下の一覧まで閉じないための冪等化。
+--   - 初期版も重ね方式だったが著書一覧を開くときに落ちていた。
+--     その後、Menuフィールド不足・長い文字列の無害化・画面サイズ
+--     取得 (ui/device のrequire間違い) 等を修正済みであり、それら
+--     の対策は維持したまま重ね方式へ戻す。クラッシュの真因は
+--     未確定 (本体既知問題と同署名) のため、実機確認が必要。
+--   - Menuには ui / covers_fullscreen / is_borderless / is_popout=false /
+--     width / height / single_line を指定し、全画面の1行表示にする。
+--     長い題名・著者・ファイル名は中略してから渡す。
+--   - ページ切替 (200件ごとの「次へ/前へ」) は重なりを深くしない
+--     ため同一Menu内の switchItemTable 差し替えとし、defer する。
+--   - TouchMenuや検索ダイアログが閉じる処理と重なる表示も
+--     defer する (閉じる処理と重ねないため)。
+--   - 本を開くときは重ねたMenuをすべて閉じてから、
+--     次の描画タイミングで開く。
+----------------------------------------------------------------------
+
+local LIST_CHUNK = 200 -- 一度にMenuへ渡す上限 (超えたら「次へ」で切替)
+
+-- 本の一覧表示はファイルブラウザに寄せ、題名だけを出し、
+-- 右側 (mandatory) に進捗と更新日を出す。著者名と拡張子
+-- (epub等) は表示しない。
+--   例: 題名                    42%  2026-12-13 19:00
+--       未読の本                 -  2026-12-13 19:00
+-- 進捗はファイルブラウザと同じく書籍設定 (sidecar) の
+-- percent_finished から表示時に取得する (索引には保存しない。
+-- 進捗は読むたびに変わるため)。未読 (sidecarが無い) は
+-- ファイルブラウザの進捗表示と同じく「-」。読了状態
+-- (summary.status == "complete") は100%として出す。
+-- 更新日はファイルの更新日時 (mtime) を、ファイルブラウザの
+-- 詳細表示と同じ "%Y-%m-%d %H:%M" 書式で出す。
+function BookSearch.formatProgress(percent)
+    if type(percent) ~= "number" or percent ~= percent then
+        return "-"
+    end
+    if percent < 0 then percent = 0 end
+    if percent > 1 then percent = 1 end
+    return string.format("%d%%", math.floor(percent * 100))
+end
+
+function BookSearch.formatMandatory(percent, mtime)
+    local date_text = "-"
+    if type(mtime) == "number" and mtime > 0 then
+        local ok, formatted = pcall(os.date, "%Y-%m-%d %H:%M", mtime)
+        if ok and type(formatted) == "string" and formatted ~= "" then
+            date_text = formatted
+        end
+    end
+    return BookSearch.formatProgress(percent) .. "  " .. date_text
+end
+
+-- 表示用題名。メタデータ題名に拡張子が付いていても落とす。
+function BookSearch.displayTitle(book)
+    local title = sanitize_text(book and book.title, 200)
+    if title == "" then
+        title = sanitize_text(stem_of(book and book.path or ""), 200)
+    end
+    local stem, ext = title:match("^(.*)%.([^%.]+)$")
+    if stem and stem ~= "" and ext and BOOK_EXTENSIONS[ext:lower()] then
+        title = stem
+    end
+    return truncate_middle(title, 56)
+end
+
+-- 進捗 (0〜1) を取得する。未読・取得不能なら nil。
+function BookSearch:progressOf(book)
+    if type(book) ~= "table" or type(book.path) ~= "string" then
+        return nil
+    end
+    -- 開いている本は現在の書籍設定を優先する
+    if self.ui and self.ui.document and self.ui.document.file == book.path
+            and self.ui.doc_settings
+            and type(self.ui.doc_settings.readSetting) == "function" then
+        local ok, percent = pcall(self.ui.doc_settings.readSetting,
+            self.ui.doc_settings, "percent_finished")
+        if ok and type(percent) == "number" then return percent end
+    end
+    if type(DocSettings) ~= "table"
+            or type(DocSettings.open) ~= "function" then
+        return nil
+    end
+    -- sidecarが無い本は未読。DocSettings:open は無い場合でも
+    -- 空の設定を返すため、先に有無を確認する (ファイルブラウザと同じ)。
+    if type(DocSettings.hasSidecarFile) == "function" then
+        local ok_has, has = pcall(DocSettings.hasSidecarFile,
+            DocSettings, book.path)
+        if not ok_has or not has then return nil end
+    end
+    local ok, doc_settings = pcall(DocSettings.open, DocSettings, book.path)
+    if not ok or type(doc_settings) ~= "table"
+            or type(doc_settings.readSetting) ~= "function" then
+        return nil
+    end
+    local ok_summary, summary = pcall(doc_settings.readSetting,
+        doc_settings, "summary")
+    if ok_summary and type(summary) == "table"
+            and summary.status == "complete" then
+        return 1
+    end
+    local ok_percent, percent = pcall(doc_settings.readSetting,
+        doc_settings, "percent_finished")
+    if ok_percent and type(percent) == "number" then
+        return percent
+    end
+    -- 開いたことはあるが進捗が記録されていない本は0%扱い
+    return 0
+end
+
+function BookSearch:bookItem(book)
+    -- 更新日は表示時にファイルから取る。取れなければ索引の値を使う。
+    local mtime = nil
+    if type(book.path) == "string" then
+        local ok, value = pcall(lfs.attributes, book.path, "modification")
+        if ok and type(value) == "number" then mtime = value end
+    end
+    if not mtime and type(book.mtime) == "number" then
+        mtime = book.mtime
+    end
+    return {
+        text = BookSearch.displayTitle(book),
+        mandatory = BookSearch.formatMandatory(self:progressOf(book), mtime),
+        callback = function()
+            -- タップ処理の中でMenuを閉じると表示が壊れる経路がある
+            -- ため、次のティックで開く (openBook側でもさらに遅らせる)
+            defer(function() self:openBook(book) end)
+        end,
+    }
+end
+
+-- 画面サイズは表示のたびに取得する。読み込み時に捕まえたScreenが
+-- スタブ (幅0) だとMenu生成でエラーになるため、値が妥当なときだけ使う。
+local function screen_size()
+    local ok, Device = pcall(require, "device")
+    local screen = ok and Device and Device.screen or Screen
+    if screen and type(screen.getWidth) == "function"
+            and type(screen.getHeight) == "function" then
+        local ok_w, w = pcall(function() return screen:getWidth() end)
+        local ok_h, h = pcall(function() return screen:getHeight() end)
+        if ok_w and ok_h and type(w) == "number" and type(h) == "number"
+                and w > 0 and h > 0 then
+            return w, h
+        end
+    end
+    return nil, nil
+end
+
+-- 重ねた一覧のスタック。一番上が現在表示中の一覧。
+-- 各要素は entry = { menu=, title=, items=, has_back=, closed= }。
+-- Menuそのものではなく entry で管理するのは、戻る処理で
+-- 「下の一覧を先に表示してから上の一覧を閉じる」ために、
+-- 下の一覧の題名・項目を保持しておく必要があるため。
+-- また close_callback / onReturn / 「← 戻る」はすべて自分の entry
+-- を捕捉し、entry が既にスタックから外れていたら何もしない。
+-- これにより、閉じたMenuの close_callback が遅れて呼ばれても
+-- 下の一覧まで連鎖して閉じることがない (v1.7.0で「戻るを押すと
+-- 全部閉じてファイルブラウザまで戻される」問題があった)。
+function BookSearch:_menuStack()
+    if type(self._menu_stack) ~= "table" then
+        self._menu_stack = {}
+    end
+    return self._menu_stack
+end
+
+function BookSearch:_syncMenuRef()
+    local stack = self:_menuStack()
+    local top = stack[#stack]
+    self._menu = top and top.menu or nil
+end
+
+function BookSearch:_entryIndex(entry)
+    local stack = self:_menuStack()
+    for i = #stack, 1, -1 do
+        if stack[i] == entry then return i end
+    end
+    return nil
+end
+
+-- entry のMenuを1回だけ閉じる。既に閉じていたら何もしない
+-- (二重に UIManager:close すると下の画面まで閉じる経路があるため)。
+function BookSearch:_closeEntryMenu(entry)
+    if not entry or entry.closed then return end
+    entry.closed = true
+    local menu = entry.menu
+    if menu then
+        pcall(function() UIManager:close(menu) end)
+    end
+end
+
+-- 一覧Menuを1枚作る (まだ表示しない)。entry と結び付ける。
+-- close_callback (タイトルバーの×、戻るキー) は、その一覧が
+-- 一番上なら「1つ戻る」として扱い、下の一覧が無ければ閉じる。
+-- フッターの戻るボタン (onReturn) も同じ。
+function BookSearch:_createListMenu(entry)
+    local menu
+    -- Menu個体単位で判定する。戻る処理では下の一覧を新しいMenuで
+    -- 先に表示してから古いMenuを閉じるため、古いMenuの
+    -- close_callback が遅れて呼ばれても、新しいMenuを閉じない。
+    local function close_callback()
+        if menu and entry.menu == menu then
+            safe_call(function() self:_onListClose(entry) end, "一覧を閉じる")
+        end
+    end
+    local width, height = screen_size()
+    local opts = {
+        title = entry.title,
+        item_table = entry.items,
+        ui = self.ui,
+        covers_fullscreen = true, -- UIManagerの再描画へのヒント
+        is_borderless = true,
+        is_popout = false,
+        single_line = true,
+        align_baselines = true,
+        close_callback = close_callback,
+    }
+    if width and height then
+        opts.width = width
+        opts.height = height
+    end
+    local ok, result = pcall(function() return Menu:new(opts) end)
+    if not ok or not result then
+        -- フィールド仕様違い等に備え、最小構成で再試行する
+        logger.warn("BookSearch: Menu:new failed, retrying minimal", result)
+        local ok2, result2 = pcall(function()
+            return Menu:new{
+                title = entry.title,
+                item_table = entry.items,
+                close_callback = close_callback,
+            }
+        end)
+        if not ok2 or not result2 then
+            error("一覧画面を作れませんでした: " .. tostring(result)
+                .. " / 最小構成でも失敗: " .. tostring(result2))
+        end
+        menu = result2
+    else
+        menu = result
+    end
+    menu.onReturn = function()
+        if entry.menu == menu then
+            safe_call(function() self:_onListClose(entry) end, "前の一覧へ戻る")
+        end
+    end
+    return menu
+end
+
+-- entry の一覧を新しく作って表示する (まだ古いMenuは閉じない)。
+-- 戻り値: 新しいMenu。失敗したら error。
+function BookSearch:_showEntryMenu(entry)
+    local menu = self:_createListMenu(entry)
+    local ok_show, show_err = pcall(function() UIManager:show(menu) end)
+    if not ok_show then
+        error("一覧画面を表示できませんでした: " .. tostring(show_err))
+    end
+    return menu
+end
+
+-- 一番上の一覧から1つ戻る。
+--
+-- 順序が重要: 先に下の一覧を新しいMenuとして表示してから、
+-- 上の一覧 (と下の古いMenu) を閉じる。すべてタップ処理の中で
+-- 同期的に行うため、再描画はタップ後処理の forceRePaint で
+-- 1回だけ行われ、最終的に一番上にある下の一覧だけが描かれる。
+-- 「上を閉じてから下を表示」だと、閉じた直後の再描画で
+-- ファイルブラウザ等が一瞬描かれて点滅したり、下の一覧が
+-- 既に閉じられていた場合にそのままファイルブラウザへ戻って
+-- しまう。下を先に表示すればどちらも起きない。
+function BookSearch:_popEntry(entry)
+    local stack = self:_menuStack()
+    if stack[#stack] ~= entry then return end
+    local prev = stack[#stack - 1]
+    if not prev then
+        table.remove(stack)
+        self:_closeEntryMenu(entry)
+        self:_syncMenuRef()
+        return
+    end
+    -- 1. 下の一覧を先に表示する (古いMenuのページ位置を引き継ぐ)
+    local prev_page = prev.menu and prev.menu.page or nil
+    local new_menu = self:_showEntryMenu(prev)
+    if prev_page and prev_page > 1 and new_menu.updateItems then
+        pcall(function()
+            new_menu.page = prev_page
+            new_menu:updateItems()
+        end)
+    end
+    -- 2. その後で上の一覧と、下の古いMenuを閉じる
+    local old_prev_menu = prev.menu
+    prev.menu = new_menu
+    prev.closed = false
+    table.remove(stack) -- entry を外す
+    self:_closeEntryMenu(entry)
+    if old_prev_menu and old_prev_menu ~= new_menu then
+        pcall(function() UIManager:close(old_prev_menu) end)
+    end
+    self:_syncMenuRef()
+    pcall(function() UIManager:setDirty(new_menu, "ui") end)
+end
+
+-- ×ボタン・戻るキー・フッターの戻るボタン共通の処理。
+-- 自分の entry が一番上で下に一覧があれば1つ戻り、
+-- 一番下ならその一覧だけ閉じる。既に外れた entry の
+-- コールバックは何もしない (連鎖クローズ防止)。
+function BookSearch:_onListClose(entry)
+    local stack = self:_menuStack()
+    if stack[#stack] ~= entry then return end
+    if #stack > 1 then
+        self:_popEntry(entry)
+    else
+        table.remove(stack)
+        self:_closeEntryMenu(entry)
+        self:_syncMenuRef()
+    end
+end
+
+-- 一覧Menuを表示する。
+--   replace=false (既定): 新しいMenuを上に重ねる (階層遷移)。
+--     下に一覧がある場合、または back_state が渡された場合は
+--     先頭に「← 戻る」を付け、タップで1つ戻る。
+--   replace=true: 一番上のMenuの中身だけ差し替える (ページ切替用。
+--     呼び出し側で defer 済みであること)。一番上が無ければ重ねる。
+function BookSearch:showList(title, items, back_state, replace)
+    title = truncate_middle(title, 64)
+    if type(items) ~= "table" then items = {} end
+    local stack = self:_menuStack()
+    local has_back
+    if replace then
+        has_back = back_state ~= nil
+    else
+        has_back = back_state ~= nil or #stack > 0
+    end
+    if replace and stack[#stack] then
+        local entry = stack[#stack]
+        local display_items = self:_displayItems(entry, items, has_back)
+        local menu = entry.menu
+        local ok, err = menu and pcall(function()
+            menu:switchItemTable(title, display_items, 1)
+        end)
+        if ok then
+            entry.title = title
+            entry.items = display_items
+            entry.has_back = has_back
+            pcall(function() UIManager:setDirty(menu, "ui") end)
+            pcall(function() UIManager:forceRePaint() end)
+            return
+        end
+        -- 差し替えに失敗したら、新しいMenuを先に表示してから
+        -- 古いMenuを閉じる (点滅と全閉じを避ける)。
+        logger.warn("BookSearch: switchItemTable failed, recreating", err)
+        entry.title = title
+        entry.items = display_items
+        entry.has_back = has_back
+        local old_menu = entry.menu
+        local new_menu = self:_showEntryMenu(entry)
+        entry.menu = new_menu
+        entry.closed = false
+        if old_menu and old_menu ~= new_menu then
+            pcall(function() UIManager:close(old_menu) end)
+        end
+        self:_syncMenuRef()
+        return
+    end
+    local entry = { title = title, has_back = has_back }
+    entry.items = self:_displayItems(entry, items, has_back)
+    local menu = self:_showEntryMenu(entry)
+    entry.menu = menu
+    entry.closed = false
+    stack[#stack + 1] = entry
+    self:_syncMenuRef()
+end
+
+-- 表示用項目を作る。「← 戻る」は自分の entry を捕捉し、
+-- その entry が一番上のときだけ1つ戻る。
+function BookSearch:_displayItems(entry, items, has_back)
+    local display_items = {}
+    if has_back then
+        display_items[#display_items + 1] = {
+            text = "← 戻る",
+            callback = function()
+                safe_call(function() self:_popEntry(entry) end,
+                    "前の一覧へ戻る")
+            end,
+        }
+    end
+    for _, item in ipairs(items) do
+        if type(item) == "table" and type(item.text) == "string" then
+            display_items[#display_items + 1] = item
+        end
+    end
+    return display_items
+end
+
+-- 重ねた一覧Menuをすべて閉じる (本を開くとき・入口から開き直すとき)。
+function BookSearch:closeList()
+    local stack = self:_menuStack()
+    while #stack > 0 do
+        local entry = table.remove(stack)
+        self:_closeEntryMenu(entry)
+    end
+    self._menu = nil
+    self._list_back_state = nil
+end
+
+-- 本一覧を出す。多い場合は LIST_CHUNK 冊ごとに切り替える。
+function BookSearch:showBookList(title, books, back_state, offset, replace)
+    offset = offset or 1
+    if type(books) ~= "table" or #books == 0 then
+        showInfo("該当する本がありませんでした。", 4)
+        return
+    end
+    local sorted = {}
+    for _, book in ipairs(books) do
+        if type(book) == "table" and type(book.path) == "string" then
+            sorted[#sorted + 1] = {
+                book = book,
+                _key = BookSearch.normalize(book.title),
+            }
+        end
+    end
+    table.sort(sorted, function(a, b)
+        if a._key ~= b._key then return a._key < b._key end
+        return a.book.path < b.book.path
+    end)
+    local total = #sorted
+    if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
+    local last = math.min(total, offset + LIST_CHUNK - 1)
+    local items = {}
+    if offset > 1 then
+        items[#items + 1] = {
+            text = string.format("← 前の %d 冊", LIST_CHUNK),
+            callback = function()
+                defer(function()
+                    safe_call(function()
+                        self:showBookList(title, books, back_state,
+                            math.max(1, offset - LIST_CHUNK), true)
+                    end, "本一覧の表示")
+                end)
+            end,
+        }
+    end
+    for i = offset, last do
+        items[#items + 1] = self:bookItem(sorted[i].book)
+    end
+    if last < total then
+        items[#items + 1] = {
+            text = string.format("次の %d 冊 →（残り %d 冊）",
+                LIST_CHUNK, total - last),
+            callback = function()
+                defer(function()
+                    safe_call(function()
+                        self:showBookList(title, books, back_state, last + 1, true)
+                    end, "本一覧の表示")
+                end)
+            end,
+        }
+    end
+    local list_title = string.format("%s（%d 冊）", title, total)
+    if total > LIST_CHUNK then
+        list_title = string.format("%s（%d〜%d / %d 冊）",
+            title, offset, last, total)
+    end
+    self:showList(list_title, items, back_state, replace)
+end
+
+function BookSearch:showAuthors(offset, replace)
+    offset = offset or 1
+    safe_call(function()
+        local index = self:loadIndex()
+        if not index then
+            showInfo("索引が読み込めませんでした。\n"
+                .. "「索引を削除して作り直す」を試してください。", 6)
+            return
+        end
+        local groups = BookSearch.groupByAuthor(index.books)
+        if #groups == 0 then
+            showInfo("索引に本がありません。\n索引を再スキャンしてください。", 5)
+            return
+        end
+        -- 著者が多い場合もMenuへ一度に渡しすぎないよう分割する
+        local total = #groups
+        if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
+        local last = math.min(total, offset + LIST_CHUNK - 1)
+        local list_title = string.format("著者一覧（%d 人）", total)
+        if total > LIST_CHUNK then
+            list_title = string.format("著者一覧（%d〜%d / %d 人）",
+                offset, last, total)
+        end
+        local items = {}
+        if offset > 1 then
+            items[#items + 1] = {
+                text = string.format("← 前の %d 人", LIST_CHUNK),
+                callback = function()
+                    defer(function()
+                        self:showAuthors(math.max(1, offset - LIST_CHUNK), true)
+                    end)
+                end,
+            }
+        end
+        for i = offset, last do
+            local group = groups[i]
+            items[#items + 1] = {
+                text = truncate_middle(group.name, 48),
+                mandatory = string.format("%d 冊", #group.books),
+                callback = function()
+                    -- レイヤー方式: タップ処理の中で著書一覧Menuを
+                    -- 上に重ねる。defer しないことで、タップ反転の
+                    -- 描画と一覧表示が分かれず点滅しない見込み。
+                    safe_call(function()
+                        self:showBookList(group.name, group.books, true)
+                    end, "著書一覧の表示")
+                end,
+            }
+        end
+        if last < total then
+            items[#items + 1] = {
+                text = string.format("次の %d 人 →（残り %d 人）",
+                    LIST_CHUNK, total - last),
+                callback = function()
+                    defer(function() self:showAuthors(last + 1, true) end)
+                end,
+            }
+        end
+        if not replace then
+            -- 入口から開く場合は、重なっていた古い一覧を片付ける
+            self:closeList()
+        end
+        self:showList(list_title, items, nil, replace)
+    end, "著者一覧の表示")
+end
+
+local SEARCH_LABELS = {
+    title = "題名で検索",
+    authors = "著者名で検索",
+    all = "題名・著者・ファイル名で検索",
+}
+
+function BookSearch:promptSearch(field)
+    local dialog
+    dialog = InputDialog:new{
+        title = SEARCH_LABELS[field] or "検索",
+        input_hint = "検索語（部分一致）",
+        buttons = {
+            {
+                {
+                    text = "キャンセル",
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                    end,
+                },
+                {
+                    text = "検索",
+                    is_enter_default = true,
+                    callback = function()
+                        local query = dialog:getInputText()
+                        UIManager:close(dialog)
+                        if query and query ~= "" then
+                            -- ダイアログを閉じ終わってから結果一覧を出す
+                            defer(function() self:doSearch(query, field) end)
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function BookSearch:doSearch(query, field)
+    safe_call(function()
+        local index = self:loadIndex()
+        if not index then
+            showInfo("索引が読み込めませんでした。\n"
+                .. "「索引を削除して作り直す」を試してください。", 6)
+            return
+        end
+        local results = BookSearch.searchBooks(index.books, query, field)
+        if #results == 0 then
+            showInfo(string.format("「%s」に該当する本が\nありませんでした。",
+                truncate_middle(query, 40)), 4)
+            return
+        end
+        self:closeList()
+        self:showBookList(
+            string.format("「%s」の検索結果", truncate_middle(query, 40)),
+            results)
+    end, "検索結果の表示")
+end
+
+function BookSearch:openBook(book)
+    if type(book) ~= "table" or not is_file(book.path) then
+        showInfo("ファイルが見つかりません。\n"
+            .. truncate_middle(book and book.path or "", 80)
+            .. "\n索引を再スキャンしてください。", 6)
+        return
+    end
+    -- 先に一覧Menuを閉じ、次の描画タイミングで本を開く
+    self:closeList()
+    defer(function()
+        safe_call(function()
+            local ok, ReaderUI = pcall(require, "apps/reader/readerui")
+            if not ok or not ReaderUI then
+                showInfo("本を開けませんでした。", 4)
+                return
+            end
+            -- Calibre検索と同じ手順: 読書画面への切替を準備してから開く
+            local ok_event, Event = pcall(require, "ui/event")
+            if ok_event and Event then
+                UIManager:broadcastEvent(Event:new("SetupShowReader"))
+            end
+            ReaderUI:showReader(book.path)
+        end, "本を開く")
+    end)
+end
+
+return BookSearch
