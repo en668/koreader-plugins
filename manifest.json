@@ -53,10 +53,10 @@
     {
       "name": "jatranslation",
       "fullname": "未翻訳部分の日本語化",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "zip_url": "jatranslation.koplugin.zip",
-      "sha256": "94225184af064f8fa16ef802be55d9c884786d79f88e2dcb31179e66bff3a196",
-      "notes": "初版。KOReader本体で未翻訳のメニュー・ダイアログ文言（約690件）を日本語で補う。表示言語が日本語のときだけ適用し、本体の既存訳は上書きしない"
+      "sha256": "ab1d8eea9adcf35f6bfb6015e60e92e1b6102826250cfeeb22cf9079f3b16551",
+      "notes": "「並び順」と「最後に開いた書籍を開く」周辺の文言を追加。並び順の選択肢は読み込み時に確定するため確定済みラベルも日本語へ差し替え、起動時の画面や逆順などの周辺文言も補う"
     },
     {
       "name": "pluginupdater",
