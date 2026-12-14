@@ -41,9 +41,15 @@ Wi-Fi同期:
     暗号化されないため、自宅などの信頼できるWi-Fiでのみ使うこと。
   - 読書履歴は本ごとに最終読書日時の新しい方を採用し、並びは
     最終読書日時順にする。端末にファイルが無い本・まだ開いて
-    いない本も履歴に残し、冊数を両端末で揃える (ファイルが
-    無い本は薄く表示され、選択できない。後から同じ場所へ
-    ファイルを置けば通常の履歴として使える)。読書統計はページ単位イベント
+    いない本も履歴に残し、冊数を両端末で揃える。対応付けは
+    ホーム・履歴フォルダの祖先・検索プラグイン索引 (あれば) 等を
+    走査し、パス末尾・ファイル名の表記ゆれ (全角/半角・記号・
+    拡張子違い) でも照合するため、DriveSync先がホーム外でも
+    実ファイルへ付け替える。どうしても見つからない本だけ
+    「削除済」表示 (薄く表示され選択できない) で残るが、
+    Wi-Fi同期メニューで残さない設定にもできる。同じ本で実ファイル
+    のある履歴と削除済履歴が重複した場合は、削除済側を消して
+    通常側へ統合する (最終読書日時は新しい方、冊数は水増ししない)。読書統計はページ単位イベント
     (statistics.sqlite3 の page_stat_data) を和集合で統合し、
     同じ本・同じページ・同じ開始時刻のイベントは重複排除する
     (duration は大きい方)。統計DBが無い端末では統計だけ飛ばす。
@@ -184,6 +190,7 @@ local SETTING_SYNC_CODE = "lansync_pairing_code"
 local SETTING_SYNC_DEVICE_NAME = "lansync_device_name"
 local SETTING_SYNC_LAST = "lansync_last_sync"
 local SETTING_SYNC_LAST_PEER = "lansync_last_peer_ip"
+local SETTING_SYNC_KEEP_MISSING = "lansync_history_keep_missing"
 local SEARCH_KEY_WIRE = "__search__"
 local SEARCH_KEY_LOCAL = "\0search"
 
@@ -427,12 +434,15 @@ end
 
 -- ディレクトリ配下を再帰的に集める。
 -- opts: { max_depth, skip_dir(name, path), skip_file(name, path),
---         only_ext(table), exclude_prefix }
+--         only_ext(table), exclude_prefix, max_results }
 -- 戻り値: { {src=絶対パス, rel=baseからの相対パス, size}, ... }
 local function walk(base, opts)
     opts = opts or {}
     local results = {}
     local function recurse(dir, rel_prefix, depth)
+        if opts.max_results and #results >= opts.max_results then
+            return
+        end
         local ok, iter, dir_obj = pcall(lfs.dir, dir)
         if not ok or not iter then return end
         for name in iter, dir_obj do
@@ -466,7 +476,8 @@ local function walk(base, opts)
                                 == opts.exclude_prefix .. "/" then
                         skip = true
                     end
-                    if not skip then
+                    if not skip and not (opts.max_results
+                            and #results >= opts.max_results) then
                         results[#results + 1] = {
                             src = path, rel = rel,
                             size = attr.size or 0,
@@ -1450,6 +1461,148 @@ local function filename_of(path)
     return path:match("([^/\\]+)$") or path
 end
 
+
+-- ファイル名照合用の強い正規化。全角英数記号→半角、半角カナ→
+-- 全角カナ、小文字化し、空白・記号・句読点を落とす。
+-- DriveSync等で全角/半角や記号だけ違うファイル名でも一致させる。
+local HALFWIDTH_KANA = {
+    [0xFF66]="ヲ",[0xFF67]="ァ",[0xFF68]="ィ",[0xFF69]="ゥ",
+    [0xFF6A]="ェ",[0xFF6B]="ォ",[0xFF6C]="ャ",[0xFF6D]="ュ",
+    [0xFF6E]="ョ",[0xFF6F]="ッ",[0xFF70]="ー",[0xFF71]="ア",
+    [0xFF72]="イ",[0xFF73]="ウ",[0xFF74]="エ",[0xFF75]="オ",
+    [0xFF76]="カ",[0xFF77]="キ",[0xFF78]="ク",[0xFF79]="ケ",
+    [0xFF7A]="コ",[0xFF7B]="サ",[0xFF7C]="シ",[0xFF7D]="ス",
+    [0xFF7E]="セ",[0xFF7F]="ソ",[0xFF80]="タ",[0xFF81]="チ",
+    [0xFF82]="ツ",[0xFF83]="テ",[0xFF84]="ト",[0xFF85]="ナ",
+    [0xFF86]="ニ",[0xFF87]="ヌ",[0xFF88]="ネ",[0xFF89]="ノ",
+    [0xFF8A]="ハ",[0xFF8B]="ヒ",[0xFF8C]="フ",[0xFF8D]="ヘ",
+    [0xFF8E]="ホ",[0xFF8F]="マ",[0xFF90]="ミ",[0xFF91]="ム",
+    [0xFF92]="メ",[0xFF93]="モ",[0xFF94]="ヤ",[0xFF95]="ユ",
+    [0xFF96]="ヨ",[0xFF97]="ラ",[0xFF98]="リ",[0xFF99]="ル",
+    [0xFF9A]="レ",[0xFF9B]="ロ",[0xFF9C]="ワ",[0xFF9D]="ン",
+}
+local function utf8_codepoints(text)
+    local cps, i, n = {}, 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        local cp, len
+        if b < 0x80 then cp, len = b, 1
+        elseif b >= 0xC2 and b < 0xE0 and i + 1 <= n then
+            cp = (b - 0xC0) * 0x40 + (text:byte(i + 1) - 0x80); len = 2
+        elseif b >= 0xE0 and b < 0xF0 and i + 2 <= n then
+            cp = (b - 0xE0) * 0x1000
+                + (text:byte(i + 1) - 0x80) * 0x40
+                + (text:byte(i + 2) - 0x80); len = 3
+        elseif b >= 0xF0 and b < 0xF5 and i + 3 <= n then
+            cp = (b - 0xF0) * 0x40000
+                + (text:byte(i + 1) - 0x80) * 0x1000
+                + (text:byte(i + 2) - 0x80) * 0x40
+                + (text:byte(i + 3) - 0x80); len = 4
+        else cp, len = b, 1 end
+        cps[#cps + 1] = { cp = cp, raw = text:sub(i, i + len - 1) }
+        i = i + len
+    end
+    return cps
+end
+
+local function normalize_filename_key(text)
+    if type(text) ~= "string" then return "" end
+    local out = {}
+    for _, item in ipairs(utf8_codepoints(text)) do
+        local cp = item.cp
+        if cp >= 0xFF01 and cp <= 0xFF5E then cp = cp - 0xFEE0 end
+        if HALFWIDTH_KANA[cp] then
+            out[#out + 1] = HALFWIDTH_KANA[cp]
+        elseif cp >= 0x41 and cp <= 0x5A then
+            out[#out + 1] = string.char(cp + 0x20)
+        elseif (cp >= 0x30 and cp <= 0x39)
+                or (cp >= 0x61 and cp <= 0x7A) then
+            out[#out + 1] = string.char(cp)
+        elseif cp >= 0x80
+                and not (cp >= 0x2000 and cp <= 0x206F) -- 句読点類
+                and not (cp >= 0x3000 and cp <= 0x303F) -- 、。「」等
+                and not (cp >= 0xFE30 and cp <= 0xFE6F)
+                and cp ~= 0xFF65 and cp ~= 0x30FB then -- ・
+            out[#out + 1] = item.raw
+        end
+        -- 空白・ASCII記号・句読点は落とす
+    end
+    return table.concat(out)
+end
+
+-- 拡張子を除いたファイル名の照合キー (拡張子違いでも一致)
+local function filename_stem_key(filename)
+    if type(filename) ~= "string" then return "" end
+    local stem = filename:gsub("%.[^.]+$", "")
+    return normalize_filename_key(stem)
+end
+
+local function path_components(path)
+    local parts = {}
+    if type(path) ~= "string" then return parts end
+    for part in path:gmatch("[^/\\]+") do
+        parts[#parts + 1] = part
+    end
+    return parts
+end
+
+-- パス末尾 n 要素の照合キー (フォルダ名＋ファイル名等)。
+-- 端末で保存先の前半が違っても末尾が同じなら一致する。
+local function path_suffix_key(path, n)
+    local parts = path_components(path)
+    if #parts < n then return "" end
+    local keys = {}
+    for i = #parts - n + 1, #parts do
+        keys[#keys + 1] = normalize_filename_key(parts[i])
+    end
+    local key = table.concat(keys, "/")
+    if key:gsub("/", "") == "" then return "" end
+    return key
+end
+
+-- 候補パス群から、相手パスの末尾と最も長く一致するものを選ぶ。
+-- 同点なら浅いパス、次に辞書順 (決定的に選ぶ)。
+local function choose_candidate(candidates, remote_path)
+    if type(candidates) ~= "table" or #candidates == 0 then
+        return nil
+    end
+    local remote = path_components(remote_path or "")
+    local best, best_score = nil, -1
+    for _, cand in ipairs(candidates) do
+        local parts = path_components(cand)
+        local score = 0
+        while score < #parts and score < #remote
+                and normalize_filename_key(parts[#parts - score])
+                    == normalize_filename_key(
+                        remote[#remote - score]) do
+            score = score + 1
+        end
+        if score > best_score
+                or (score == best_score and best
+                    and (#parts < #path_components(best)
+                        or (#parts == #path_components(best)
+                            and cand < best))) then
+            best, best_score = cand, score
+        end
+    end
+    return best
+end
+
+-- 走査ルートとして妥当な祖先か。浅すぎる場所
+-- (/storage/emulated/0 等) は走査が巨大になるため祖先としては
+-- 使わない (履歴フォルダ自体は深さによらず使う)。
+local SHALLOW_ROOTS = {
+    ["/"] = true, ["/storage"] = true, ["/storage/emulated"] = true,
+    ["/storage/emulated/0"] = true, ["/sdcard"] = true,
+    ["/mnt"] = true, ["/data"] = true, ["/data/media"] = true,
+    ["/data/media/0"] = true,
+}
+local function is_scannable_ancestor(dir)
+    if type(dir) ~= "string" then return false end
+    if SHALLOW_ROOTS[dir] then return false end
+    return #path_components(dir) >= 2
+end
+
 -- 読書位置エントリの識別キー。hash優先、次に題名＋著者、最後にファイル名。
 local function position_key(entry)
     if type(entry) ~= "table" then return nil end
@@ -1536,46 +1689,113 @@ local function valid_history(entry)
     return t ~= nil and t > 0
 end
 
+-- 履歴エントリが「ファイルなし (削除済表示)」側かどうか。
+-- 収集時に付けた missing フラグと、仮パス (.localbackup-history)
+-- の両方で判定する (旧版相手から来たエントリにも効く)。
+local function history_entry_missing(entry)
+    if type(entry) ~= "table" then return false end
+    if entry.missing == true or entry.file_exists == false then
+        return true
+    end
+    return type(entry.path) == "string"
+        and entry.path:find("/%.localbackup%-history/") ~= nil
+end
+
+local function history_title_keys(entry)
+    local keys = {}
+    if type(entry) ~= "table" then return keys end
+    local k1 = normalize_filename_key(entry.title)
+    if k1 ~= "" then keys[k1] = true end
+    local k2 = filename_stem_key(entry.title)
+    if k2 ~= "" then keys[k2] = true end
+    return keys
+end
+
+local function history_authors_compatible(a, b)
+    local ka = normalize_filename_key(a and a.authors)
+    local kb = normalize_filename_key(b and b.authors)
+    return ka == "" or kb == "" or ka == kb
+end
+
+-- 2つの履歴エントリが同じ本かどうか。hash一致、題名＋著者
+-- (表記ゆれ吸収)、ファイル名 (表記ゆれ・拡張子違い吸収) で判定。
+-- ファイル名だけの一致は、片方がファイルなし (削除済) の場合か
+-- 題名・著者が矛盾しない場合に限る (同名の別本を潰さないため)。
+local function same_history_book(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    if a.hash and b.hash and a.hash == b.hash then return true end
+    local a_missing = history_entry_missing(a)
+    local b_missing = history_entry_missing(b)
+    local one_missing = a_missing ~= b_missing
+    local title_a = history_title_keys(a)
+    local title_b = history_title_keys(b)
+    local title_match = false
+    for k in pairs(title_a) do
+        if title_b[k] then title_match = true break end
+    end
+    local file_a = normalize_filename_key(a.filename)
+    local file_b = normalize_filename_key(b.filename)
+    local stem_a = filename_stem_key(a.filename)
+    local stem_b = filename_stem_key(b.filename)
+    local file_match = (file_a ~= "" and file_a == file_b)
+        or (stem_a ~= "" and stem_a == stem_b)
+    -- 題名が相手のファイル名 (拡張子除く) と一致する形
+    -- (削除済側は題名がファイル名になっていることが多い)
+    local cross_match = (stem_b ~= "" and title_a[stem_b])
+        or (stem_a ~= "" and title_b[stem_a])
+    if title_match and history_authors_compatible(a, b) then
+        -- 題名一致でも、両方に別々のhashがあり著者も違うなら別本
+        if a.hash and b.hash and a.hash ~= b.hash
+                and not history_authors_compatible(a, b) then
+            return false
+        end
+        return true
+    end
+    if file_match or cross_match then
+        if one_missing then return true end
+        if title_match or cross_match then
+            return history_authors_compatible(a, b)
+        end
+        -- 両方実ファイルありでファイル名だけ同じ場合は、
+        -- 題名がどちらか欠けている時だけ同じ本とみなす
+        if next(title_a) == nil or next(title_b) == nil then
+            return true
+        end
+    end
+    return false
+end
+
 -- 履歴リスト同士を統合する。本ごとに新しい方を採用し、
 -- 最終読書日時の新しい順に並べる。識別キーが端末で違う
--- (片方だけ partial_md5 が取れている等) 場合も、題名＋著者や
--- ファイル名で同じ本とみなして二重に数えない。
--- 戻り値: 統合リスト, 統計
+-- (片方だけ partial_md5 が取れている等) 場合や、同じ本で
+-- 実ファイルのある履歴と「削除済」履歴が重複している場合も、
+-- 同じ本として1冊に統合する (削除済側は消え、最終読書日時は
+-- 新しい方を残す。冊数は水増ししない)。
+-- 戻り値: 統合リスト, 統計 (duplicates_cleaned = 重複掃除件数)
 local function merge_history(local_list, remote_list)
     local items = {}
-    local stats = { local_only = 0, remote_only = 0, both = 0, invalid = 0 }
+    local stats = { local_only = 0, remote_only = 0, both = 0,
+        invalid = 0, duplicates_cleaned = 0 }
     local function find_existing(entry)
+        local best, best_score = nil, -1
         for _, item in ipairs(items) do
             local cur = item.entry
-            if entry.hash and cur.hash and entry.hash == cur.hash then
-                return item
-            end
-            local ta_e = normalize(entry.title) .. "\n"
-                .. normalize(entry.authors)
-            local ta_c = normalize(cur.title) .. "\n"
-                .. normalize(cur.authors)
-            if normalize(entry.title) ~= "" and ta_e == ta_c then
-                return item
-            end
-            -- ファイル名が同じで、少なくとも片方の識別情報が
-            -- 欠けている場合は同じ本とみなす (両方に別々の
-            -- hash/題名がある場合は別本として残す)
-            if normalize(entry.filename) ~= ""
-                    and normalize(entry.filename)
-                        == normalize(cur.filename)
-                    and (not entry.hash or not cur.hash)
-                    and (normalize(entry.title) == ""
-                        or normalize(cur.title) == ""
-                        or normalize(entry.title)
-                            == normalize(cur.title)
-                        or normalize(entry.title)
-                            == normalize(filename_of(entry.filename))
-                        or normalize(cur.title)
-                            == normalize(filename_of(cur.filename))) then
-                return item
+            if same_history_book(entry, cur) then
+                -- hash一致を最優先、次に実ファイルのある方
+                local score = 0
+                if entry.hash and cur.hash
+                        and entry.hash == cur.hash then
+                    score = score + 2
+                end
+                if not history_entry_missing(cur) then
+                    score = score + 1
+                end
+                if score > best_score then
+                    best, best_score = item, score
+                end
             end
         end
-        return nil
+        return best
     end
     local function add(entry, side)
         if not valid_history(entry) then
@@ -1584,22 +1804,38 @@ local function merge_history(local_list, remote_list)
         end
         local cur = find_existing(entry)
         if cur then
-            if (tonumber(entry.time) or 0)
-                    > (tonumber(cur.entry.time) or 0) then
-                -- 新しい方を採用しつつ、欠けた識別情報は補う
-                local merged_entry = {}
-                for k, v in pairs(cur.entry) do merged_entry[k] = v end
-                for k, v in pairs(entry) do
-                    if v ~= nil and v ~= "" then merged_entry[k] = v end
-                end
-                cur.entry = merged_entry
-            else
-                for k, v in pairs(entry) do
-                    if cur.entry[k] == nil or cur.entry[k] == "" then
-                        cur.entry[k] = v
-                    end
-                end
+            local cur_missing = history_entry_missing(cur.entry)
+            local entry_missing = history_entry_missing(entry)
+            if cur.side == side or cur_missing ~= entry_missing then
+                -- 同じ端末内の重複、または通常＋削除済の重複
+                stats.duplicates_cleaned =
+                    stats.duplicates_cleaned + 1
             end
+            -- 実ファイルのある方を土台にし、欠けた識別情報は
+            -- もう一方から補う。最終読書日時は新しい方。
+            local base, other
+            if cur_missing and not entry_missing then
+                base, other = entry, cur.entry
+            elseif entry_missing and not cur_missing then
+                base, other = cur.entry, entry
+            elseif (tonumber(entry.time) or 0)
+                    > (tonumber(cur.entry.time) or 0) then
+                base, other = entry, cur.entry
+            else
+                base, other = cur.entry, entry
+            end
+            local merged_entry = {}
+            for k, v in pairs(other) do merged_entry[k] = v end
+            for k, v in pairs(base) do
+                if v ~= nil and v ~= "" then merged_entry[k] = v end
+            end
+            merged_entry.time = math.max(
+                tonumber(cur.entry.time) or 0,
+                tonumber(entry.time) or 0)
+            merged_entry.missing = cur_missing and entry_missing
+                or nil
+            merged_entry.file_exists = nil
+            cur.entry = merged_entry
             if cur.side ~= side then cur.side = "both" end
         else
             items[#items + 1] = { entry = entry, side = side }
@@ -2249,7 +2485,11 @@ function LocalBackup:collectHistory(local_entries)
                 authors = known and known.authors or "",
                 filename = filename_of(item.file),
                 -- 相手端末でファイルが無い場合の履歴エントリ用パス
+                -- (末尾のフォルダ名＋ファイル名で対応付けに使う)
                 path = item.file,
+                -- 実ファイルが無い (削除済表示) エントリかどうか。
+                -- 同じ本の通常エントリと重複したらこちらを消す。
+                missing = not is_file(item.file) or nil,
                 time = math.floor(item.time),
             }
         end
@@ -2257,52 +2497,135 @@ function LocalBackup:collectHistory(local_entries)
     return entries
 end
 
--- ホーム配下の書籍ファイルをファイル名で索引する
--- (まだ開いていない本も履歴へ対応付けるため)。一意なものだけ残す。
-function LocalBackup:homeBookIndexByFilename()
-    local by_file = {}
-    -- ホームフォルダに加え、既存履歴の本があるフォルダも探す
-    -- (DriveSync先がホームフォルダと違う場合でも、まだ開いて
-    -- いない本をファイル名で対応付けられるようにするため)
+-- 端末内の書籍ファイルを索引する (まだ開いていない本も履歴へ
+-- 対応付けるため)。走査範囲はホーム、既存履歴・開いた本の
+-- フォルダとその祖先 (DriveSync先がホーム外で、著者別等の
+-- サブフォルダに分かれていても拾えるよう2階層上まで)、
+-- 検索プラグインの索引 (あれば。無くても単体で動く) の
+-- ルートと登録済みパス。戻り値: {by_file, by_stem, by_suffix2,
+-- by_suffix3} いずれもキー→候補パス配列。
+function LocalBackup:bookFileIndex(local_entries)
     local roots, seen_root = {}, {}
-    local function add_root(dir)
+    local function add_root(dir, is_ancestor)
         dir = normalize_dir(dir)
-        if dir and is_dir(dir) and not seen_root[dir] then
+        if not dir or seen_root[dir] then return end
+        if is_ancestor and not is_scannable_ancestor(dir) then
+            return
+        end
+        if is_dir(dir) then
             seen_root[dir] = true
             roots[#roots + 1] = dir
         end
     end
-    add_root(self:homeDir())
+    local function add_root_with_ancestors(dir)
+        add_root(dir, false)
+        local parent = dir and dir:match("^(.*)/[^/]+$")
+        add_root(parent, true)
+        local grand = parent and parent:match("^(.*)/[^/]+$")
+        add_root(grand, true)
+    end
+    add_root(self:homeDir(), false)
     local ok_hist, ReadHistory = pcall(require, "readhistory")
     if ok_hist and ReadHistory and type(ReadHistory.hist) == "table" then
         for _, item in ipairs(ReadHistory.hist) do
-            if type(item) == "table" and type(item.file) == "string" then
-                add_root(item.file:match("^(.*)/[^/]+$"))
+            if type(item) == "table" and type(item.file) == "string"
+                    and not item.file:find("/%.localbackup%-history/") then
+                add_root_with_ancestors(
+                    item.file:match("^(.*)/[^/]+$"))
             end
         end
     end
-    local files = {}
+    for _, entry in ipairs(local_entries or {}) do
+        if type(entry._local_path) == "string" then
+            add_root_with_ancestors(
+                entry._local_path:match("^(.*)/[^/]+$"))
+        end
+    end
+    local current = self.ui and self.ui.document
+        and self.ui.document.file
+    if type(current) == "string" then
+        add_root_with_ancestors(current:match("^(.*)/[^/]+$"))
+    end
+    -- 検索プラグインの索引があれば、そのルートと登録パスも使う
+    -- (任意。索引が無くてもこのプラグイン単体で動作する)
+    local indexed_paths = {}
+    local settings_dir = self:settingsDir()
+    if settings_dir and LuaSettings
+            and type(LuaSettings.open) == "function" then
+        local ok_idx, idx = pcall(LuaSettings.open, LuaSettings,
+            settings_dir .. "/booksearch_index.lua")
+        if ok_idx and idx and type(idx.readSetting) == "function" then
+            local ok_books, books = pcall(function()
+                return idx:readSetting("books") end)
+            if ok_books and type(books) == "table" then
+                for _, book in ipairs(books) do
+                    if type(book) == "table"
+                            and type(book.path) == "string" then
+                        indexed_paths[#indexed_paths + 1] = book.path
+                    end
+                end
+            end
+            local ok_roots, idx_roots = pcall(function()
+                return idx:readSetting("roots") end)
+            if ok_roots and type(idx_roots) == "table" then
+                for _, root in ipairs(idx_roots) do
+                    if type(root) == "string" then
+                        add_root(root, false)
+                    elseif type(root) == "table"
+                            and type(root.path) == "string" then
+                        add_root(root.path, false)
+                    elseif type(root) == "table"
+                            and type(root.dir) == "string" then
+                        add_root(root.dir, false)
+                    end
+                end
+            end
+        end
+    end
+    local files, seen_file = {}, {}
+    local function add_file_path(path)
+        if type(path) == "string" and path ~= ""
+                and not seen_file[path] and is_file(path) then
+            seen_file[path] = true
+            files[#files + 1] = path
+        end
+    end
+    for _, path in ipairs(indexed_paths) do add_file_path(path) end
+    for _, entry in ipairs(local_entries or {}) do
+        add_file_path(entry._local_path)
+    end
     for _, root in ipairs(roots) do
         for _, f in ipairs(walk(root, {
-            max_depth = 8,
+            max_depth = 12,
+            max_results = 20000,
             only_ext = BOOK_EXTENSIONS,
             exclude_prefix = self:backupFolder(),
             skip_dir = function(name)
                 return name:match("%.sdr$") ~= nil
-                    or name:sub(1, 1) == "."
+                    or name == ".git"
+                    or name == ".localbackup-history"
+                    or name == ".thumbnails"
+                    or name:match("^%.trash") ~= nil
             end,
         })) do
-            files[#files + 1] = f
+            add_file_path(f.src)
         end
     end
-    for _, f in ipairs(files) do
-        local key = normalize(filename_of(f.src))
-        if key ~= "" then
-            if by_file[key] == nil then by_file[key] = f.src
-            else by_file[key] = false end
-        end
+    local index = { by_file = {}, by_stem = {},
+        by_suffix2 = {}, by_suffix3 = {} }
+    local function push(map, key, path)
+        if key == "" then return end
+        if not map[key] then map[key] = {} end
+        map[key][#map[key] + 1] = path
     end
-    return by_file
+    for _, path in ipairs(files) do
+        local filename = filename_of(path)
+        push(index.by_file, normalize_filename_key(filename), path)
+        push(index.by_stem, filename_stem_key(filename), path)
+        push(index.by_suffix2, path_suffix_key(path, 2), path)
+        push(index.by_suffix3, path_suffix_key(path, 3), path)
+    end
+    return index
 end
 
 -- 統合済み履歴をローカルへ適用する。
@@ -2316,9 +2639,10 @@ end
 function LocalBackup:applyHistory(merged, local_entries)
     local detail = {
         total = #(merged or {}), kept = 0, applied = 0,
-        missing_file = 0, unopened = 0, current = 0,
+        missing_file = 0, missing_skipped = 0, unopened = 0,
+        current = 0, rematched = 0, duplicates_cleaned = 0,
         truncated = 0, collision = 0, limit = nil,
-        autoremove_missing = false,
+        autoremove_missing = false, keep_missing = true,
     }
     local ok_hist, ReadHistory = pcall(require, "readhistory")
     if not ok_hist or not ReadHistory
@@ -2327,13 +2651,19 @@ function LocalBackup:applyHistory(merged, local_entries)
     end
     local by_hash, by_ta, by_file = local_book_index(
         local_entries or self:collectPositions())
-    local home_by_file = self:homeBookIndexByFilename()
+    local file_index = self:bookFileIndex(
+        local_entries or self:collectPositions())
+    local keep_missing = G_reader_settings:readSetting(
+        SETTING_SYNC_KEEP_MISSING)
+    detail.keep_missing = keep_missing ~= false
     local existing_by_path, existing_by_file = {}, {}
     for _, item in ipairs(ReadHistory.hist) do
         if type(item) == "table" and type(item.file) == "string" then
             existing_by_path[item.file] = item
-            local key = normalize(filename_of(item.file))
-            if key ~= "" then
+            -- 実ファイルがある履歴だけを対応付け先にする
+            -- (「削除済」エントリをそのまま残さないため)
+            local key = normalize_filename_key(filename_of(item.file))
+            if key ~= "" and is_file(item.file) then
                 if existing_by_file[key] == nil then
                     existing_by_file[key] = item
                 else
@@ -2355,25 +2685,120 @@ function LocalBackup:applyHistory(merged, local_entries)
     end)
     detail.autoremove_missing = ok_auto and autoremove or false
 
-    local new_hist, seen_path = {}, {}
+    local new_hist, seen_path, added = {}, {}, {}
     for _, entry in ipairs(merged or {}) do
+        repeat -- 重複掃除時に break で次へ進むためのブロック
         local local_entry = find_local_book(entry, by_hash, by_ta, by_file)
         local path = local_entry and local_entry._local_path or nil
         local filename = type(entry.filename) == "string"
             and entry.filename ~= "" and entry.filename
             or filename_of(entry.path or "")
-        if not path and filename ~= "" then
-            local cand = home_by_file[normalize(filename)]
+        if not path and type(entry.path) == "string"
+                and is_file(entry.path) then
+            -- 相手と同じ絶対パスに実ファイルがある
+            path = entry.path
+        end
+        if not path then
+            -- パス末尾 (フォルダ名＋ファイル名) → ファイル名
+            -- (表記ゆれ吸収) → 拡張子違い → 題名、の順で
+            -- 実ファイルへ対応付ける。同名候補が複数あっても
+            -- 末尾が最も一致するものを選ぶ。
+            local cand = choose_candidate(
+                    file_index.by_suffix3[path_suffix_key(entry.path, 3)],
+                    entry.path)
+                or choose_candidate(
+                    file_index.by_suffix2[path_suffix_key(entry.path, 2)],
+                    entry.path)
+                or choose_candidate(
+                    file_index.by_file[normalize_filename_key(filename)],
+                    entry.path)
+                or choose_candidate(
+                    file_index.by_stem[filename_stem_key(filename)],
+                    entry.path)
+                or choose_candidate(
+                    file_index.by_stem[normalize_filename_key(entry.title)],
+                    entry.path)
             if cand then
                 path = cand
                 detail.unopened = detail.unopened + 1
             end
         end
         if not path and filename ~= "" then
-            local cand = existing_by_file[normalize(filename)]
+            local cand = existing_by_file[
+                normalize_filename_key(filename)]
             if cand then path = cand.file end
         end
-        if not path then
+        -- 同じ本の重複掃除: 実ファイルのある履歴と「削除済」
+        -- (ファイルなし) 履歴が重複していたら、削除済側を消して
+        -- 通常側へ統合する。既に履歴へ入っている重複も、統合結果
+        -- から作り直すこの適用で掃除される。最終読書日時は新しい方。
+        -- (旧版は対応付け先が同じ実ファイルへ寄った重複を、パス衝突
+        -- として仮パスの削除済エントリにしていたのが生成原因)
+        do
+            local exists_now = path ~= nil and is_file(path)
+            local probe = {}
+            for k, v in pairs(entry) do probe[k] = v end
+            probe.filename = filename
+            probe.missing = not exists_now or nil
+            local dup = nil
+            for _, prev in ipairs(added) do
+                if (prev.exists ~= exists_now or prev.path == path)
+                        and same_history_book(probe, prev.probe) then
+                    dup = prev
+                    break
+                end
+            end
+            if dup then
+                detail.duplicates_cleaned =
+                    detail.duplicates_cleaned + 1
+                local time = math.floor(tonumber(entry.time) or 0)
+                if time > (tonumber(dup.item.time) or 0) then
+                    dup.item.time = time
+                    dup.item.mandatory =
+                        os.date("%Y-%m-%d %H:%M", time)
+                    detail.applied = detail.applied + 1
+                end
+                if not dup.exists and exists_now then
+                    -- 削除済側が先に入っていた場合は実ファイルへ
+                    -- 付け替えて通常表示にする
+                    dup.item.file = path
+                    dup.item.text = filename_of(path)
+                    dup.item.dim = false
+                    dup.item.select_enabled = true
+                    dup.path = path
+                    dup.exists = true
+                    dup.probe = probe
+                    seen_path[path] = dup.item
+                    detail.missing_file = detail.missing_file - 1
+                end
+                break
+            end
+        end
+        if path and is_file(path) then
+            -- 既存の「削除済」エントリが実ファイルへ付け替わったか
+            local prev = existing_by_path[path]
+            if not prev then
+                for _, item in ipairs(ReadHistory.hist) do
+                    if type(item) == "table"
+                            and type(item.file) == "string"
+                            and not is_file(item.file)
+                            and normalize_filename_key(
+                                filename_of(item.file))
+                                == normalize_filename_key(filename) then
+                        detail.rematched = detail.rematched + 1
+                        break
+                    end
+                end
+            end
+        end
+        if not path and not detail.keep_missing then
+            -- 設定で「ファイルが無い本は履歴に残さない」場合。
+            -- 既存の削除済エントリも次回同期で掃除される
+            -- (new_hist は統合結果から作り直すため)。
+            detail.missing_skipped = detail.missing_skipped + 1
+            path = false
+        end
+        if not path and path ~= false then
             -- ファイルが無い本: ホーム配下の想定パスで履歴に残す。
             -- 後からそこへファイルを置けば通常表示に戻る。
             if home_dir and filename ~= "" then
@@ -2385,8 +2810,9 @@ function LocalBackup:applyHistory(merged, local_entries)
             end
         end
         if path ~= "" and seen_path[path] and filename ~= "" then
-            -- 同名ファイルが複数ある等でパスが衝突したら、
-            -- 冊数を揃えるため一意な仮パスで履歴に残す
+            -- 同じ本の重複は上で掃除済み。ここに来るのは同名の
+            -- 別本等でパスが衝突した場合だけなので、冊数を
+            -- 揃えるため一意な仮パスで履歴に残す
             local uniq = normalize(entry.hash or entry.title or "")
                 :gsub("[^%w%-_]", "")
             if uniq == "" then uniq = tostring(#new_hist + 1) end
@@ -2398,12 +2824,13 @@ function LocalBackup:applyHistory(merged, local_entries)
                     .. "-" .. tostring(#new_hist + 1) .. "/" .. filename
             end
         end
-        if path == "" or seen_path[path] then
+        if path == false then
+            -- ファイルなしを残さない設定で除外 (件数は上で計上)
+        elseif path == "" or seen_path[path] then
             detail.collision = detail.collision + 1
         elseif #new_hist >= limit then
             detail.truncated = detail.truncated + 1
         else
-            seen_path[path] = true
             local time = math.floor(tonumber(entry.time) or 0)
             local existing = existing_by_path[path]
             local exists = is_file(path)
@@ -2417,7 +2844,7 @@ function LocalBackup:applyHistory(merged, local_entries)
                     or (tonumber(existing.time) or 0) ~= time then
                 detail.applied = detail.applied + 1
             end
-            new_hist[#new_hist + 1] = {
+            local item = {
                 time = time,
                 file = path,
                 text = filename_of(path),
@@ -2428,8 +2855,23 @@ function LocalBackup:applyHistory(merged, local_entries)
                     or os.date("%Y-%m-%d %H:%M", time),
                 select_enabled = exists,
             }
+            new_hist[#new_hist + 1] = item
+            seen_path[path] = item
+            local probe = {}
+            for k, v in pairs(entry) do probe[k] = v end
+            probe.filename = filename
+            probe.missing = not exists or nil
+            added[#added + 1] = {
+                probe = probe, item = item,
+                path = path, exists = exists,
+            }
         end
+        until true
     end
+    -- 重複統合で日時が繰り上がった分も含め、新しい順に並べ直す
+    table.sort(new_hist, function(a, b)
+        return (tonumber(a.time) or 0) > (tonumber(b.time) or 0)
+    end)
     detail.kept = #new_hist
     ReadHistory.hist = new_hist
     if ReadHistory._flush then
@@ -2439,6 +2881,7 @@ function LocalBackup:applyHistory(merged, local_entries)
         pcall(function() ReadHistory:ensureLastFile() end)
     end
     local skipped = detail.truncated + detail.collision
+        + detail.missing_skipped
     return detail.applied, skipped, detail
 end
 
@@ -2678,6 +3121,9 @@ function LocalBackup:mergeAndApply(remote_payload)
         local_payload.history, remote_payload.history)
     local hist_applied, hist_skipped, hist_detail = self:applyHistory(
         merged_history, local_entries)
+    hist_detail.duplicates_cleaned =
+        (hist_detail.duplicates_cleaned or 0)
+        + (hist_stats.duplicates_cleaned or 0)
     local local_stats = type(local_payload.stats) == "table"
         and local_payload.stats or {}
     local remote_stats = type(remote_payload.stats) == "table"
@@ -2722,7 +3168,8 @@ function LocalBackup:mergeAndApply(remote_payload)
         positions_applied = applied,
         positions_skipped = skipped,
         pos_stats = pos_stats,
-        history_total = #merged_history,
+        -- 重複掃除後の冊数 (水増ししない)
+        history_total = (hist_detail.kept or 0) + hist_skipped,
         history_applied = hist_applied,
         history_skipped = hist_skipped,
         history_detail = hist_detail,
@@ -3284,7 +3731,8 @@ function LocalBackup:showSyncResult(peer_name, stats)
         string.format("著者・著書一覧設定: 著者%d件を統合",
             stats.bs_stats and stats.bs_stats.authors or 0),
         string.format("読書履歴: 全%d冊（この端末の履歴 %d冊、"
-            .. "新規/更新 %d冊、ファイルなし %d冊、対象外 %d冊）",
+            .. "新規/更新 %d冊、ファイルなし（削除済表示） %d冊、"
+            .. "対象外 %d冊）",
             stats.history_total or 0,
             stats.history_detail and stats.history_detail.kept or 0,
             stats.history_applied or 0,
@@ -3302,6 +3750,32 @@ function LocalBackup:showSyncResult(peer_name, stats)
             .. "履歴の表示件数を増やすと揃います。",
             stats.history_detail.limit or 0,
             stats.history_detail.truncated)
+    end
+    if stats.history_detail
+            and (stats.history_detail.duplicates_cleaned or 0) > 0 then
+        lines[#lines + 1] = string.format(
+            "同じ本の重複履歴 %d件を掃除しました"
+            .. "（「削除済」表示との重複を含む）。",
+            stats.history_detail.duplicates_cleaned)
+    end
+    if stats.history_detail
+            and (stats.history_detail.rematched or 0) > 0 then
+        lines[#lines + 1] = string.format(
+            "「削除済」だった履歴 %d冊を実ファイルへ付け替えました。",
+            stats.history_detail.rematched)
+    end
+    if stats.history_detail
+            and (stats.history_detail.missing_skipped or 0) > 0 then
+        lines[#lines + 1] = string.format(
+            "ファイルが見つからない %d冊は履歴に入れていません"
+            .. "（設定による）。冊数はその分揃いません。",
+            stats.history_detail.missing_skipped)
+    elseif stats.history_detail
+            and (stats.history_detail.missing_file or 0) > 0 then
+        lines[#lines + 1] = "ファイルが見つからない本は「削除済」"
+            .. "表示で履歴に残しています。Wi-Fi同期メニューの"
+            .. "「ファイルが無い本も履歴に残す」を切ると、"
+            .. "次回同期で削除済表示は消えます（冊数は揃わなくなります）。"
     end
     if stats.history_detail
             and stats.history_detail.autoremove_missing
@@ -4102,6 +4576,21 @@ function LocalBackup:addToMainMenu(menu_items)
                         keep_menu_open = true,
                     },
                     {
+                        text = "ファイルが無い本も履歴に残す"
+                            .. "（削除済表示・冊数を揃える）",
+                        checked_func = function()
+                            return G_reader_settings:readSetting(
+                                SETTING_SYNC_KEEP_MISSING) ~= false
+                        end,
+                        callback = function()
+                            local cur = G_reader_settings:readSetting(
+                                SETTING_SYNC_KEEP_MISSING) ~= false
+                            G_reader_settings:saveSetting(
+                                SETTING_SYNC_KEEP_MISSING, not cur)
+                        end,
+                        keep_menu_open = true,
+                    },
+                    {
                         text = "状態・説明を表示",
                         callback = function()
                             self:showSyncStatus()
@@ -4156,11 +4645,18 @@ LocalBackup._test = {
     categories = CATEGORIES,
     sync = {
         normalize = normalize,
+        normalize_filename_key = normalize_filename_key,
+        filename_stem_key = filename_stem_key,
+        path_suffix_key = path_suffix_key,
+        choose_candidate = choose_candidate,
+        is_scannable_ancestor = is_scannable_ancestor,
         position_key = position_key,
         valid_position = valid_position,
         pick_position = pick_position,
         merge_positions = merge_positions,
         merge_history = merge_history,
+        same_history_book = same_history_book,
+        history_entry_missing = history_entry_missing,
         merge_stats = merge_stats,
         stat_book_key = stat_book_key,
         merge_booksearch = merge_booksearch,
