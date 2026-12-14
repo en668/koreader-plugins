@@ -132,6 +132,12 @@ end
 -- (ui/elements/filemanager_menu_order) と読書画面
 -- (ui/elements/reader_menu_order) のどちらにも "search" という
 -- キーのタブがある。
+-- あわせて、≡ (ハンバーガー) タブにも著者一覧への直接入口を置く。
+-- ≡タブのキーはどちらも "main" で、その先頭付近には
+-- ファイルブラウザでは "history" → "open_last_document"
+-- (最後に開いた書籍を開き直す)、読書画面では "history" →
+-- "open_previous_document" (前の書籍を開く) がある。
+-- 著者一覧はその直下に入れる。
 --
 -- 注意: プラグイン読み込み時に一度だけ既定の順序テーブルへ
 -- 差し込むだけでは表示されないことがある。MenuSorter:mergeAndSort は
@@ -140,47 +146,95 @@ end
 -- 既定のリストを丸ごと置き換えるため、既定側への差し込みが
 -- 消えてしまう。また順序テーブルが作り直されても同じことが起きる。
 -- そのため、メニューが構築されるたび (MenuSorter:sort の直前) に、
--- 実際に使われる order テーブルの search リスト先頭へ自項目キーを
--- 入れ直す。sorting_hint = "search" も併せて指定する。
+-- 実際に使われる order テーブルの search リスト先頭と、
+-- main リストの該当項目直下へ自項目キーを入れ直す。
+-- sorting_hint も併せて指定する。
 -- 万一🔎タブに出ない環境でも使えるよう、ツール → その他のツール
 -- にも同じ入口を置く (book_search_tools)。
 local MENU_KEY = "book_search"
+local AUTHORS_MENU_KEY = "book_search_authors"
 local TOOLS_MENU_KEY = "book_search_tools"
+-- ≡タブで著者一覧の直上に来る項目。ファイルブラウザと読書画面で
+-- キーが違うため両方を候補にし、見つかった方の直下へ入れる。
+local MAIN_ANCHOR_KEYS = { "open_last_document", "open_previous_document" }
+
+local function remove_from_list(list, key)
+    for i = #list, 1, -1 do
+        if list[i] == key then
+            table.remove(list, i)
+        end
+    end
+end
+
+-- 指定タブ以外のリストに残っていたら取り除く (二重表示・迷子防止)。
+-- "KOMenu:menu_buttons" はタブ自体の並びなので触らない。
+local function remove_from_other_tabs(order, keep_tab, key)
+    for tab_key, list in pairs(order) do
+        if tab_key ~= keep_tab and tab_key ~= "KOMenu:menu_buttons"
+                and type(list) == "table" then
+            remove_from_list(list, key)
+        end
+    end
+end
 
 local function ensure_search_first(order)
     if type(order) ~= "table" or type(order.search) ~= "table" then
         return false
     end
-    -- 他のタブのリストに残っていたら取り除く (二重表示・迷子防止)。
-    -- "KOMenu:menu_buttons" はタブ自体の並びなので触らない。
-    for tab_key, list in pairs(order) do
-        if tab_key ~= "search" and tab_key ~= "KOMenu:menu_buttons"
-                and type(list) == "table" then
-            for i = #list, 1, -1 do
-                if list[i] == MENU_KEY then
-                    table.remove(list, i)
-                end
-            end
-        end
-    end
-    for i = #order.search, 1, -1 do
-        if order.search[i] == MENU_KEY then
-            table.remove(order.search, i)
-        end
-    end
+    remove_from_other_tabs(order, "search", MENU_KEY)
+    remove_from_list(order.search, MENU_KEY)
     table.insert(order.search, 1, MENU_KEY)
     return true
 end
 
-local function ensure_default_orders()
-    local ok_r, reader_order = pcall(require, "ui/elements/reader_menu_order")
-    if ok_r then ensure_search_first(reader_order) end
-    local ok_f, fm_order = pcall(require, "ui/elements/filemanager_menu_order")
-    if ok_f then ensure_search_first(fm_order) end
+-- ≡ (main) タブの「最後に開いた書籍を開き直す」
+-- (読書画面では「前の書籍を開く」) の直下へ著者一覧を入れる。
+-- ユーザー設定でその項目が消えている場合は、履歴の直下、
+-- それも無ければ先頭へ入れて、入口自体は残す。
+local function ensure_authors_in_main(order)
+    if type(order) ~= "table" or type(order.main) ~= "table" then
+        return false
+    end
+    remove_from_other_tabs(order, "main", AUTHORS_MENU_KEY)
+    remove_from_list(order.main, AUTHORS_MENU_KEY)
+    local insert_at
+    for _, anchor in ipairs(MAIN_ANCHOR_KEYS) do
+        for i, key in ipairs(order.main) do
+            if key == anchor then
+                insert_at = i + 1
+                break
+            end
+        end
+        if insert_at then break end
+    end
+    if not insert_at then
+        for i, key in ipairs(order.main) do
+            if key == "history" then
+                insert_at = i + 1
+                break
+            end
+        end
+    end
+    table.insert(order.main, insert_at or 1, AUTHORS_MENU_KEY)
+    return true
 end
 
--- MenuSorter:sort を一度だけ包み、構築直前に必ず先頭へ入れ直す。
--- ユーザー設定で search リストが置き換えられていても、ここで
+local function ensure_menu_order(order)
+    if type(order) ~= "table" then return false end
+    local ok_search = ensure_search_first(order)
+    local ok_main = ensure_authors_in_main(order)
+    return ok_search or ok_main
+end
+
+local function ensure_default_orders()
+    local ok_r, reader_order = pcall(require, "ui/elements/reader_menu_order")
+    if ok_r then ensure_menu_order(reader_order) end
+    local ok_f, fm_order = pcall(require, "ui/elements/filemanager_menu_order")
+    if ok_f then ensure_menu_order(fm_order) end
+end
+
+-- MenuSorter:sort を一度だけ包み、構築直前に必ず入れ直す。
+-- ユーザー設定で search / main リストが置き換えられていても、ここで
 -- 実際に使われる order を直せる。mergeAndSort は内部で sort を
 -- 呼ぶため、この1か所で両経路をまかなえる。
 local function hook_menu_sorter()
@@ -192,8 +246,9 @@ local function hook_menu_sorter()
     if MenuSorter._booksearch_hooked then return true end
     local original_sort = MenuSorter.sort
     MenuSorter.sort = function(sorter, item_table, order, ...)
-        if type(item_table) == "table" and item_table[MENU_KEY] then
-            local ok_ensure, err = pcall(ensure_search_first, order)
+        if type(item_table) == "table"
+                and (item_table[MENU_KEY] or item_table[AUTHORS_MENU_KEY]) then
+            local ok_ensure, err = pcall(ensure_menu_order, order)
             if not ok_ensure then
                 logger.warn("BookSearch: menu order fix failed", err)
             end
@@ -266,6 +321,18 @@ function BookSearch:addToMainMenu(menu_items)
         text = "著者・題名で本を探す",
         sorting_hint = "search",
         sub_item_table = sub_item_table,
+    }
+    -- ≡タブの入口: 検索メニューを経由せず著者一覧を直接開く。
+    -- 位置は ensure_authors_in_main が「最後に開いた書籍を開き直す」
+    -- (読書画面では「前の書籍を開く」) の直下へ合わせる。
+    menu_items[AUTHORS_MENU_KEY] = {
+        text = "著者一覧",
+        sorting_hint = "main",
+        callback = function()
+            defer(function()
+                self:withIndex(function() self:showAuthors() end)
+            end)
+        end,
     }
     -- 予備の入口: 🔎タブに出ない環境でもツール側から使えるように。
     menu_items[TOOLS_MENU_KEY] = {
