@@ -53,10 +53,10 @@
     {
       "name": "pluginupdater",
       "fullname": "自作プラグインの更新",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "zip_url": "pluginupdater.koplugin.zip",
-      "sha256": "da6d13b33fa290c0320a63622e8e4ad0395a06a1111691601418046f0e48baa2",
-      "notes": "更新対象に辞書の選択範囲調整（dictselect）を追加し、対象を7件に拡大"
+      "sha256": "11a1ba1ba551e9c82f7ef8f80c367530f22755432e8deca797069b6ad70593bf",
+      "notes": "起動時の自動更新確認を追加（既定オン・1日1回、更新がある場合だけまとめて更新を尋ねる。更新なし・オフライン時は無表示）"
     }
   ]
 }
