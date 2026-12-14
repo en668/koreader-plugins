@@ -35,12 +35,20 @@
       "notes": "≡タブにも著者一覧への入口を追加（最後に開いた書籍を開き直すの下、タップで直接開く）"
     },
     {
+      "name": "localbackup",
+      "fullname": "ローカルバックアップ",
+      "version": "1.2.0",
+      "zip_url": "localbackup.koplugin.zip",
+      "sha256": "fa138bf78f71cd1faa22fd4b88482a5c1c88c33fa6c0b3c882410835b799a864",
+      "notes": "初回収録。ローカル完結バックアップ・復元とWi-Fi同期（読書位置と著者・著書一覧設定のみ）を内蔵"
+    },
+    {
       "name": "pluginupdater",
       "fullname": "自作プラグインの更新",
-      "version": "1.2.1",
+      "version": "1.3.0",
       "zip_url": "pluginupdater.koplugin.zip",
-      "sha256": "c00583cbeebae6bf943701e17f794bd2af673d3bf05f0f592a3b2e17f08e7587",
-      "notes": "更新元URLの既定値をGitHub公開リポジトリ en668/koreader-plugins に設定し、未設定でも更新確認可能に"
+      "sha256": "cd5c46a9d2f399e496c665c5dc3467dfa79fbb489434bd62bb65405618ff8d88",
+      "notes": "更新対象にローカルバックアップ（localbackup）を追加し、対象を6件に拡大"
     }
   ]
 }
