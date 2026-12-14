@@ -28,7 +28,9 @@ Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
 Wi-Fi同期:
   - 手動実行のみ (自動常駐はしない)。片方の端末で「受付を開始」し、
     もう片方で「同期相手を探して同期」する。
-  - 相手の発見はUDPブロードキャスト。見つからない場合はIP直接入力。
+  - 相手の発見はUDPブロードキャスト＋同一サブネットへの
+    ユニキャスト走査。受付側も定期的に存在を通知する。
+    見つからない場合はIP直接入力へ誘導する。
     本体の同期はTCPでJSONを1往復する。KOReader同梱のLuaSocket
     (socket / socket.tcp / socket.udp) と rapidjson を使う。
   - 認証はペアリングコード (両端末で同じ数字を設定)。通信は
@@ -150,6 +152,7 @@ local SYNC_MAX_PAYLOAD = 8 * 1024 * 1024
 local SETTING_SYNC_CODE = "lansync_pairing_code"
 local SETTING_SYNC_DEVICE_NAME = "lansync_device_name"
 local SETTING_SYNC_LAST = "lansync_last_sync"
+local SETTING_SYNC_LAST_PEER = "lansync_last_peer_ip"
 local SEARCH_KEY_WIRE = "__search__"
 local SEARCH_KEY_LOCAL = "\0search"
 
@@ -2072,56 +2075,211 @@ local function receive_message(conn)
     return value
 end
 
-function LocalBackup:localIP()
-    if not socket then return nil end
-    local ok, ip = pcall(function()
-        local udp = socket.udp()
-        udp:setpeername("8.8.8.8", 80)
-        local addr = udp:getsockname()
-        udp:close()
-        return addr
-    end)
-    if ok and type(ip) == "string" and ip ~= "0.0.0.0" then
-        return ip
-    end
-    local ok2, ip2 = pcall(function()
-        return socket.dns.toip(socket.dns.gethostname())
-    end)
-    if ok2 and type(ip2) == "string" then return ip2 end
-    return nil
+-- IPv4文字列を {a,b,c,d} に。形式が違えば nil
+local function parse_ipv4(ip)
+    if type(ip) ~= "string" then return nil end
+    local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then return nil end
+    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    if a > 255 or b > 255 or c > 255 or d > 255 then return nil end
+    return { a, b, c, d }
 end
 
--- UDPブロードキャストで相手を探す。戻り値: { {name=, ip=}, ... }
+-- Wi-Fi等のLANで使われるプライベートIPかどうか
+local function is_private_ipv4(ip)
+    local o = parse_ipv4(ip)
+    if not o then return false end
+    if o[1] == 10 then return true end
+    if o[1] == 172 and o[2] >= 16 and o[2] <= 31 then return true end
+    if o[1] == 192 and o[2] == 168 then return true end
+    return false
+end
+
+local function subnet_broadcast(ip)
+    local o = parse_ipv4(ip)
+    if not o then return nil end
+    return string.format("%d.%d.%d.255", o[1], o[2], o[3])
+end
+
+local function same_subnet24(ip1, ip2)
+    local a, b = parse_ipv4(ip1), parse_ipv4(ip2)
+    if not a or not b then return false end
+    return a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
+end
+
+local function now_sec()
+    if socket and socket.gettime then
+        local ok, t = pcall(socket.gettime)
+        if ok and type(t) == "number" then return t end
+    end
+    return os.time()
+end
+
+-- この端末のIP候補を集める。モバイル回線やVPNが既定経路だと
+-- 8.8.8.8 向けの送信元は公開IP (例: 178.x.x.x) になり、Wi-Fi側の
+-- IPと食い違う。そのためLAN宛ての経路も試し、プライベートIPを
+-- 優先して並べる。戻り値: IP文字列の配列 (優先順)
+function LocalBackup:localIPCandidates()
+    local candidates, seen = {}, {}
+    local function add(ip)
+        if type(ip) ~= "string" then return end
+        if not parse_ipv4(ip) then return end
+        if ip == "0.0.0.0" or ip:sub(1, 4) == "127." then return end
+        if seen[ip] then return end
+        seen[ip] = true
+        candidates[#candidates + 1] = ip
+    end
+    if socket and socket.udp then
+        -- LANのゲートウェイらしき宛先への経路からWi-Fi側IPを拾う
+        for _, probe in ipairs({
+            "192.168.1.1", "192.168.0.1", "10.0.0.1", "172.16.0.1",
+            "8.8.8.8",
+        }) do
+            pcall(function()
+                local udp = socket.udp()
+                if not udp then return end
+                udp:setpeername(probe, 80)
+                add((udp:getsockname()))
+                udp:close()
+            end)
+        end
+    end
+    if socket and socket.dns then
+        pcall(function()
+            add(socket.dns.toip(socket.dns.gethostname()))
+        end)
+    end
+    -- プライベートIP (192.168系を最優先) を前に、公開IPを後ろへ
+    local function rank(ip)
+        if ip:sub(1, 8) == "192.168." then return 1 end
+        if is_private_ipv4(ip) then return 2 end
+        return 3
+    end
+    table.sort(candidates, function(x, y)
+        local rx, ry = rank(x), rank(y)
+        if rx ~= ry then return rx < ry end
+        return x < y
+    end)
+    return candidates
+end
+
+function LocalBackup:localIP()
+    local candidates = self:localIPCandidates()
+    return candidates[1]
+end
+
+-- 発見パケットの送信先を作る (純粋関数、テスト用)。
+-- ブロードキャスト (限定＋サブネット宛て) と、プライベートIPの
+-- /24サブネット内全ホストへのユニキャスト。Androidでは
+-- ブロードキャスト受信がWi-Fiドライバに落とされることがあるため、
+-- ユニキャスト走査を併用する。
+local function build_discover_targets(my_ips)
+    local broadcasts, unicast = { "255.255.255.255" }, {}
+    local seen_bc, seen_uc, own = {}, {}, {}
+    seen_bc["255.255.255.255"] = true
+    for _, ip in ipairs(my_ips or {}) do own[ip] = true end
+    for _, ip in ipairs(my_ips or {}) do
+        if is_private_ipv4(ip) then
+            local bc = subnet_broadcast(ip)
+            if bc and not seen_bc[bc] then
+                seen_bc[bc] = true
+                broadcasts[#broadcasts + 1] = bc
+            end
+            local o = parse_ipv4(ip)
+            for host = 1, 254 do
+                local target = string.format(
+                    "%d.%d.%d.%d", o[1], o[2], o[3], host)
+                if not own[target] and not seen_uc[target] then
+                    seen_uc[target] = true
+                    unicast[#unicast + 1] = target
+                end
+            end
+        end
+    end
+    return broadcasts, unicast
+end
+
+-- 相手を探す。ブロードキャスト＋ユニキャスト走査を繰り返し、
+-- 受付側からの存在通知 (lansync_here) も受け取る。
+-- 戻り値: peers, diag {my_ips, sent_broadcast, sent_unicast, replies}
 function LocalBackup:discoverPeers(timeout_sec)
     local peers, seen = {}, {}
+    local my_ips = self:localIPCandidates()
+    local diag = {
+        my_ips = my_ips, sent_broadcast = 0,
+        sent_unicast = 0, replies = 0,
+    }
     local udp = socket.udp()
-    if not udp then return peers end
+    if not udp then return peers, diag end
     pcall(function() udp:setoption("broadcast", true) end)
-    pcall(function() udp:setsockname("*", 0) end)
-    udp:settimeout(0.2)
+    local bind_ok = pcall(function() return udp:setsockname("*", 0) end)
+    diag.bind_ok = bind_ok
     local message = encode_json({
         type = "lansync_discover", protocol = SYNC_PROTOCOL,
         name = self:deviceName(),
     }) or "lansync_discover"
-    pcall(function() udp:sendto(message, "255.255.255.255", SYNC_PORT) end)
-    local my_ip = self:localIP()
-    local deadline = os.time() + (timeout_sec or 2)
-    while os.time() < deadline do
-        local data, ip = udp:receivefrom()
-        if data and ip and ip ~= my_ip and not seen[ip] then
-            local value = decode_json(data)
-            if value and value.type == "lansync_here" then
-                seen[ip] = true
-                peers[#peers + 1] = {
-                    ip = ip,
-                    name = type(value.name) == "string"
-                        and value.name or ip,
-                }
-            end
+    local broadcasts, unicast = build_discover_targets(my_ips)
+    diag.subnets = {}
+    for _, ip in ipairs(my_ips) do
+        if is_private_ipv4(ip) then
+            diag.subnets[#diag.subnets + 1] = subnet_broadcast(ip)
         end
     end
+    local own = {}
+    for _, ip in ipairs(my_ips) do own[ip] = true end
+    local deadline = now_sec() + (timeout_sec or 6)
+    local function drain(wait_sec)
+        udp:settimeout(wait_sec)
+        while true do
+            local data, ip = udp:receivefrom()
+            if not data then break end
+            diag.replies = diag.replies + 1
+            if ip and not own[ip] and not seen[ip] then
+                local value = decode_json(data)
+                if value and value.type == "lansync_here" then
+                    seen[ip] = true
+                    peers[#peers + 1] = {
+                        ip = ip,
+                        name = type(value.name) == "string"
+                            and value.name or ip,
+                    }
+                end
+            end
+            if now_sec() >= deadline then break end
+        end
+    end
+    -- 最大2周: ブロードキャスト→ユニキャスト走査 (分割して受信を挟む)
+    for _round = 1, 2 do
+        if now_sec() >= deadline then break end
+        for _, target in ipairs(broadcasts) do
+            if pcall(function()
+                    udp:sendto(message, target, SYNC_PORT) end) then
+                diag.sent_broadcast = diag.sent_broadcast + 1
+            end
+        end
+        drain(0.3)
+        if #peers > 0 then break end
+        local index = 1
+        while index <= #unicast and now_sec() < deadline do
+            for _ = 1, 48 do
+                local target = unicast[index]
+                if not target then break end
+                index = index + 1
+                if pcall(function()
+                        udp:sendto(message, target, SYNC_PORT) end) then
+                    diag.sent_unicast = diag.sent_unicast + 1
+                end
+            end
+            drain(0.05)
+            if #peers > 0 then break end
+        end
+        if #peers > 0 then break end
+        drain(0.5)
+    end
+    -- 見つかった場合も、他の候補を少しだけ待つ
+    if #peers > 0 then drain(0.3) end
     udp:close()
-    return peers
+    return peers, diag
 end
 
 -- クライアント側: 相手へ接続して同期する
@@ -2129,6 +2287,7 @@ function LocalBackup:syncWithPeer(ip)
     local essential = self:syncEssentialErrorText()
     if essential then showInfo(essential, 6) return end
     showInfo("同期中…\n相手: " .. ip, 3)
+    pcall(function() UIManager:forceRePaint() end)
     local conn, err = socket.tcp()
     if not conn then
         showInfo("接続を作れませんでした。", 5)
@@ -2138,10 +2297,29 @@ function LocalBackup:syncWithPeer(ip)
     local ok, connect_err = conn:connect(ip, SYNC_PORT)
     if not ok then
         conn:close()
-        showInfo("相手に接続できませんでした。\n"
-            .. "相手側で「受付を開始」しているか、"
-            .. "同じWi-Fiか確認してください。\n"
-            .. tostring(connect_err), 8)
+        local hint
+        local err_text = tostring(connect_err)
+        if err_text:find("refused", 1, true) then
+            hint = "相手に届きましたが、受付が始まっていない"
+                .. "ようです。相手側で「受付を開始」してから"
+                .. "もう一度試してください。"
+        elseif err_text:find("timeout", 1, true) then
+            hint = "相手に届きませんでした。IPアドレスが合って"
+                .. "いるか、同じWi-Fi (同じSSID) か、VPNや"
+                .. "モバイル回線が邪魔していないか確認して"
+                .. "ください。ルーターのプライバシーセパレーター"
+                .. "が有効だと端末同士は通信できません。"
+        else
+            hint = "相手側で「受付を開始」しているか、同じWi-Fiか"
+                .. "確認してください。"
+        end
+        local my_ip = self:localIP()
+        if my_ip and not same_subnet24(my_ip, ip) then
+            hint = hint .. "\nこの端末のIP (" .. my_ip .. ") と"
+                .. "相手 (" .. ip .. ") が別セグメントのようです。"
+        end
+        showInfo("相手に接続できませんでした。\n" .. hint .. "\n"
+            .. err_text, 10)
         return
     end
     local sent, send_err = send_message(conn, {
@@ -2175,6 +2353,7 @@ function LocalBackup:syncWithPeer(ip)
     end
     local _, stats = self:mergeAndApply(response.payload)
     G_reader_settings:saveSetting(SETTING_SYNC_LAST, os.time())
+    G_reader_settings:saveSetting(SETTING_SYNC_LAST_PEER, ip)
     self:showSyncResult(response.name, stats)
 end
 
@@ -2204,43 +2383,104 @@ function LocalBackup:startReceiving()
     local essential = self:syncEssentialErrorText()
     if essential then showInfo(essential, 6) return end
     if self._server then
-        showInfo("すでに受付中です。", 4)
+        showInfo("すでに受付中です。\nIPアドレス: "
+            .. table.concat(self:localIPCandidates(), ", ")
+            .. "\nポート: " .. SYNC_PORT, 6)
         return
     end
     local server, err = socket.tcp()
     if not server then
-        showInfo("受付を開始できませんでした。", 5)
+        showInfo("受付を開始できませんでした。\n"
+            .. tostring(err), 8)
         return
     end
     pcall(function() server:setoption("reuseaddr", true) end)
     local ok, bind_err = server:bind("*", SYNC_PORT)
     if not ok then
         server:close()
-        showInfo("受付を開始できませんでした。\n"
-            .. tostring(bind_err or err), 8)
+        showInfo("受付を開始できませんでした (TCP待ち受け失敗)。\n"
+            .. tostring(bind_err or err) .. "\n"
+            .. "KOReaderを再起動してからもう一度試してください。", 10)
         return
     end
-    server:listen(1)
+    local listen_ok, listen_err = server:listen(5)
+    if not listen_ok then
+        server:close()
+        showInfo("受付を開始できませんでした (listen失敗)。\n"
+            .. tostring(listen_err), 10)
+        return
+    end
     server:settimeout(0)
-    local udp = socket.udp()
+    -- 実際に待ち受けているポートを確認する
+    local bound_port = SYNC_PORT
+    pcall(function()
+        local _, port = server:getsockname()
+        if type(port) == "number" then bound_port = port end
+    end)
+    -- 発見要求を受けるUDP。bind失敗を握りつぶさず画面へ出す
+    local udp, udp_err = socket.udp()
+    local udp_ok = false
     if udp then
-        pcall(function() udp:setsockname("*", SYNC_PORT) end)
-        udp:settimeout(0)
+        pcall(function() udp:setoption("reuseaddr", true) end)
+        pcall(function() udp:setoption("broadcast", true) end)
+        local ok2, err2 = udp:setsockname("*", SYNC_PORT)
+        if ok2 then
+            udp_ok = true
+            udp:settimeout(0)
+        else
+            udp_err = err2
+            pcall(function() udp:close() end)
+            udp = nil
+        end
     end
     self._server = server
     self._udp = udp
+    self._udp_ok = udp_ok
     self._receive_deadline = os.time() + 180
-    local ip = self:localIP() or "不明"
+    self._announce_at = 0
+    self._poll_error_shown = false
+    self._sync_diag = {
+        discover = 0, conn = 0, last_error = nil,
+        started = os.time(),
+    }
+    local candidates = self:localIPCandidates()
+    local ip_lines = {}
+    local has_private = false
+    for _, ip in ipairs(candidates) do
+        if is_private_ipv4(ip) then
+            has_private = true
+            ip_lines[#ip_lines + 1] = ip .. " (Wi-Fi候補)"
+        else
+            ip_lines[#ip_lines + 1] = ip
+                .. " (Wi-Fi以外かも: モバイル回線/VPN等)"
+        end
+    end
+    if #ip_lines == 0 then ip_lines[1] = "不明" end
+    local warning = ""
+    if not has_private then
+        warning = "\n※Wi-FiらしいIPが見つかりません。"
+            .. "Wi-Fiに接続されているか、VPNやモバイル回線が"
+            .. "優先されていないか確認してください。"
+    end
+    if not udp_ok then
+        warning = warning .. "\n※自動発見用UDPの待ち受けに"
+            .. "失敗しました (" .. tostring(udp_err) .. ")。"
+            .. "相手側ではIPアドレス直接入力を使ってください。"
+    end
     local dialog
     dialog = ConfirmBox:new{
         text = string.format(
             "同期の受付中です。\n\n"
-            .. "この端末: %s\nIPアドレス: %s\n"
+            .. "この端末: %s\nIPアドレス:\n%s\n"
+            .. "ポート: %d (TCP待ち受け: OK / 自動発見UDP: %s)\n"
             .. "ペアリングコード: %s\n\n"
             .. "もう一方の端末で「同期相手を探して同期」を"
-            .. "実行してください。\n"
-            .. "3分で自動的に受付を終了します。",
-            self:deviceName(), ip, self:pairingCode()),
+            .. "実行してください。見つからない場合は上の"
+            .. "Wi-Fi候補のIPを直接入力してください。\n"
+            .. "3分で自動的に受付を終了します。%s",
+            self:deviceName(), table.concat(ip_lines, "\n"),
+            bound_port, udp_ok and "OK" or "失敗",
+            self:pairingCode(), warning),
         ok_text = "受付をやめる",
         cancel_text = "閉じる（受付は続く）",
         ok_callback = function()
@@ -2275,73 +2515,120 @@ function LocalBackup:pollReceiving()
         showInfo("受付時間を過ぎたため終了しました。", 4)
         return
     end
+    -- 本体はpcallで守り、エラーが起きても無言で止まらず
+    -- 次回ポーリングを必ず予約する (旧版はここで止まると
+    -- 待ち受けソケットだけ残って無反応になっていた)
+    local ok, err = pcall(function()
+        self:_pollReceivingOnce()
+    end)
+    if not ok then
+        logger.warn("LocalBackup: pollReceiving error", err)
+        if self._sync_diag then
+            self._sync_diag.last_error = tostring(err)
+        end
+        if not self._poll_error_shown then
+            self._poll_error_shown = true
+            showInfo("受付中にエラーが起きましたが、受付は"
+                .. "続けています。\n" .. tostring(err), 8)
+        end
+    end
+    if self._server and UIManager.scheduleIn then
+        UIManager:scheduleIn(0.25, function()
+            self:pollReceiving()
+        end)
+    end
+end
+
+function LocalBackup:_pollReceivingOnce()
     -- 発見要求への応答
     if self._udp then
-        for _ = 1, 4 do
+        for _ = 1, 8 do
             local data, ip, port = self._udp:receivefrom()
             if not data then break end
             local value = decode_json(data)
-            if value and value.type == "lansync_discover" and ip and port then
+            if value and value.type == "lansync_discover"
+                    and ip and port then
+                if self._sync_diag then
+                    self._sync_diag.discover
+                        = self._sync_diag.discover + 1
+                end
                 local reply = encode_json({
                     type = "lansync_here", protocol = SYNC_PROTOCOL,
                     name = self:deviceName(),
                 })
                 if reply then
+                    -- 取りこぼし対策に2回送る
+                    pcall(function()
+                        self._udp:sendto(reply, ip, port) end)
                     pcall(function()
                         self._udp:sendto(reply, ip, port) end)
                 end
             end
         end
-    end
-    local conn = self._server:accept()
-    if conn then
-        conn:settimeout(10)
-        local request, recv_err = receive_message(conn)
-        if not request then
-            pcall(function()
-                send_message(conn, {
-                    type = "lansync_error",
-                    message = "データを受け取れませんでした: "
-                        .. tostring(recv_err),
-                })
-            end)
-            conn:close()
-        elseif request.type ~= "lansync_sync"
-                or request.protocol ~= SYNC_PROTOCOL
-                or type(request.payload) ~= "table" then
-            send_message(conn, {
-                type = "lansync_error",
-                message = "対応していない同期要求です",
-            })
-            conn:close()
-        elseif not code_matches(self:pairingCode(), request.code) then
-            send_message(conn, {
-                type = "lansync_error",
-                message = "ペアリングコードが合いません。"
-                    .. "両端末で同じコードを設定してください",
-            })
-            conn:close()
-            showInfo("ペアリングコードが合わない同期要求を"
-                .. "拒否しました。", 6)
-        else
-            local merged, stats = self:mergeAndApply(request.payload)
-            send_message(conn, {
-                type = "lansync_result",
-                protocol = SYNC_PROTOCOL,
+        -- 存在通知: 相手の発見パケットが届かなくても、
+        -- こちらから定期的に知らせる (1秒ごと)
+        if now_sec() >= (self._announce_at or 0) then
+            self._announce_at = now_sec() + 1
+            local announce = encode_json({
+                type = "lansync_here", protocol = SYNC_PROTOCOL,
                 name = self:deviceName(),
-                payload = merged,
             })
-            conn:close()
-            G_reader_settings:saveSetting(SETTING_SYNC_LAST, os.time())
-            self:stopReceiving()
-            self:showSyncResult(request.name, stats)
-            return
+            if announce then
+                local broadcasts = build_discover_targets(
+                    self:localIPCandidates())
+                for _, target in ipairs(broadcasts) do
+                    pcall(function()
+                        self._udp:sendto(announce, target, SYNC_PORT)
+                    end)
+                end
+            end
         end
     end
-    if UIManager.scheduleIn then
-        UIManager:scheduleIn(0.5, function()
-            pcall(function() self:pollReceiving() end)
+    local conn = self._server:accept()
+    if not conn then return end
+    if self._sync_diag then
+        self._sync_diag.conn = self._sync_diag.conn + 1
+    end
+    conn:settimeout(10)
+    local request, recv_err = receive_message(conn)
+    if not request then
+        pcall(function()
+            send_message(conn, {
+                type = "lansync_error",
+                message = "データを受け取れませんでした: "
+                    .. tostring(recv_err),
+            })
         end)
+        conn:close()
+    elseif request.type ~= "lansync_sync"
+            or request.protocol ~= SYNC_PROTOCOL
+            or type(request.payload) ~= "table" then
+        send_message(conn, {
+            type = "lansync_error",
+            message = "対応していない同期要求です",
+        })
+        conn:close()
+    elseif not code_matches(self:pairingCode(), request.code) then
+        send_message(conn, {
+            type = "lansync_error",
+            message = "ペアリングコードが合いません。"
+                .. "両端末で同じコードを設定してください",
+        })
+        conn:close()
+        showInfo("ペアリングコードが合わない同期要求を"
+            .. "拒否しました。", 6)
+    else
+        local merged, stats = self:mergeAndApply(request.payload)
+        send_message(conn, {
+            type = "lansync_result",
+            protocol = SYNC_PROTOCOL,
+            name = self:deviceName(),
+            payload = merged,
+        })
+        conn:close()
+        G_reader_settings:saveSetting(SETTING_SYNC_LAST, os.time())
+        self:stopReceiving()
+        self:showSyncResult(request.name, stats)
     end
 end
 
@@ -2352,13 +2639,45 @@ end
 function LocalBackup:findAndSync()
     local essential = self:syncEssentialErrorText()
     if essential then showInfo(essential, 6) return end
-    showInfo("同期相手を探しています…", 3)
-    local peers = self:discoverPeers(2)
+    showInfo("同期相手を探しています…\n"
+        .. "相手側で「受付を開始」したまま待ってください。", 8)
+    pcall(function() UIManager:forceRePaint() end)
+    local peers, diag = self:discoverPeers(6)
     if #peers == 0 then
-        showInfo("相手が見つかりませんでした。\n"
-            .. "相手側で「受付を開始」してから、"
-            .. "もう一度試してください。\n"
-            .. "見つからない場合はIPアドレスの直接入力も使えます。", 8)
+        local my_ips = diag and diag.my_ips or {}
+        local has_private = false
+        for _, ip in ipairs(my_ips) do
+            if is_private_ipv4(ip) then has_private = true end
+        end
+        local lines = {
+            "相手が見つかりませんでした。",
+            "",
+            "確認してください:",
+            "・相手側で「受付を開始」して3分以内か",
+            "・両端末が同じWi-Fi (同じSSID) か",
+            "・VPN (AdGuard等) やモバイル回線が優先されて"
+                .. "いないか (一時的に切るとつながる場合あり)",
+            "・ルーターのプライバシーセパレーターが無効か",
+            "※ペアリングコードの不一致では「見つからない」"
+                .. "にはなりません (接続後の確認です)。",
+            "",
+            "この端末のIP: " .. (#my_ips > 0
+                and table.concat(my_ips, ", ") or "不明"),
+        }
+        if not has_private then
+            lines[#lines + 1] = "※Wi-FiらしいIPがありません。"
+                .. "この端末がモバイル回線/VPN経由になって"
+                .. "いる可能性があります。"
+        end
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "受付側の画面に表示されたWi-Fi候補の"
+            .. "IPアドレスを直接入力しても同期できます。"
+        UIManager:show(ConfirmBox:new{
+            text = table.concat(lines, "\n"),
+            ok_text = "IPアドレスを直接入力",
+            cancel_text = "閉じる",
+            ok_callback = function() self:promptPeerIP() end,
+        })
         return
     end
     if #peers == 1 then
@@ -2391,10 +2710,12 @@ function LocalBackup:promptPeerIP()
     local dialog
     dialog = InputDialog:new{
         title = "相手のIPアドレス",
-        input = "",
+        input = G_reader_settings:readSetting(
+            SETTING_SYNC_LAST_PEER) or "",
         input_hint = "192.168.1.10",
         description = "受付中の相手端末に表示された"
-            .. "IPアドレスを入力してください。",
+            .. "Wi-Fi候補のIPアドレス (192.168.〜等) を"
+            .. "入力してください。",
         buttons = {
             {
                 {
@@ -2498,17 +2819,41 @@ end
 function LocalBackup:showSyncStatus()
     local last = tonumber(
         G_reader_settings:readSetting(SETTING_SYNC_LAST))
+    local candidates = self:localIPCandidates()
     local lines = {
         "この端末: " .. self:deviceName(),
-        "IPアドレス: " .. tostring(self:localIP() or "不明"),
+        "IPアドレス候補: " .. (#candidates > 0
+            and table.concat(candidates, ", ") or "不明"),
+        "ポート: " .. SYNC_PORT,
         "ペアリングコード: " .. self:pairingCode(),
         "最終同期: " .. (last
             and os.date("%Y-%m-%d %H:%M", last) or "まだありません"),
-        "",
-        "同期するもの: 読書位置、著者一覧・著書一覧の設定",
-        "同期しないもの: 文字の大きさ・余白などの表示設定、本のファイル",
     }
-    showInfo(table.concat(lines, "\n"), 10)
+    local has_private = false
+    for _, ip in ipairs(candidates) do
+        if is_private_ipv4(ip) then has_private = true end
+    end
+    if not has_private then
+        lines[#lines + 1] = "※Wi-FiらしいIPがありません。"
+            .. "モバイル回線/VPN経由の可能性があります。"
+    end
+    if self._server then
+        local diag = self._sync_diag or {}
+        lines[#lines + 1] = string.format(
+            "受付中: 発見要求 %d件 / 接続 %d件 / 自動発見UDP %s",
+            diag.discover or 0, diag.conn or 0,
+            self._udp_ok and "OK" or "失敗")
+        if diag.last_error then
+            lines[#lines + 1] = "受付中のエラー: "
+                .. tostring(diag.last_error)
+        end
+    else
+        lines[#lines + 1] = "受付中: いいえ"
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "同期するもの: 読書位置、著者一覧・著書一覧の設定"
+    lines[#lines + 1] = "同期しないもの: 文字の大きさ・余白などの表示設定、本のファイル"
+    showInfo(table.concat(lines, "\n"), 12)
 end
 
 ----------------------------------------------------------------------
@@ -2716,6 +3061,11 @@ LocalBackup._test = {
         booksearch_to_wire = booksearch_to_wire,
         booksearch_from_wire = booksearch_from_wire,
         valid_code = valid_code,
+        parse_ipv4 = parse_ipv4,
+        is_private_ipv4 = is_private_ipv4,
+        subnet_broadcast = subnet_broadcast,
+        same_subnet24 = same_subnet24,
+        build_discover_targets = build_discover_targets,
         code_matches = code_matches,
         deep_equal = deep_equal,
     },
