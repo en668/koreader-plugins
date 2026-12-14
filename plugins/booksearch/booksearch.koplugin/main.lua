@@ -87,6 +87,8 @@ local Menu = safe_require("ui/widget/menu", true)
 local Device = safe_require("device", true)
 local Screen = (type(Device) == "table" and type(Device.screen) == "table")
     and Device.screen or stub_module()
+local ok_buttondialog, ButtonDialog = pcall(require, "ui/widget/buttondialog")
+if not ok_buttondialog then ButtonDialog = nil end
 local ok_progressbar, ProgressbarDialog = pcall(require, "ui/widget/progressbardialog")
 if not ok_progressbar then ProgressbarDialog = nil end
 local UIManager = safe_require("ui/uimanager", true)
@@ -1392,7 +1394,276 @@ function BookSearch:progressOf(book)
     return 0
 end
 
-function BookSearch:bookItem(book)
+
+----------------------------------------------------------------------
+-- 著書一覧の並び順切り替えと手動並び替え (v1.9.0、v1.10.0で切り替え化)
+--
+-- 作品名にナンバリングが無い著者では名前順が作品順にならないため、
+-- 著者ごとに手動の順序 (自由順) を保存できるようにする。
+-- 表示順は「名前順 / 自由 / 更新順 (新しい順)」を切り替えボタンで
+-- 選べ、切り替えても手動順は消えない。切り替え状態も著者ごとに
+-- 記憶する。検索結果一覧は「名前順 / 更新順」の切り替えのみ。
+-- 保存先: settings/booksearch_order.lua
+--   orders = { [著者キー] = { name=著者名,
+--       entries={ {path=, title=, authors=}, ... } } }
+--   sort_modes = { [著者キー] = "name"|"manual"|"updated",
+--       ["\0search"] = "name"|"updated" }
+-- 本の識別はパスを基本とし、パスが変わった (移動・改名) 場合は
+-- 題名＋著者の一致で引き継ぐ。保存順に無い新しい本は末尾へ
+-- 名前順で追加し、消えた本は順序から外れる。
+----------------------------------------------------------------------
+
+BookSearch.SORT_MODES = { "name", "manual", "updated" }
+BookSearch.SORT_LABELS = {
+    name = "名前順",
+    manual = "自由",
+    updated = "更新順（新しい順）",
+}
+-- 検索結果一覧の切り替え状態を入れるキー (著者キーと衝突しない形)
+BookSearch.SEARCH_SORT_KEY = "\0search"
+
+function BookSearch.isSortMode(mode)
+    return mode == "name" or mode == "manual" or mode == "updated"
+end
+
+-- 次の並び順を返す。allow_manual=false (検索結果) では自由を飛ばす。
+function BookSearch.nextSortMode(mode, allow_manual)
+    if mode == "name" then
+        return allow_manual and "manual" or "updated"
+    elseif mode == "manual" then
+        return "updated"
+    end
+    return "name"
+end
+
+function BookSearch.authorOrderKey(author_name)
+    return BookSearch.normalize(author_name)
+end
+
+-- 名前順に並べた本の配列を返す (元の配列は変更しない)
+function BookSearch.sortBooksByName(books)
+    local sorted = {}
+    for _, book in ipairs(books or {}) do
+        if type(book) == "table" and type(book.path) == "string" then
+            sorted[#sorted + 1] = {
+                book = book,
+                _key = BookSearch.normalize(book.title),
+            }
+        end
+    end
+    table.sort(sorted, function(a, b)
+        if a._key ~= b._key then return a._key < b._key end
+        return a.book.path < b.book.path
+    end)
+    local out = {}
+    for _, entry in ipairs(sorted) do out[#out + 1] = entry.book end
+    return out
+end
+
+-- 更新日時の新しい順に並べた本の配列を返す (元の配列は変更しない)。
+-- mtime_of(book) があればそれを使い、無ければ索引の book.mtime を使う。
+-- 同じ更新日時 (または不明) の本同士は名前順にする。
+function BookSearch.sortBooksByUpdated(books, mtime_of)
+    local sorted = {}
+    for _, book in ipairs(books or {}) do
+        if type(book) == "table" and type(book.path) == "string" then
+            local mtime = nil
+            if type(mtime_of) == "function" then
+                local ok, value = pcall(mtime_of, book)
+                if ok and type(value) == "number" then mtime = value end
+            end
+            if not mtime and type(book.mtime) == "number" then
+                mtime = book.mtime
+            end
+            sorted[#sorted + 1] = {
+                book = book,
+                _mtime = mtime or 0,
+                _key = BookSearch.normalize(book.title),
+            }
+        end
+    end
+    table.sort(sorted, function(a, b)
+        if a._mtime ~= b._mtime then return a._mtime > b._mtime end
+        if a._key ~= b._key then return a._key < b._key end
+        return a.book.path < b.book.path
+    end)
+    local out = {}
+    for _, entry in ipairs(sorted) do out[#out + 1] = entry.book end
+    return out
+end
+
+-- 保存済み順序 (entries) を現在の本一覧へ適用する。
+-- パス一致を優先し、次に題名＋著者一致 (一意な場合のみ) で引き継ぐ。
+-- 戻り値: 並べ替えた本の配列, 保存順が1冊でも当たったか
+function BookSearch.applySavedOrder(books, entries)
+    local by_name = BookSearch.sortBooksByName(books)
+    if type(entries) ~= "table" or #entries == 0 then
+        return by_name, false
+    end
+    local by_path, by_title_author = {}, {}
+    for _, book in ipairs(by_name) do
+        by_path[book.path] = book
+        local key = BookSearch.normalize(book.title) .. "\n"
+            .. BookSearch.normalize(book.authors)
+        if by_title_author[key] == nil then
+            by_title_author[key] = book
+        else
+            by_title_author[key] = false -- 重複する場合は引き継がない
+        end
+    end
+    local ordered, used = {}, {}
+    for _, entry in ipairs(entries) do
+        if type(entry) == "table" then
+            local book = nil
+            if type(entry.path) == "string" then
+                book = by_path[entry.path]
+            end
+            if not book or used[book] then
+                local key = BookSearch.normalize(entry.title) .. "\n"
+                    .. BookSearch.normalize(entry.authors)
+                local candidate = by_title_author[key]
+                if candidate and not used[candidate] then
+                    book = candidate
+                else
+                    book = nil
+                end
+            end
+            if book and not used[book] then
+                used[book] = true
+                ordered[#ordered + 1] = book
+            end
+        end
+    end
+    local matched = #ordered > 0
+    -- 保存順に無い新しい本は末尾へ名前順で追加する
+    for _, book in ipairs(by_name) do
+        if not used[book] then
+            ordered[#ordered + 1] = book
+        end
+    end
+    return ordered, matched
+end
+
+-- list の from 番目を to 番目へ移動した新しい配列を返す。
+-- 範囲外は端へ丸める。移動できない場合は nil。
+function BookSearch.moveInList(list, from, to)
+    if type(list) ~= "table" or #list == 0 then return nil end
+    from = math.floor(tonumber(from) or 0)
+    to = math.floor(tonumber(to) or 0)
+    if from < 1 or from > #list then return nil end
+    if to < 1 then to = 1 end
+    if to > #list then to = #list end
+    if from == to then return nil end
+    local out = {}
+    for i, item in ipairs(list) do
+        if i ~= from then out[#out + 1] = item end
+    end
+    table.insert(out, to, list[from])
+    return out, to
+end
+
+function BookSearch:orderPath()
+    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
+    if not ok or type(dir) ~= "string" or dir == "" then
+        error("設定フォルダが取得できません: " .. tostring(dir))
+    end
+    return dir .. "/booksearch_order.lua"
+end
+
+function BookSearch:loadOrders()
+    if type(self._orders) == "table" then return self._orders end
+    self._orders = {}
+    self._sort_modes = {}
+    local ok, settings = pcall(LuaSettings.open, LuaSettings,
+        self:orderPath())
+    if ok and settings then
+        local ok_read, orders = pcall(function()
+            return settings:readSetting("orders")
+        end)
+        if ok_read and type(orders) == "table" then
+            self._orders = orders
+        end
+        local ok_modes, modes = pcall(function()
+            return settings:readSetting("sort_modes")
+        end)
+        if ok_modes and type(modes) == "table" then
+            self._sort_modes = modes
+        end
+    else
+        logger.warn("BookSearch: order file open failed", settings)
+    end
+    return self._orders
+end
+
+function BookSearch:loadSortModes()
+    self:loadOrders()
+    if type(self._sort_modes) ~= "table" then
+        self._sort_modes = {}
+    end
+    return self._sort_modes
+end
+
+-- orders と sort_modes をまとめて保存する。片方だけ書くと
+-- もう片方が消える形にはしない (LuaSettingsはキー単位だが、
+-- 保存経路を1つにしておく)。
+function BookSearch:saveOrderFile()
+    local settings = LuaSettings:open(self:orderPath())
+    if not settings then error("並び順ファイルを開けませんでした") end
+    settings:saveSetting("orders", self:loadOrders())
+    settings:saveSetting("sort_modes", self:loadSortModes())
+    settings:flush()
+end
+
+-- 著者の並び順を返す。未設定の場合は、手動順があれば自由、
+-- 無ければ名前順 (v1.9.0までの表示と合わせる)。
+function BookSearch:authorSortMode(author_name, has_manual_order)
+    local mode = self:loadSortModes()[BookSearch.authorOrderKey(author_name)]
+    if BookSearch.isSortMode(mode) then return mode end
+    return has_manual_order and "manual" or "name"
+end
+
+function BookSearch:searchSortMode()
+    local mode = self:loadSortModes()[BookSearch.SEARCH_SORT_KEY]
+    if mode == "updated" then return "updated" end
+    return "name"
+end
+
+-- 並び順の切り替え状態だけを保存する。手動順 (entries) には触らない。
+function BookSearch:setSortMode(key, mode)
+    if not BookSearch.isSortMode(mode) then return end
+    self:loadSortModes()[key] = mode
+    self:saveOrderFile()
+end
+
+function BookSearch:savedOrderEntries(author_name)
+    local record = self:loadOrders()[BookSearch.authorOrderKey(author_name)]
+    if type(record) == "table" and type(record.entries) == "table" then
+        return record.entries
+    end
+    return nil
+end
+
+function BookSearch:saveAuthorOrder(author_name, ordered_books)
+    local entries = {}
+    for _, book in ipairs(ordered_books) do
+        entries[#entries + 1] = {
+            path = book.path,
+            title = sanitize_text(book.title, 200),
+            authors = sanitize_text(book.authors, 1000, true),
+        }
+    end
+    local orders = self:loadOrders()
+    orders[BookSearch.authorOrderKey(author_name)] = {
+        name = sanitize_text(author_name, 100),
+        entries = entries,
+    }
+    self:saveOrderFile()
+end
+
+-- opts: { position=番号, total=総数, reorder=並び替えモードか,
+--         on_move=function() 移動ダイアログを開く end }
+function BookSearch:bookItem(book, opts)
+    opts = opts or {}
     -- 更新日は表示時にファイルから取る。取れなければ索引の値を使う。
     local mtime = nil
     if type(book.path) == "string" then
@@ -1402,15 +1673,125 @@ function BookSearch:bookItem(book)
     if not mtime and type(book.mtime) == "number" then
         mtime = book.mtime
     end
-    return {
-        text = BookSearch.displayTitle(book),
-        mandatory = BookSearch.formatMandatory(self:progressOf(book), mtime),
+    local text = BookSearch.displayTitle(book)
+    local mandatory = BookSearch.formatMandatory(self:progressOf(book), mtime)
+    if opts.position then
+        -- 手動順・並び替えモードでは番号を付けて作品順を見えるようにする
+        text = string.format("%d. %s", opts.position, text)
+        if opts.reorder then
+            mandatory = string.format("%d / %d", opts.position,
+                opts.total or opts.position)
+        end
+    end
+    local item = {
+        text = text,
+        mandatory = mandatory,
+        _book = book,
         callback = function()
+            if opts.reorder and opts.on_move then
+                -- 並び替えモードではタップで移動ダイアログを開く
+                opts.on_move()
+                return
+            end
             -- タップ処理の中でMenuを閉じると表示が壊れる経路がある
             -- ため、次のティックで開く (openBook側でもさらに遅らせる)
             defer(function() self:openBook(book) end)
         end,
     }
+    return item
+end
+
+-- 本の移動ダイアログ (1つ上/下、先頭/末尾、番号指定)。
+-- do_move(to) は移動先の番号を受け取り、保存と再表示を行う。
+function BookSearch:showMoveDialog(book, position, total, do_move)
+    local title = string.format("「%s」を移動（現在 %d / %d）",
+        truncate_middle(BookSearch.displayTitle(book), 30), position, total)
+    local function move(to)
+        defer(function()
+            safe_call(function() do_move(to) end, "並び替えの保存")
+        end)
+    end
+    if not ButtonDialog then
+        showInfo("このKOReaderでは移動ダイアログが使えません。", 5)
+        return
+    end
+    local dialog
+    local function button(text, to, enabled)
+        return {
+            text = text,
+            enabled = enabled ~= false,
+            callback = function()
+                UIManager:close(dialog)
+                move(to)
+            end,
+        }
+    end
+    dialog = ButtonDialog:new{
+        title = title,
+        buttons = {
+            { button("1つ上へ", position - 1, position > 1),
+              button("1つ下へ", position + 1, position < total) },
+            { button("先頭へ", 1, position > 1),
+              button("末尾へ", total, position < total) },
+            {
+                {
+                    text = "番号を指定して移動",
+                    callback = function()
+                        UIManager:close(dialog)
+                        defer(function()
+                            self:promptMovePosition(book, position, total,
+                                do_move)
+                        end)
+                    end,
+                },
+            },
+            {
+                {
+                    text = "キャンセル",
+                    callback = function() UIManager:close(dialog) end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+end
+
+function BookSearch:promptMovePosition(book, position, total, do_move)
+    local dialog
+    dialog = InputDialog:new{
+        title = string.format("移動先の番号（1〜%d、現在 %d）", total, position),
+        input = tostring(position),
+        input_hint = "番号",
+        input_type = "number",
+        buttons = {
+            {
+                {
+                    text = "キャンセル",
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = "移動",
+                    is_enter_default = true,
+                    callback = function()
+                        local text = dialog:getInputText()
+                        UIManager:close(dialog)
+                        local to = tonumber(text)
+                        if to then
+                            defer(function()
+                                safe_call(function() do_move(to) end,
+                                    "並び替えの保存")
+                            end)
+                        else
+                            showInfo("番号を入力してください。", 3)
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    if dialog.onShowKeyboard then dialog:onShowKeyboard() end
 end
 
 -- 画面サイズは表示のたびに取得する。読み込み時に捕まえたScreenが
@@ -1497,6 +1878,14 @@ function BookSearch:_createListMenu(entry)
         single_line = true,
         align_baselines = true,
         close_callback = close_callback,
+        -- 長押しはMenuのonMenuHoldで受ける (itemのhold_callbackは
+        -- TouchMenu用で、Menuでは呼ばれない)
+        onMenuHold = function(_, item)
+            if entry.on_hold and item then
+                safe_call(function() entry.on_hold(item) end, "長押し操作")
+            end
+            return true
+        end,
     }
     if width and height then
         opts.width = width
@@ -1604,7 +1993,7 @@ end
 --     先頭に「← 戻る」を付け、タップで1つ戻る。
 --   replace=true: 一番上のMenuの中身だけ差し替える (ページ切替用。
 --     呼び出し側で defer 済みであること)。一番上が無ければ重ねる。
-function BookSearch:showList(title, items, back_state, replace)
+function BookSearch:showList(title, items, back_state, replace, opts)
     title = truncate_middle(title, 64)
     if type(items) ~= "table" then items = {} end
     local stack = self:_menuStack()
@@ -1616,6 +2005,7 @@ function BookSearch:showList(title, items, back_state, replace)
     end
     if replace and stack[#stack] then
         local entry = stack[#stack]
+        entry.on_hold = opts and opts.on_hold or nil
         local display_items = self:_displayItems(entry, items, has_back)
         local menu = entry.menu
         local ok, err = menu and pcall(function()
@@ -1645,7 +2035,8 @@ function BookSearch:showList(title, items, back_state, replace)
         self:_syncMenuRef()
         return
     end
-    local entry = { title = title, has_back = has_back }
+    local entry = { title = title, has_back = has_back,
+        on_hold = opts and opts.on_hold or nil }
     entry.items = self:_displayItems(entry, items, has_back)
     local menu = self:_showEntryMenu(entry)
     entry.menu = menu
@@ -1687,44 +2078,182 @@ function BookSearch:closeList()
 end
 
 -- 本一覧を出す。多い場合は LIST_CHUNK 冊ごとに切り替える。
-function BookSearch:showBookList(title, books, back_state, offset, replace)
+-- opts.author_name がある場合 (著書一覧) は、並び順を
+-- 「名前順 / 自由 (手動順) / 更新順 (新しい順)」で切り替えられる。
+--   - 先頭の「並び順: ○○ ▸」をタップすると次の並び順に切り替わり、
+--     状態は著者ごとに記憶される。切り替えても手動順は消えない
+--   - 「⇅ 並び替える」で並び替えモード (自由順の編集) に入り、
+--     本をタップ (通常表示では長押し) すると移動ダイアログが出る
+--   - 並び替えを始めたら表示は自由順になる
+-- 検索結果 (author_name なし) は「名前順 / 更新順」の切り替えのみで、
+-- 状態は検索結果用に記憶される。
+function BookSearch:showBookList(title, books, back_state, offset, replace, opts)
     offset = offset or 1
+    opts = opts or {}
     if type(books) ~= "table" or #books == 0 then
         showInfo("該当する本がありませんでした。", 4)
         return
     end
-    local sorted = {}
-    for _, book in ipairs(books) do
-        if type(book) == "table" and type(book.path) == "string" then
-            sorted[#sorted + 1] = {
-                book = book,
-                _key = BookSearch.normalize(book.title),
-            }
+    local author_name = opts.author_name
+    local reorder = opts.reorder and author_name ~= nil or false
+    -- 自由順 (手動順) は表示順にかかわらず常に用意する。
+    -- 名前順・更新順で表示中でも、長押し移動はこの順序を編集する。
+    local manual_ordered, has_manual_order
+    if author_name then
+        manual_ordered, has_manual_order = BookSearch.applySavedOrder(books,
+            self:savedOrderEntries(author_name))
+    else
+        manual_ordered, has_manual_order = nil, false
+    end
+    local sort_mode
+    if reorder then
+        sort_mode = "manual"
+    elseif author_name then
+        sort_mode = self:authorSortMode(author_name, has_manual_order)
+    else
+        sort_mode = self:searchSortMode()
+    end
+    local ordered
+    if sort_mode == "manual" then
+        ordered = manual_ordered
+    elseif sort_mode == "updated" then
+        ordered = BookSearch.sortBooksByUpdated(books, function(book)
+            local ok, value = pcall(lfs.attributes, book.path, "modification")
+            if ok and type(value) == "number" then return value end
+            return nil
+        end)
+    else
+        ordered = BookSearch.sortBooksByName(books)
+    end
+    local total = #ordered
+    if total == 0 then
+        showInfo("該当する本がありませんでした。", 4)
+        return
+    end
+    if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
+    if offset < 1 then offset = 1 end
+    local last = math.min(total, offset + LIST_CHUNK - 1)
+
+    local function show_again(new_offset, new_opts)
+        self:showBookList(title, books, back_state, new_offset, true,
+            new_opts or opts)
+    end
+
+    -- 自由順の中で移動して保存し、自由順表示で再表示する。
+    -- 移動先が今のページ範囲外なら、その本が見えるページへ移る。
+    local function do_move(from, to)
+        local moved, new_position = BookSearch.moveInList(
+            manual_ordered, from, to)
+        if not moved then return end
+        self:saveAuthorOrder(author_name, moved)
+        -- 並び替えを始めたら表示は自由順にする (状態も記憶する)
+        self:setSortMode(BookSearch.authorOrderKey(author_name), "manual")
+        local new_offset = offset
+        if new_position < offset or new_position > last then
+            new_offset = math.floor((new_position - 1) / LIST_CHUNK)
+                * LIST_CHUNK + 1
+        end
+        show_again(new_offset,
+            { author_name = author_name, reorder = reorder })
+    end
+    -- book の自由順での位置で移動ダイアログを開く。
+    -- 名前順・更新順で表示中でも、編集対象は自由順。
+    local function open_move_dialog(book)
+        for i, candidate in ipairs(manual_ordered) do
+            if candidate == book then
+                self:showMoveDialog(book, i, total, function(to)
+                    do_move(i, to)
+                end)
+                return
+            end
         end
     end
-    table.sort(sorted, function(a, b)
-        if a._key ~= b._key then return a._key < b._key end
-        return a.book.path < b.book.path
-    end)
-    local total = #sorted
-    if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
-    local last = math.min(total, offset + LIST_CHUNK - 1)
+
     local items = {}
+    if total > 1 then
+        if reorder then
+            items[#items + 1] = {
+                text = "✓ 並び替えを終わる",
+                mandatory = "自由・タップで移動",
+                callback = function()
+                    defer(function()
+                        safe_call(function()
+                            show_again(offset,
+                                { author_name = author_name })
+                        end, "著書一覧の表示")
+                    end)
+                end,
+            }
+        else
+            -- 並び順切り替えボタン。タップで次の並び順へ循環する。
+            -- 手動順そのものは消えず、切り替え状態だけが保存される。
+            local next_mode = BookSearch.nextSortMode(sort_mode,
+                author_name ~= nil)
+            items[#items + 1] = {
+                text = string.format("並び順: %s ▸",
+                    BookSearch.SORT_LABELS[sort_mode]),
+                mandatory = string.format("次は%s",
+                    BookSearch.SORT_LABELS[next_mode]),
+                callback = function()
+                    defer(function()
+                        safe_call(function()
+                            if author_name then
+                                self:setSortMode(
+                                    BookSearch.authorOrderKey(author_name),
+                                    next_mode)
+                            else
+                                self:setSortMode(
+                                    BookSearch.SEARCH_SORT_KEY, next_mode)
+                            end
+                            show_again(1, opts)
+                        end, "並び順の切り替え")
+                    end)
+                end,
+            }
+            if author_name then
+                items[#items + 1] = {
+                    text = "⇅ 並び替える",
+                    mandatory = has_manual_order and "自由順を編集"
+                        or "自由順を作る",
+                    callback = function()
+                        defer(function()
+                            safe_call(function()
+                                -- 並び替えを始めたら表示は自由順にする
+                                self:setSortMode(
+                                    BookSearch.authorOrderKey(author_name),
+                                    "manual")
+                                show_again(offset,
+                                    { author_name = author_name,
+                                      reorder = true })
+                            end, "並び替えモードの表示")
+                        end)
+                    end,
+                }
+            end
+        end
+    end
     if offset > 1 then
         items[#items + 1] = {
             text = string.format("← 前の %d 冊", LIST_CHUNK),
             callback = function()
                 defer(function()
                     safe_call(function()
-                        self:showBookList(title, books, back_state,
-                            math.max(1, offset - LIST_CHUNK), true)
+                        show_again(math.max(1, offset - LIST_CHUNK))
                     end, "本一覧の表示")
                 end)
             end,
         }
     end
     for i = offset, last do
-        items[#items + 1] = self:bookItem(sorted[i].book)
+        local book = ordered[i]
+        items[#items + 1] = self:bookItem(book, {
+            position = (reorder or sort_mode == "manual") and i or nil,
+            total = total,
+            reorder = reorder,
+            on_move = author_name and function()
+                open_move_dialog(book)
+            end or nil,
+        })
     end
     if last < total then
         items[#items + 1] = {
@@ -1733,18 +2262,32 @@ function BookSearch:showBookList(title, books, back_state, offset, replace)
             callback = function()
                 defer(function()
                     safe_call(function()
-                        self:showBookList(title, books, back_state, last + 1, true)
+                        show_again(last + 1)
                     end, "本一覧の表示")
                 end)
             end,
         }
     end
     local list_title = string.format("%s（%d 冊）", title, total)
+    if reorder then
+        list_title = string.format("並び替え: %s（%d 冊）", title, total)
+    end
     if total > LIST_CHUNK then
         list_title = string.format("%s（%d〜%d / %d 冊）",
-            title, offset, last, total)
+            reorder and ("並び替え: " .. title) or title,
+            offset, last, total)
     end
-    self:showList(list_title, items, back_state, replace)
+    -- 通常表示でも長押しで移動ダイアログを出せるようにする
+    -- (名前順・更新順で表示中でも自由順を編集できる)
+    local on_hold = nil
+    if author_name and total > 1 and not reorder then
+        on_hold = function(item)
+            if type(item) ~= "table" or not item._book then return end
+            open_move_dialog(item._book)
+        end
+    end
+    self:showList(list_title, items, back_state, replace,
+        { on_hold = on_hold })
 end
 
 function BookSearch:showAuthors(offset, replace)
@@ -1791,7 +2334,8 @@ function BookSearch:showAuthors(offset, replace)
                     -- 上に重ねる。defer しないことで、タップ反転の
                     -- 描画と一覧表示が分かれず点滅しない見込み。
                     safe_call(function()
-                        self:showBookList(group.name, group.books, true)
+                        self:showBookList(group.name, group.books, true, 1, false,
+                            { author_name = group.name })
                     end, "著書一覧の表示")
                 end,
             }
