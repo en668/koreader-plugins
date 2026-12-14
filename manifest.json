@@ -1,0 +1,46 @@
+{
+  "manifest_version": 1,
+  "generated_at": "2026-12-14",
+  "plugins": [
+    {
+      "name": "unifysettings",
+      "fullname": "書籍設定を既定に一括で揃える",
+      "version": "1.0.0",
+      "zip_url": "unifysettings.koplugin.zip",
+      "sha256": "eaceeeb8f5d332cee267ed73bee391bf855e8ff56cf6c4a40b37cd428394fca3",
+      "notes": "初版。開いたことのある全書籍の書籍設定を既定値へ一括で揃える"
+    },
+    {
+      "name": "readestbulksync",
+      "fullname": "Readest進捗・履歴一括同期",
+      "version": "1.0.0",
+      "zip_url": "readestbulksync.koplugin.zip",
+      "sha256": "aab293ff6e33b21b7988ca7a3dd42a62ee087754dc7aca41a669faef9ac140ed",
+      "notes": "初版。全書籍の進捗・履歴一括同期、ライブラリ履歴取り込み、重複整理、題名＋著者で読書位置を守る機能"
+    },
+    {
+      "name": "fixepubdates",
+      "fullname": "EPUBの異常な日時を修正",
+      "version": "1.1.0",
+      "zip_url": "fixepubdates.koplugin.zip",
+      "sha256": "189c3be447414e8966f03992192f6e666ee16d6494db51b9e07b9b1786125bb0",
+      "notes": "正常な日時を記録し、異常時は記録日時で修正（記録なしのみ現在時刻）"
+    },
+    {
+      "name": "booksearch",
+      "fullname": "著者・題名で本を探す",
+      "version": "1.8.0",
+      "zip_url": "booksearch.koplugin.zip",
+      "sha256": "6ccb4976b608dfc864a28cd1f9143c427d93e7130bb45e555f6a7a4e10255b24",
+      "notes": "戻る遷移で全部閉じる問題と点滅を修正（下の一覧を先に表示してから上を閉じる）"
+    },
+    {
+      "name": "pluginupdater",
+      "fullname": "自作プラグインの更新",
+      "version": "1.2.0",
+      "zip_url": "pluginupdater.koplugin.zip",
+      "sha256": "65c526436a6c043d924fb4d71c0e476ba669bef41e41909ae176b664c36767fe",
+      "notes": "Google Drive API直接接続、DriveSyncローカルフォルダ、URLの3方式に対応"
+    }
+  ]
+}
