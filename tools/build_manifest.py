@@ -39,9 +39,23 @@ def read_version(meta_path):
 
 
 def build_zip(name, src_dir, zip_path):
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    # 決定的zip: 日時・属性を固定し、ソースが同じなら毎回同じsha256にする
+    # (GitHub Actionsで再生成しても、変わっていないプラグインは差分にならない)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for fname in ("main.lua", "_meta.lua"):
-            z.write(src_dir / fname, f"{name}.koplugin/{fname}")
+            info = zipfile.ZipInfo(f"{name}.koplugin/{fname}", date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            z.writestr(info, (src_dir / fname).read_bytes())
+
+
+def read_notes(name, old_entry):
+    # 更新メモは plugins/<名前>/notes.txt (テキスト) に書く。
+    # 無ければ旧manifestのnotesを引き継ぐ。
+    notes_path = ROOT / "plugins" / name / "notes.txt"
+    if notes_path.exists():
+        return notes_path.read_text(encoding="utf-8").strip()
+    return (old_entry or {}).get("notes", "")
 
 
 def zip_source_hashes(zip_path):
@@ -92,7 +106,7 @@ def main():
             "version": version,
             "zip_url": f"{name}.koplugin.zip",
             "sha256": sha,
-            "notes": (old_entry or {}).get("notes", ""),
+            "notes": read_notes(name, old_entry),
         })
         print(f"{name} v{version} sha256={sha[:12]}...")
 
