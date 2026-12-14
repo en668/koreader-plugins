@@ -37,10 +37,10 @@
     {
       "name": "localbackup",
       "fullname": "ローカルバックアップ",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "zip_url": "localbackup.koplugin.zip",
-      "sha256": "a22e40a1e97e14cdf3c3ee9c3a7e7e5d8ddd9ee4a03a401b18885a7b84a43d5e",
-      "notes": "Wi-Fi同期に読書履歴・読書統計の同期を追加（履歴は最終読書日時で統合、統計はページ単位イベントの和集合＋重複排除）"
+      "sha256": "d9c3bc9ab6ff4183bafc05286ed9a36ab6b5db3b2e60487e964c6a2745dec1ca",
+      "notes": "Wi-Fi同期の読書履歴で冊数が揃わない問題を修正（未開封・ファイルなし・開いている本も履歴に残し冊数を揃える）"
     },
     {
       "name": "pluginupdater",
