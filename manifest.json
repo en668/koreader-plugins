@@ -43,12 +43,20 @@
       "notes": "Wi-Fi同期の履歴で通常履歴と「削除済」履歴が重複する問題を修正（重複排除・掃除件数表示）"
     },
     {
+      "name": "dictselect",
+      "fullname": "辞書の選択範囲調整",
+      "version": "1.0.0",
+      "zip_url": "dictselect.koplugin.zip",
+      "sha256": "da04e1af138ab7f2f29c93ff19b347ec639cbe37ce13dbf2001eb618954b4345",
+      "notes": "初版。辞書ポップアップに左+1字/右+1字/左-1字/右-1字/単語全体のボタンを追加し、選択範囲を調整して引き直せる（EPUB等のリフロー文書のみ）"
+    },
+    {
       "name": "pluginupdater",
       "fullname": "自作プラグインの更新",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "zip_url": "pluginupdater.koplugin.zip",
-      "sha256": "cd5c46a9d2f399e496c665c5dc3467dfa79fbb489434bd62bb65405618ff8d88",
-      "notes": "更新対象にローカルバックアップ（localbackup）を追加し、対象を6件に拡大"
+      "sha256": "da6d13b33fa290c0320a63622e8e4ad0395a06a1111691601418046f0e48baa2",
+      "notes": "更新対象に辞書の選択範囲調整（dictselect）を追加し、対象を7件に拡大"
     }
   ]
 }
