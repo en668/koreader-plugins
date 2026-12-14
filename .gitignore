@@ -1,0 +1,15 @@
+# OS / エディタ
+.DS_Store
+Thumbs.db
+*~
+*.swp
+
+# ローカル作業ファイル
+__pycache__/
+*.pyc
+.venv/
+
+# 秘密情報（APIキー等はリポジトリに入れない）
+*.pem
+*.key
+.env
