@@ -5,23 +5,12 @@
 最新版へ更新する。対象は下の ALLOWLIST に固定されており、
 マニフェストにそれ以外のプラグインが載っていても無視する。
 
-更新元は3種類から選べる。未設定の場合は、GitHub公開リポジトリ
-  en668/koreader-plugins の manifest.json をURL方式で使うため、
-  URLを設定しなくてもそのまま更新を確認できる。保存済みの設定が
-  ある場合はそちらを優先し、設定画面から変更や既定へのリセットも
-  できる:
-  A. Google Drive (API): プラグイン自体がGoogle Drive APIへ
-     接続し、指定フォルダの manifest.json と各zipを取得する。
-     フォルダは「リンクを知っている全員」に共有し、ユーザーが
-     Google Cloudで取得したAPIキーで読む (公開フォルダの
-     一覧取得にAPIキーが使えることは公式ドキュメントにある)。
-     OAuthは、クライアントID/シークレットの埋め込み、同意画面、
-     トークン保存・更新が必要で重いため採用していない。
-  B. ローカルフォルダ: DriveSync等で端末へ同期したフォルダから
-     読む。ネットワーク不要で確実。
-  C. URL: GitHub等に置いた manifest.json のURLから取得する。
-     Google Driveの共有リンクも直接ダウンロードURLへ変換して
-     試みるが、非公式の仕様のため安定性は保証されない。
+更新元は manifest.json のURL方式のみ。未設定の場合は、GitHub公開
+リポジトリ en668/koreader-plugins の manifest.json を使うため、
+URLを設定しなくてもそのまま更新を確認できる。保存済みのURLが
+ある場合はそちらを優先し、設定画面から変更や既定へのリセットも
+できる。旧版のGoogle Drive／ローカルフォルダ方式の設定が残って
+いても使わず、起動時に削除する。
 
 仕組み:
   1. 設定した更新元からマニフェスト (manifest.json) を取得する。
@@ -66,10 +55,7 @@ zip展開はKOReader本体の ffi/archiver (libarchive、2025.08以降。
     ]
   }
 zip_url は相対指定でもよい (manifest.json とzipを同じ
-フォルダに置く運用を想定)。ローカルフォルダ方式では
-フォルダ内の相対パスとして解決する。Google Drive直接リンク
-方式では相対指定が使えないため、各zipの直接ダウンロードURLを
-zip_url に書く必要がある。
+フォルダに置く運用を想定)。
 
 注意: 更新元URLは信頼の起点になる。そこに置かれたzipは
 KOReaderの中でコードとして実行されるため、自分で管理する
@@ -164,10 +150,14 @@ for _, entry in ipairs(ALLOWLIST) do
 end
 
 local SETTING_MANIFEST_URL = "pluginupdater_manifest_url"
-local SETTING_SOURCE_TYPE = "pluginupdater_source_type" -- "drive" / "url" / "folder"
-local SETTING_SOURCE_FOLDER = "pluginupdater_source_folder"
-local SETTING_DRIVE_FOLDER_ID = "pluginupdater_drive_folder_id"
-local SETTING_DRIVE_API_KEY = "pluginupdater_drive_api_key"
+-- 旧版 (Google Drive／ローカルフォルダ方式) の設定キー。
+-- 現在は使わないため、起動時に削除する。
+local LEGACY_SETTING_KEYS = {
+    "pluginupdater_source_type",
+    "pluginupdater_source_folder",
+    "pluginupdater_drive_folder_id",
+    "pluginupdater_drive_api_key",
+}
 local SETTING_AUTO_CHECK = "pluginupdater_auto_check_on_startup"
 local SETTING_AUTO_CHECK_INTERVAL = "pluginupdater_auto_check_interval"
 local SETTING_LAST_AUTO_CHECK = "pluginupdater_last_auto_check"
@@ -190,9 +180,8 @@ local AUTO_CHECK_RETRY_SECONDS = 3600
 -- 自動確認は1回の起動で1度だけにするための共有状態。
 local auto_check_state = { scheduled = false, done = false }
 
--- 未設定時の既定の更新元。ユーザーが設定を保存している場合は
--- 保存済み設定を優先する。
-local DEFAULT_SOURCE_TYPE = "url"
+-- 未設定時の既定の更新元。ユーザーがURLを保存している場合は
+-- 保存済みURLを優先する。
 local DEFAULT_MANIFEST_URL =
     "https://raw.githubusercontent.com/en668/koreader-plugins/main/manifest.json"
 
@@ -378,41 +367,8 @@ local function resolve_url(base_url, url)
     return dir .. rest
 end
 
--- Google Driveの共有リンクを直接ダウンロードURLへ変換する。
--- Driveの直接ダウンロードはGoogle公式APIではなく、仕様変更で
--- 動かなくなる可能性がある。ウイルススキャン警告ページが
--- 返る場合に備え confirm=t を付ける (小さいファイルでは
--- 通常そのままダウンロードできる)。
--- 変換できなければ元のURLをそのまま返す。
-local function normalize_drive_url(url)
-    if type(url) ~= "string" then return url end
-    local id = url:match("^https://drive%.google%.com/file/d/([%w%-%_]+)")
-        or url:match("^https://drive%.google%.com/open%?id=([%w%-%_]+)")
-        or url:match("^https://drive%.google%.com/uc%?[^#]*[?&]id=([%w%-%_]+)")
-        or url:match("^https://drive%.usercontent%.google%.com/download%?[^#]*[?&]id=([%w%-%_]+)")
-    if not id then
-        -- uc?id=... のように id が先頭パラメータの場合
-        id = url:match("^https://drive%.google%.com/uc%?id=([%w%-%_]+)")
-            or url:match("^https://drive%.usercontent%.google%.com/download%?id=([%w%-%_]+)")
-    end
-    if not id then return url end
-    local resourcekey = url:match("[?&]resourcekey=([%w%-%_]+)")
-    local direct = "https://drive.usercontent.google.com/download?id="
-        .. id .. "&export=download&confirm=t"
-    if resourcekey then
-        direct = direct .. "&resourcekey=" .. resourcekey
-    end
-    return direct
-end
-
-local function is_drive_url(url)
-    return type(url) == "string"
-        and (url:match("^https://drive%.google%.com/") ~= nil
-            or url:match("^https://drive%.usercontent%.google%.com/") ~= nil)
-end
-
--- 取得した中身がHTMLページらしいか (Driveの警告/ログイン/
--- プレビューページを掴んだ場合の検出用)。
+-- 取得した中身がHTMLページらしいか (zipやマニフェストではなく
+-- Webページを掴んだ場合の検出用)。
 local function looks_like_html(data)
     if type(data) ~= "string" then return false end
     local head = data:sub(1, 512):lower()
@@ -420,121 +376,15 @@ local function looks_like_html(data)
         or head:match("^%s*<html") ~= nil
 end
 
--- ローカルフォルダ方式で、zip_url (相対パス) をフォルダ内の
--- 実パスへ解決する。絶対パス・親参照・URLは拒否する
--- (URLの場合は nil, "url" を返し、呼び出し側でダウンロードする)。
-local function resolve_local_path(base_folder, zip_url)
-    if type(base_folder) ~= "string" or base_folder == ""
-            or type(zip_url) ~= "string" or zip_url == "" then
-        return nil
-    end
-    if zip_url:match("^https?://") then
-        return nil, "url"
-    end
-    local rel = zip_url:gsub("\\", "/"):gsub("^%./", "")
-    if rel:sub(1, 1) == "/" or rel:match("^%a:") then
-        return nil
-    end
-    local parts = {}
-    for part in rel:gmatch("[^/]+") do
-        if part == ".." then
-            return nil
-        elseif part ~= "." then
-            parts[#parts + 1] = part
-        end
-    end
-    if #parts == 0 then return nil end
-    local base = base_folder:gsub("/+$", "")
-    return base .. "/" .. table.concat(parts, "/")
-end
-
-----------------------------------------------------------------------
--- Google Drive API (公開フォルダ + APIキー)
--- 公式仕様: files.list の q に "'<フォルダID>' in parents and
--- trashed = false" を指定すると公開フォルダの中身をAPIキーで
--- 一覧できる。ダウンロードは files.get に alt=media を付ける。
-----------------------------------------------------------------------
-
-local function url_encode(text)
-    return (tostring(text):gsub("([^%w%-%._~])", function(c)
-        return string.format("%%%02X", c:byte())
-    end))
-end
-
--- エラー表示等でAPIキーを漏らさないための伏せ字化。
-local function sanitize_url(url)
-    if type(url) ~= "string" then return tostring(url) end
-    return (url:gsub("([?&]key=)[^&]+", "%1***"))
-end
-
--- フォルダIDそのもの、またはフォルダURLからIDを取り出す。
-local function parse_drive_folder_id(input)
-    if type(input) ~= "string" then return nil end
-    local text = input:match("^%s*(.-)%s*$")
-    if not text or text == "" then return nil end
-    local id = text:match("/folders/([%w%-%_]+)")
-        or text:match("[?&]id=([%w%-%_]+)")
-    if id then return id end
-    if text:match("^[%w%-%_]+$") and #text >= 10 then
-        return text
-    end
-    return nil
-end
-
-local function build_drive_list_url(folder_id, api_key, page_token)
-    local q = "'" .. folder_id .. "' in parents and trashed = false"
-    local url = "https://www.googleapis.com/drive/v3/files"
-        .. "?q=" .. url_encode(q)
-        .. "&fields=" .. url_encode(
-            "nextPageToken,files(id,name,mimeType,modifiedTime,size)")
-        .. "&pageSize=100"
-        .. "&supportsAllDrives=true&includeItemsFromAllDrives=true"
-        .. "&key=" .. url_encode(api_key)
-    if page_token and page_token ~= "" then
-        url = url .. "&pageToken=" .. url_encode(page_token)
-    end
-    return url
-end
-
-local function build_drive_download_url(file_id, api_key)
-    return "https://www.googleapis.com/drive/v3/files/"
-        .. url_encode(file_id)
-        .. "?alt=media&supportsAllDrives=true&key="
-        .. url_encode(api_key)
-end
-
--- files.list のレスポンス (デコード済み) を名前 -> ファイル情報の
--- 表にする。同名が複数あれば更新日時が新しい方を採用する。
-local function index_drive_files(data)
-    if type(data) ~= "table" or type(data.files) ~= "table" then
-        return nil
-    end
-    local map = {}
-    for _, file in ipairs(data.files) do
-        if type(file) == "table"
-                and type(file.id) == "string" and file.id ~= ""
-                and type(file.name) == "string" and file.name ~= ""
-                and file.mimeType ~= "application/vnd.google-apps.folder" then
-            local existing = map[file.name]
-            if not existing
-                    or tostring(file.modifiedTime or "")
-                        > tostring(existing.modifiedTime or "") then
-                map[file.name] = file
-            end
-        end
-    end
-    return map
-end
-
--- Drive APIのエラーレスポンス (JSON文字列) から説明を取り出す。
-local function parse_drive_api_error(text)
-    if type(text) ~= "string" then return nil end
-    local message = text:match('"message"%s*:%s*"([^"]+)"')
-    local status = text:match('"status"%s*:%s*"([^"]+)"')
-    if message then
-        return status and (message .. " (" .. status .. ")") or message
-    end
-    return nil
+-- 旧版で保存されたGoogle DriveのURLかどうか。
+-- そのようなURLが更新元に残っていても使わず、既定URLへ戻す。
+local function is_legacy_drive_url(url)
+    return type(url) == "string"
+        and (url:match("^https://drive%.google%.com/") ~= nil
+            or url:match("^https://drive%.usercontent%.google%.com/")
+                ~= nil
+            or url:match("^https://www%.googleapis%.com/drive/")
+                ~= nil)
 end
 
 -- SHA-256 (純Lua実装)。KOReaderのLuaJITには bit ライブラリが
@@ -853,7 +703,7 @@ local function fetch_url(url, dest_path, opts)
     for _ = 1, 6 do
         local scheme = current:match("^(https?)://")
         if not scheme then
-            return nil, "URLの形式が正しくありません: " .. sanitize_url(current)
+            return nil, "URLの形式が正しくありません: " .. current
         end
         local client = scheme == "https" and mods.https or mods.http
         if not client then
@@ -899,7 +749,6 @@ local function fetch_url(url, dest_path, opts)
             if dest_path then return true end
             return table.concat(chunks)
         else
-            -- Drive API等のエラー本文 (JSON) があれば説明に含める
             local body
             if dest_path then
                 body = read_file(dest_path)
@@ -907,17 +756,16 @@ local function fetch_url(url, dest_path, opts)
             else
                 body = table.concat(chunks)
             end
-            local detail = parse_drive_api_error(body)
-            if not detail and body and body ~= ""
-                    and not looks_like_html(body) then
+            local detail
+            if body and body ~= "" and not looks_like_html(body) then
                 detail = body:sub(1, 300)
             end
             return nil, "取得に失敗しました (HTTP "
-                .. tostring(code) .. "): " .. sanitize_url(current)
+                .. tostring(code) .. "): " .. current
                 .. (detail and ("\n" .. detail) or "")
         end
     end
-    return nil, "リダイレクトが多すぎます: " .. sanitize_url(url)
+    return nil, "リダイレクトが多すぎます: " .. url
 end
 
 local function decode_json(text)
@@ -1040,8 +888,7 @@ local function validate_staged(staging_dir, entry)
 end
 
 -- 1件のプラグインを更新する。progress(label) で進捗を通知する。
--- source は { kind = "url", manifest_url = ... } か
--- { kind = "folder", folder = ... }。
+-- source は { kind = "url", manifest_url = ... }。
 -- 戻り値: true / nil, error_message
 function PluginUpdater:installUpdate(entry, source, progress)
     if type(source) == "string" then
@@ -1061,70 +908,18 @@ function PluginUpdater:installUpdate(entry, source, progress)
     local staging_dir = cache_dir .. "/staging-" .. entry.name
     local target_dir = plugins_dir .. "/" .. entry.name .. ".koplugin"
 
-    local local_zip, local_kind
-    if source.kind == "folder" then
-        local_zip, local_kind = resolve_local_path(source.folder, entry.zip_url)
-    end
-    if local_zip then
-        progress(entry.fullname .. " を更新元フォルダからコピー中…")
-        if not is_file(local_zip) then
-            return nil, "更新元フォルダにzipがありません:\n" .. local_zip
-                .. "\nDriveSyncの同期が終わっているか確認してください。"
-        end
+    local zip_url = resolve_url(source.manifest_url, entry.zip_url)
+    progress(entry.fullname .. " をダウンロード中…")
+    local fetched, fetch_err = fetch_url(zip_url, zip_path)
+    if not fetched then return nil, fetch_err end
+    local head = read_file(zip_path)
+    if head and looks_like_html(head) then
         os.remove(zip_path)
-        if not copy_tree(local_zip, zip_path) then
-            return nil, "zipをコピーできません: " .. local_zip
-        end
-    elseif source.kind == "folder" and local_kind ~= "url" then
-        return nil, "マニフェストの zip_url が不正です: "
-            .. tostring(entry.zip_url)
-    else
-        local zip_url
-        if source.kind == "drive" then
-            -- zip_url はフォルダ内のファイル名 (相対指定) を基本とし、
-            -- Drive共有リンクや通常URLが書かれていればそれを使う
-            if entry.zip_url:match("^https?://") then
-                zip_url = entry.zip_url
-            else
-                local file_name = entry.zip_url:gsub("\\", "/")
-                    :match("([^/]+)$") or entry.zip_url
-                local file = source.drive_files
-                    and source.drive_files[file_name]
-                if not file then
-                    return nil, "Google Driveのフォルダにzipが"
-                        .. "ありません: " .. file_name
-                        .. "\nmanifest.json と同じフォルダに"
-                        .. "置いてあるか確認してください。"
-                end
-                zip_url = build_drive_download_url(
-                    file.id, source.api_key)
-            end
-        elseif source.kind == "folder" then
-            zip_url = entry.zip_url
-        else
-            zip_url = resolve_url(source.manifest_url, entry.zip_url)
-        end
-        zip_url = normalize_drive_url(zip_url)
-        progress(entry.fullname .. " をダウンロード中…")
-        local fetched, fetch_err = fetch_url(zip_url, zip_path)
-        if not fetched then return nil, fetch_err end
-        -- Driveの警告/プレビューページ (HTML) を掴んでいないか確認
-        local head = read_file(zip_path)
-        if head and looks_like_html(head) then
-            os.remove(zip_path)
-            if is_drive_url(zip_url) then
-                return nil, "Google DriveからzipではなくWebページが"
-                    .. "返りました。共有設定が「リンクを知っている全員」"
-                    .. "になっているか確認してください。\n"
-                    .. "安定しない場合は、DriveSyncで同期した"
-                    .. "ローカルフォルダ方式をおすすめします。"
-            end
-            return nil, "zipではなくWebページが返りました: " .. sanitize_url(zip_url)
-        end
-        if not head or head:sub(1, 2) ~= "PK" then
-            os.remove(zip_path)
-            return nil, "ダウンロードしたファイルがzipではありません。"
-        end
+        return nil, "zipではなくWebページが返りました: " .. zip_url
+    end
+    if not head or head:sub(1, 2) ~= "PK" then
+        os.remove(zip_path)
+        return nil, "ダウンロードしたファイルがzipではありません。"
     end
 
     if entry.sha256 then
@@ -1301,7 +1096,10 @@ end
 
 function PluginUpdater:savedManifestUrl()
     local url = G_reader_settings:readSetting(SETTING_MANIFEST_URL)
-    if type(url) == "string" and url ~= "" then return url end
+    if type(url) == "string" and url ~= ""
+            and not is_legacy_drive_url(url) then
+        return url
+    end
     return nil
 end
 
@@ -1315,158 +1113,42 @@ end
 
 function PluginUpdater:resetSourceToDefault()
     G_reader_settings:saveSetting(SETTING_MANIFEST_URL, nil)
-    G_reader_settings:saveSetting(SETTING_SOURCE_TYPE, DEFAULT_SOURCE_TYPE)
 end
 
-function PluginUpdater:sourceFolder()
-    local folder = G_reader_settings:readSetting(SETTING_SOURCE_FOLDER)
-    if type(folder) == "string" and folder ~= "" then
-        return (folder:gsub("/+$", ""))
+-- 旧版のGoogle Drive／ローカルフォルダ方式の設定を削除する。
+-- 更新元URLにDriveのURLが残っている場合も消して既定へ戻す。
+function PluginUpdater:cleanupLegacySettings()
+    for _, key in ipairs(LEGACY_SETTING_KEYS) do
+        if G_reader_settings:readSetting(key) ~= nil then
+            G_reader_settings:saveSetting(key, nil)
+        end
     end
-    return nil
-end
-
-function PluginUpdater:driveFolderId()
-    local value = G_reader_settings:readSetting(SETTING_DRIVE_FOLDER_ID)
-    return parse_drive_folder_id(value)
-end
-
-function PluginUpdater:driveApiKey()
-    local key = G_reader_settings:readSetting(SETTING_DRIVE_API_KEY)
-    if type(key) == "string" and key ~= "" then return key end
-    return nil
-end
-
--- 更新元の種類。保存済みの種類を最優先し、種類が未保存でも
--- フォルダやDriveの設定だけが保存されていればそれを尊重する。
--- 何も保存されていない場合の既定はURL方式。
-function PluginUpdater:sourceType()
-    local kind = G_reader_settings:readSetting(SETTING_SOURCE_TYPE)
-    if kind == "drive" or kind == "folder" or kind == "url" then
-        return kind
+    local url = G_reader_settings:readSetting(SETTING_MANIFEST_URL)
+    if is_legacy_drive_url(url) then
+        G_reader_settings:saveSetting(SETTING_MANIFEST_URL, nil)
     end
-    if self:sourceFolder() and not self:savedManifestUrl() then
-        return "folder"
-    end
-    if self:driveFolderId() and self:driveApiKey()
-            and not self:savedManifestUrl() and not self:sourceFolder() then
-        return "drive"
-    end
-    return DEFAULT_SOURCE_TYPE
 end
 
-function PluginUpdater:setSourceType(kind)
-    G_reader_settings:saveSetting(SETTING_SOURCE_TYPE, kind)
-end
-
--- 現在の更新元。設定が足りなければ nil, error_message。
+-- 現在の更新元。manifest.json のURL方式のみ。
 function PluginUpdater:currentSource()
-    if self:sourceType() == "drive" then
-        local folder_id = self:driveFolderId()
-        local api_key = self:driveApiKey()
-        if not folder_id or not api_key then
-            return nil, "Google Driveの設定が未完了です。\n"
-                .. "「Driveフォルダ」と「Drive APIキー」を"
-                .. "設定してください。\n"
-                .. "フォルダは「リンクを知っている全員」に"
-                .. "共有しておく必要があります。"
-        end
-        return { kind = "drive", folder_id = folder_id,
-            api_key = api_key }
-    end
-    if self:sourceType() == "folder" then
-        local folder = self:sourceFolder()
-        if not folder then
-            return nil, "更新元フォルダが未設定です。\n"
-                .. "「更新元フォルダ」から、DriveSyncで同期した"
-                .. "フォルダを選んでください。"
-        end
-        return { kind = "folder", folder = folder }
-    end
-    local url = self:manifestUrl()
-    return { kind = "url", manifest_url = normalize_drive_url(url) }
+    return { kind = "url", manifest_url = self:manifestUrl() }
 end
 
 -- 更新元からマニフェスト本文を取得する。
 -- 戻り値: text / nil, error_message
 function PluginUpdater:fetchManifestText(source, progress, fetch_opts)
-    if source.kind == "drive" then
-        progress("Google Driveのフォルダを確認中…")
-        local files_map = {}
-        local page_token
-        for _ = 1, 10 do
-            local list_url = build_drive_list_url(
-                source.folder_id, source.api_key, page_token)
-            local text, fetch_err = fetch_url(list_url, nil, fetch_opts)
-            if not text then
-                return nil, "Google Driveの一覧取得に失敗しました。\n"
-                    .. tostring(fetch_err)
-                    .. "\nフォルダの共有設定（リンクを知っている全員）と、"
-                    .. "APIキー（Drive API有効化・制限）を確認してください。"
-            end
-            local data, decode_err = decode_json(text)
-            if not data then return nil, decode_err end
-            local page_map = index_drive_files(data)
-            if not page_map then
-                return nil, "Google Driveの応答形式が想定と違います。"
-            end
-            for name, file in pairs(page_map) do
-                local existing = files_map[name]
-                if not existing
-                        or tostring(file.modifiedTime or "")
-                            > tostring(existing.modifiedTime or "") then
-                    files_map[name] = file
-                end
-            end
-            page_token = data.nextPageToken
-            if not page_token or page_token == "" then break end
-        end
-        source.drive_files = files_map
-        local manifest_file = files_map["manifest.json"]
-        if not manifest_file then
-            return nil, "Google Driveのフォルダに manifest.json が"
-                .. "ありません。\nmanifest.json と各zipを"
-                .. "同じフォルダに置いてください。"
-        end
-        progress("Google Driveからマニフェストを取得中…")
-        local text, fetch_err = fetch_url(build_drive_download_url(
-            manifest_file.id, source.api_key), nil, fetch_opts)
-        if not text then
-            return nil, "マニフェストの取得に失敗しました。\n"
-                .. tostring(fetch_err)
-        end
-        return text
-    end
-    if source.kind == "folder" then
-        progress("更新元フォルダのマニフェストを読み込み中…")
-        local path = source.folder .. "/manifest.json"
-        local text = read_file(path)
-        if not text then
-            return nil, "マニフェストが見つかりません:\n" .. path
-                .. "\nGoogle Drive側に manifest.json と各zipを置き、"
-                .. "DriveSyncの同期が終わっているか確認してください。"
-        end
-        return text
-    end
     progress("マニフェストを取得中…")
     local text, fetch_err = fetch_url(source.manifest_url, nil, fetch_opts)
     if not text then return nil, fetch_err end
     if looks_like_html(text) then
-        if is_drive_url(source.manifest_url) then
-            return nil, "Google Driveからマニフェストではなく"
-                .. "Webページが返りました。共有設定が"
-                .. "「リンクを知っている全員」になっているか"
-                .. "確認してください。\n安定しない場合は、"
-                .. "DriveSyncで同期したローカルフォルダ方式を"
-                .. "おすすめします。"
-        end
         return nil, "マニフェストではなくWebページが返りました: "
-            .. sanitize_url(source.manifest_url)
+            .. source.manifest_url
     end
     return text
 end
 
 function PluginUpdater:init()
+    pcall(function() self:cleanupLegacySettings() end)
     if self.ui and self.ui.menu
             and type(self.ui.menu.registerToMainMenu) == "function" then
         local ok, err = pcall(self.ui.menu.registerToMainMenu,
@@ -1568,71 +1250,6 @@ function PluginUpdater:addToMainMenu(menu_items)
             },
             {
                 text_func = function()
-                    local labels = {
-                        drive = "Google Drive（API）",
-                        folder = "ローカルフォルダ（DriveSync）",
-                        url = "URL",
-                    }
-                    return "更新元の種類: "
-                        .. (labels[self:sourceType()] or "URL")
-                end,
-                sub_item_table = {
-                    {
-                        text = "Google Drive（APIで直接接続）",
-                        checked_func = function()
-                            return self:sourceType() == "drive"
-                        end,
-                        callback = function()
-                            self:setSourceType("drive")
-                            showInfo("更新元をGoogle Driveにしました。", 3)
-                        end,
-                    },
-                    {
-                        text = "ローカルフォルダ（Google Drive＋DriveSync）",
-                        checked_func = function()
-                            return self:sourceType() == "folder"
-                        end,
-                        callback = function()
-                            self:setSourceType("folder")
-                            showInfo("更新元をローカルフォルダにしました。", 3)
-                        end,
-                    },
-                    {
-                        text = "URL（GitHub等／Google Drive直接リンク）",
-                        checked_func = function()
-                            return self:sourceType() == "url"
-                        end,
-                        callback = function()
-                            self:setSourceType("url")
-                            showInfo("更新元をURLにしました。", 3)
-                        end,
-                    },
-                },
-            },
-            {
-                text_func = function()
-                    local id = self:driveFolderId()
-                    return "Driveフォルダ: "
-                        .. (id and "設定済み" or "（未設定）")
-                end,
-                callback = function() self:promptDriveFolder() end,
-            },
-            {
-                text_func = function()
-                    return "Drive APIキー: "
-                        .. (self:driveApiKey() and "設定済み" or "（未設定）")
-                end,
-                callback = function() self:promptDriveApiKey() end,
-            },
-            {
-                text_func = function()
-                    local folder = self:sourceFolder()
-                    return "更新元フォルダ: " .. (folder or "（未設定）")
-                end,
-                callback = function() self:promptSourceFolder() end,
-            },
-            {
-                text_func = function()
                     local url = self:manifestUrl()
                     if self:isDefaultManifestUrl() then
                         return "更新元URL: （既定）" .. url
@@ -1658,106 +1275,6 @@ function PluginUpdater:addToMainMenu(menu_items)
             },
         },
     }
-end
-
-function PluginUpdater:promptDriveFolder()
-    local essential = self:essentialErrorText()
-    if essential then showInfo(essential, 6) return end
-    local dialog
-    dialog = InputDialog:new{
-        title = "Google Driveフォルダ",
-        input = self:driveFolderId() or "",
-        input_hint = "フォルダURLまたはフォルダID",
-        description = "manifest.json と各zipを置いたDriveフォルダの"
-            .. "URL（またはID）を入力してください。フォルダは"
-            .. "「リンクを知っている全員」に共有しておく必要があります。",
-        buttons = {
-            {
-                {
-                    text = "キャンセル",
-                    id = "close",
-                    callback = function() UIManager:close(dialog) end,
-                },
-                {
-                    text = "保存",
-                    is_enter_default = true,
-                    callback = function()
-                        local input = dialog:getInputText()
-                        UIManager:close(dialog)
-                        local id = parse_drive_folder_id(input)
-                        if id then
-                            G_reader_settings:saveSetting(
-                                SETTING_DRIVE_FOLDER_ID, id)
-                            self:setSourceType("drive")
-                            showInfo("Driveフォルダを設定しました。", 3)
-                        else
-                            showInfo("フォルダIDを読み取れませんでした。\n"
-                                .. "Driveでフォルダを開いたときのURLか、"
-                                .. "共有リンクを貼ってください。", 6)
-                        end
-                    end,
-                },
-            },
-        },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
-end
-
-function PluginUpdater:promptDriveApiKey()
-    local essential = self:essentialErrorText()
-    if essential then showInfo(essential, 6) return end
-    local dialog
-    dialog = InputDialog:new{
-        title = "Google Drive APIキー",
-        input = "",
-        input_hint = self:driveApiKey()
-            and "設定済み（変更する場合のみ入力）"
-            or "AIza… で始まるAPIキー",
-        description = "Google CloudでDrive APIを有効化して作成した"
-            .. "APIキーを入力してください。キーはこの端末の設定に"
-            .. "だけ保存され、表示やエラー文には出しません。"
-            .. "キーの制限でDrive APIだけに絞ることをおすすめします。",
-        buttons = {
-            {
-                {
-                    text = "キャンセル",
-                    id = "close",
-                    callback = function() UIManager:close(dialog) end,
-                },
-                {
-                    text = "削除",
-                    callback = function()
-                        UIManager:close(dialog)
-                        G_reader_settings:saveSetting(
-                            SETTING_DRIVE_API_KEY, nil)
-                        showInfo("APIキーを削除しました。", 3)
-                    end,
-                },
-                {
-                    text = "保存",
-                    is_enter_default = true,
-                    callback = function()
-                        local input = dialog:getInputText()
-                        UIManager:close(dialog)
-                        if input then
-                            input = input:match("^%s*(.-)%s*$")
-                        end
-                        if input and input ~= "" then
-                            G_reader_settings:saveSetting(
-                                SETTING_DRIVE_API_KEY, input)
-                            self:setSourceType("drive")
-                            showInfo("APIキーを保存しました。", 3)
-                        else
-                            showInfo("変更しませんでした。", 3)
-                        end
-                    end,
-                },
-            },
-        },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
 end
 
 function PluginUpdater:promptManifestUrl()
@@ -1800,7 +1317,6 @@ function PluginUpdater:promptManifestUrl()
                         if url and url ~= "" then
                             G_reader_settings:saveSetting(
                                 SETTING_MANIFEST_URL, url)
-                            self:setSourceType("url")
                             showInfo("更新元URLを保存しました。", 3)
                         else
                             self:resetSourceToDefault()
@@ -1813,77 +1329,6 @@ function PluginUpdater:promptManifestUrl()
     }
     UIManager:show(dialog)
     dialog:onShowKeyboard()
-end
-
-function PluginUpdater:promptSourceFolder()
-    local essential = self:essentialErrorText()
-    if essential then showInfo(essential, 6) return end
-    local ok, PathChooser = pcall(require, "ui/widget/pathchooser")
-    if not ok or not PathChooser then
-        -- フォルダ選択が使えない環境ではパス入力で代替する
-        local dialog
-        dialog = InputDialog:new{
-            title = "更新元フォルダのパス",
-            input = self:sourceFolder() or "",
-            input_hint = "/sdcard/KOReaderPluginUpdates",
-            description = "DriveSyncで同期した、manifest.json と"
-                .. "各zipが入っているフォルダのパスを入力してください。",
-            buttons = {
-                {
-                    {
-                        text = "キャンセル",
-                        id = "close",
-                        callback = function() UIManager:close(dialog) end,
-                    },
-                    {
-                        text = "保存",
-                        is_enter_default = true,
-                        callback = function()
-                            local path = dialog:getInputText()
-                            UIManager:close(dialog)
-                            if path then
-                                path = path:match("^%s*(.-)%s*$")
-                            end
-                            if path and path ~= "" then
-                                self:saveSourceFolder(path)
-                            end
-                        end,
-                    },
-                },
-            },
-        }
-        UIManager:show(dialog)
-        dialog:onShowKeyboard()
-        return
-    end
-    local start = self:sourceFolder()
-        or G_reader_settings:readSetting("home_dir")
-    if not is_dir(start) then start = "/" end
-    local chooser = PathChooser:new{
-        title = "更新元フォルダを選ぶ",
-        select_directory = true,
-        select_file = false,
-        show_files = false,
-        path = start,
-        onConfirm = function(dir)
-            if type(dir) == "string" and dir ~= "" then
-                self:saveSourceFolder(dir)
-            end
-        end,
-    }
-    UIManager:show(chooser)
-end
-
-function PluginUpdater:saveSourceFolder(dir)
-    dir = dir:gsub("/+$", "")
-    if dir == "" then dir = "/" end
-    G_reader_settings:saveSetting(SETTING_SOURCE_FOLDER, dir)
-    self:setSourceType("folder")
-    local has_manifest = is_file(dir .. "/manifest.json")
-    showInfo("更新元フォルダを設定しました。\n" .. dir
-        .. (has_manifest and "\nmanifest.json が見つかりました。"
-            or "\nmanifest.json がまだありません。"
-                .. "DriveSyncの同期を確認してください。"), 5)
 end
 
 function PluginUpdater:showInstalledVersions()
@@ -2313,19 +1758,10 @@ PluginUpdater._test = {
     resolve_url = resolve_url,
     sha256_hex = sha256_hex,
     safe_entry_relpath = safe_entry_relpath,
-    normalize_drive_url = normalize_drive_url,
-    is_drive_url = is_drive_url,
     looks_like_html = looks_like_html,
-    resolve_local_path = resolve_local_path,
-    url_encode = url_encode,
-    sanitize_url = sanitize_url,
-    parse_drive_folder_id = parse_drive_folder_id,
-    build_drive_list_url = build_drive_list_url,
-    build_drive_download_url = build_drive_download_url,
-    index_drive_files = index_drive_files,
-    parse_drive_api_error = parse_drive_api_error,
+    is_legacy_drive_url = is_legacy_drive_url,
+    legacy_setting_keys = LEGACY_SETTING_KEYS,
     allowlist = ALLOWLIST,
-    default_source_type = DEFAULT_SOURCE_TYPE,
     default_manifest_url = DEFAULT_MANIFEST_URL,
     should_auto_check = should_auto_check,
     auto_check_retry_timestamp = auto_check_retry_timestamp,
