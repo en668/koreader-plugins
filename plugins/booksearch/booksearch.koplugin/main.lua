@@ -135,6 +135,18 @@ local function defer(fn)
     fn()
 end
 
+-- Androidの描画スレッド (hwuiTask) が、ダイアログを閉じた直後の
+-- 全画面Menu生成・表示と重なって落ちることがあるため、画面の
+-- 破棄と生成が重なる遷移では少し間を空ける。scheduleIn が
+-- 無い環境では次の描画タイミングへ回す。
+local function defer_after(seconds, fn)
+    if UIManager.scheduleIn then
+        local ok = pcall(UIManager.scheduleIn, UIManager, seconds, fn)
+        if ok then return end
+    end
+    defer(fn)
+end
+
 -- 入口は上部メニューの🔎 (検索) タブの一番上に置く。
 -- KOReader公式のメニュー順序テーブルでは、ファイルブラウザ
 -- (ui/elements/filemanager_menu_order) と読書画面
@@ -358,7 +370,9 @@ function BookSearch:init()
                             text = "同作者の著書一覧",
                             callback = function()
                                 self:closeFileDialog()
-                                defer(function()
+                                -- 長押しダイアログの破棄・再描画が
+                                -- 終わってから全画面一覧を表示する。
+                                defer_after(0.35, function()
                                     safe_call(function()
                                         self:showSameAuthorBooks(file,
                                             book_props)
@@ -2548,7 +2562,18 @@ function BookSearch:_popEntry(entry)
         self:_syncMenuRef()
         return
     end
-    -- 1. 下の一覧を先に表示する (古いMenuのページ位置を引き継ぐ)
+    -- 下の一覧Menuは重ね表示の間も残っている。通常はそれを
+    -- そのまま再利用し、上の一覧だけを閉じる。新しいMenuを作って
+    -- 古いMenuを2枚閉じる遷移は、Android描画スレッドの
+    -- ネイティブクラッシュを避けるため行わない。
+    if prev.menu and not prev.closed then
+        table.remove(stack) -- entry を外す
+        self:_closeEntryMenu(entry)
+        self:_syncMenuRef()
+        pcall(function() UIManager:setDirty(prev.menu, "ui") end)
+        return
+    end
+    -- 下のMenuが無い場合だけ作り直す。
     local prev_page = prev.menu and prev.menu.page or nil
     local new_menu = self:_showEntryMenu(prev)
     if prev_page and prev_page > 1 and new_menu.updateItems then
@@ -2981,16 +3006,17 @@ function BookSearch:showAuthors(offset, replace, opts)
                 text = truncate_middle(group.name, 48),
                 mandatory = string.format("%d 冊", #group.books),
                 callback = function()
-                    -- レイヤー方式: タップ処理の中で著書一覧Menuを
-                    -- 上に重ねる。defer しないことで、タップ反転の
-                    -- 描画と一覧表示が分かれず点滅しない見込み。
-                    safe_call(function()
-                        -- 履歴順用に、著書一覧を開いた著者と日時を
-                        -- 記録する (失敗しても表示は続ける)。
-                        self:recordAuthorOpened(group.name)
-                        self:showBookList(group.name, group.books, true, 1, false,
-                            { author_name = group.name })
-                    end, "著書一覧の表示")
+                    -- タップ反転の再描画が終わってから著書一覧を
+                    -- 重ねる。タップ処理の中で全画面Menuを生成すると
+                    -- Android描画スレッドと重なって落ちることがある。
+                    defer_after(0.2, function()
+                        safe_call(function()
+                            self:recordAuthorOpened(group.name)
+                            self:showBookList(group.name, group.books,
+                                true, 1, false,
+                                { author_name = group.name })
+                        end, "著書一覧の表示")
+                    end)
                 end,
             }
         end
@@ -3016,21 +3042,34 @@ end
 -- 長押しダイアログを閉じる。表示元 (ファイルブラウザ / 履歴 /
 -- コレクション) ごとに保持場所が違うため、候補をすべて試す。
 function BookSearch:closeFileDialog()
-    local candidates = {}
+    local owners = {}
     if self.ui then
-        if self.ui.file_chooser then
-            candidates[#candidates + 1] = self.ui.file_chooser.file_dialog
-        end
-        if self.ui.history then
-            candidates[#candidates + 1] = self.ui.history.file_dialog
-        end
-        if self.ui.collections then
-            candidates[#candidates + 1] = self.ui.collections.file_dialog
-        end
+        if self.ui.file_chooser then owners[#owners + 1] = self.ui.file_chooser end
+        if self.ui.history then owners[#owners + 1] = self.ui.history end
+        if self.ui.collections then owners[#owners + 1] = self.ui.collections end
     end
-    for _, dialog in ipairs(candidates) do
-        if dialog then
-            pcall(function() UIManager:close(dialog) end)
+    -- 候補をすべて閉じると、既に閉じた古いダイアログ参照まで
+    -- UIManager:close してしまう。実際に表示中 (_window_stack内)
+    -- のものだけを1回閉じ、参照も消して再利用しない。
+    local window_stack = UIManager._window_stack
+    local closed = {}
+    for _, owner in ipairs(owners) do
+        local dialog = owner.file_dialog
+        if dialog and not closed[dialog] then
+            local is_shown = type(window_stack) ~= "table"
+            if type(window_stack) == "table" then
+                for _, shown in ipairs(window_stack) do
+                    if shown == dialog or shown.widget == dialog then
+                        is_shown = true
+                        break
+                    end
+                end
+            end
+            if is_shown then
+                closed[dialog] = true
+                pcall(function() UIManager:close(dialog) end)
+            end
+            owner.file_dialog = nil
         end
     end
 end
@@ -3105,7 +3144,9 @@ function BookSearch:showSameAuthorBooks(file, book_props)
                     or stem_of(file), 200),
                 authors = authors_text,
             }
+            local had_list = #self:_menuStack() > 0
             self:closeList()
+            local function open_list()
             if #names == 1 then
                 self:openAuthorBookList(index, names[1], fallback_book)
                 return
@@ -3116,14 +3157,24 @@ function BookSearch:showSameAuthorBooks(file, book_props)
                 items[#items + 1] = {
                     text = truncate_middle(name, 48),
                     callback = function()
-                        safe_call(function()
-                            self:openAuthorBookList(index, name,
-                                fallback_book)
-                        end, "著書一覧の表示")
+                        defer_after(0.2, function()
+                            safe_call(function()
+                                self:openAuthorBookList(index, name,
+                                    fallback_book)
+                            end, "著書一覧の表示")
+                        end)
                     end,
                 }
             end
             self:showList("著者を選んでください", items)
+            end
+            if had_list then
+                defer_after(0.2, function()
+                    safe_call(open_list, "同作者の著書一覧の表示")
+                end)
+            else
+                open_list()
+            end
         end, "同作者の著書一覧の表示")
     end)
 end
