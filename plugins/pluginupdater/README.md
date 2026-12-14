@@ -1,6 +1,6 @@
 # 自作プラグインの更新（pluginupdater.koplugin）
 
-**現在バージョン: v1.3.0**
+**現在バージョン: v1.4.0**
 
 ここで作った自作KOReaderプラグインだけを対象に、更新を確認して
 最新版へ更新するプラグインです。対象はプラグイン内に固定されており、
@@ -13,6 +13,7 @@
 - EPUBの異常な日時を修正（fixepubdates）
 - 著者・題名で本を探す（booksearch）
 - ローカルバックアップ（localbackup）
+- 辞書の選択範囲調整（dictselect）
 - 自作プラグインの更新（pluginupdater、自身の更新も可能）
 
 ## 更新元の種類
@@ -190,7 +191,7 @@ Google Driveの共有リンクをURLとして設定することもできます�
 }
 ```
 
-- `name`: 対象プラグイン名（上記6件以外は無視されます）
+- `name`: 対象プラグイン名（上記7件以外は無視されます）
 - `version`: 最新バージョン。`_meta.lua` の `version` と一致させること
 - `zip_url`: zipのファイル名（方法A・B）またはURL（方法C）
 - `sha256`: zipのSHA-256（任意だが強く推奨。照合に失敗すると更新中止）
@@ -212,7 +213,8 @@ zipの中身は `<name>.koplugin/main.lua` と
 | fixepubdates | 1.1.0 |
 | booksearch | 1.12.0 |
 | localbackup | 1.2.0 |
-| pluginupdater | 1.3.0 |
+| dictselect | 1.0.0 |
+| pluginupdater | 1.4.0 |
 
 ## 注意点
 
@@ -239,6 +241,8 @@ zipの中身は `<name>.koplugin/main.lua` と
 バージョンはセマンティックバージョニング（`x.y.z`）で付けます。
 機能追加は y、修正は z、互換性のない大きな変更は x を上げます。
 
+- **v1.4.0**（2026-12-14）: 更新対象に辞書の選択範囲調整
+  （dictselect）を追加し、対象を7件に拡大。
 - **v1.3.0**（2026-12-14）: 更新対象にローカルバックアップ
   （localbackup）を追加し、対象を6件に拡大。
 - **v1.2.1**（2026-12-14）: 更新元URLの既定値をGitHub公開リポジトリ
