@@ -7,7 +7,7 @@
       "fullname": "書籍設定を既定に一括で揃える",
       "version": "1.0.0",
       "zip_url": "unifysettings.koplugin.zip",
-      "sha256": "eaceeeb8f5d332cee267ed73bee391bf855e8ff56cf6c4a40b37cd428394fca3",
+      "sha256": "43799592353f8e9ae1cc313e385edfbc4e26a029391d8538eb31bc4c011598aa",
       "notes": "初版。開いたことのある全書籍の書籍設定を既定値へ一括で揃える"
     },
     {
@@ -15,7 +15,7 @@
       "fullname": "Readest進捗・履歴一括同期",
       "version": "1.0.0",
       "zip_url": "readestbulksync.koplugin.zip",
-      "sha256": "aab293ff6e33b21b7988ca7a3dd42a62ee087754dc7aca41a669faef9ac140ed",
+      "sha256": "206c0bd127ab374842683eca872add0daadfe33298f2df55b9a9d53b4d831b9c",
       "notes": "初版。全書籍の進捗・履歴一括同期、ライブラリ履歴取り込み、重複整理、題名＋著者で読書位置を守る機能"
     },
     {
@@ -23,7 +23,7 @@
       "fullname": "EPUBの異常な日時を修正",
       "version": "1.1.0",
       "zip_url": "fixepubdates.koplugin.zip",
-      "sha256": "189c3be447414e8966f03992192f6e666ee16d6494db51b9e07b9b1786125bb0",
+      "sha256": "ef4810017e7df5f7323f58c2ce92b6e788c153f83aa1653cf965ddf96b01d22d",
       "notes": "正常な日時を記録し、異常時は記録日時で修正（記録なしのみ現在時刻）"
     },
     {
@@ -31,7 +31,7 @@
       "fullname": "著者・題名で本を探す",
       "version": "1.13.0",
       "zip_url": "booksearch.koplugin.zip",
-      "sha256": "a723ca71cea687ac231e2224649d24e0486180879b778c104aac0abe6cc64b9d",
+      "sha256": "f7aee114db352608ede36f198322ab6684625414a58628c963d445a6e099d572",
       "notes": "読了後に自由順の次の作品を開く設定を追加（確認して開く／自動で開く、既定オフ。自由順の著書一覧から開いた場合のみ）"
     },
     {
@@ -39,7 +39,7 @@
       "fullname": "ローカルバックアップ",
       "version": "1.4.0",
       "zip_url": "localbackup.koplugin.zip",
-      "sha256": "1a6b20ebbf4eab438da54c08c9474d6bbaaf3968292af25602c900ca81fa5576",
+      "sha256": "1a31f5e2cd3bc0ec1341e0c6ff2524ed3a1c03a879c964fb7b8b8db4b58a8004",
       "notes": "1日1回の自動バックアップを追加（既定オン、失敗時は無表示）。保持数は手動と自動を合算し、超えた分は古いものから自動削除"
     },
     {
@@ -47,7 +47,7 @@
       "fullname": "辞書の選択範囲調整",
       "version": "1.1.0",
       "zip_url": "dictselect.koplugin.zip",
-      "sha256": "ac32aa0ecf9136114d825be3ad5363793b13822959a99611a45395d24bddd89f",
+      "sha256": "789d7f10f9802a3c990de8ab4fe1d711d8c2d0fbf78d10242c54c0678e9104cc",
       "notes": "「単語全体」の日本語判定を漢字だけ／カタカナだけの連続に変更（ひらがなでは広がらない）"
     },
     {
@@ -55,7 +55,7 @@
       "fullname": "自作プラグインの更新",
       "version": "1.6.0",
       "zip_url": "pluginupdater.koplugin.zip",
-      "sha256": "c1038023dbfe20f557b9850fe65238689efa661e4a9d9116df609cd752ce3f54",
+      "sha256": "d64b62bb4fc0a4a2ab6ad20be9aef9578fa145d4c7b1ba1e504f1753fc424edb",
       "notes": "Google Drive／ローカルフォルダ方式を廃止し、更新元をmanifest URL方式（既定GitHub）のみに整理。旧設定は起動時に削除"
     }
   ]
