@@ -265,6 +265,50 @@ pcall(hook_menu_sorter)
 function BookSearch:init()
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
+    -- ファイルブラウザで本を長押ししたときのメニューに
+    -- 「同作者の著書一覧」を追加する (v1.14.0)。
+    -- 公式API FileManager:addFileDialogButtons(row_id, row_func) を使う。
+    -- row_func(file, is_file, book_props) がボタン行を返すと、
+    -- ファイルブラウザ・履歴・コレクション・ファイル検索の
+    -- 長押しダイアログ末尾へ追加される (公式filemanager.lua)。
+    -- 読書画面 (ReaderUI) にはこのAPIが無いので何もしない。
+    if self.ui and type(self.ui.addFileDialogButtons) == "function" then
+        local ok, err = pcall(function()
+            -- 同じrow_idは再登録できないため、先に外して
+            -- 最新のインスタンスを捕捉したrow_funcへ差し替える。
+            if type(self.ui.removeFileDialogButtons) == "function" then
+                pcall(self.ui.removeFileDialogButtons, self.ui,
+                    "booksearch_same_author")
+            end
+            self.ui:addFileDialogButtons("booksearch_same_author",
+                function(file, is_file, book_props)
+                    if not is_file or type(file) ~= "string" then
+                        return nil
+                    end
+                    local ok_book, is_book = pcall(function()
+                        return self:isBookFile(file)
+                    end)
+                    if not ok_book or not is_book then return nil end
+                    return {
+                        {
+                            text = "同作者の著書一覧",
+                            callback = function()
+                                self:closeFileDialog()
+                                defer(function()
+                                    safe_call(function()
+                                        self:showSameAuthorBooks(file,
+                                            book_props)
+                                    end, "同作者の著書一覧の表示")
+                                end)
+                            end,
+                        },
+                    }
+                end)
+        end)
+        if not ok then
+            logger.warn("BookSearch: addFileDialogButtons failed", err)
+        end
+    end
     if self.ui and self.ui.menu
             and type(self.ui.menu.registerToMainMenu) == "function" then
         local ok, err = pcall(self.ui.menu.registerToMainMenu,
@@ -2805,6 +2849,121 @@ function BookSearch:showAuthors(offset, replace)
         end
         self:showList(list_title, items, nil, replace)
     end, "著者一覧の表示")
+end
+
+-- 長押しダイアログを閉じる。表示元 (ファイルブラウザ / 履歴 /
+-- コレクション) ごとに保持場所が違うため、候補をすべて試す。
+function BookSearch:closeFileDialog()
+    local candidates = {}
+    if self.ui then
+        if self.ui.file_chooser then
+            candidates[#candidates + 1] = self.ui.file_chooser.file_dialog
+        end
+        if self.ui.history then
+            candidates[#candidates + 1] = self.ui.history.file_dialog
+        end
+        if self.ui.collections then
+            candidates[#candidates + 1] = self.ui.collections.file_dialog
+        end
+    end
+    for _, dialog in ipairs(candidates) do
+        if dialog then
+            pcall(function() UIManager:close(dialog) end)
+        end
+    end
+end
+
+-- 索引からパス一致する本を探す (実パス表記の違いも吸収)。
+function BookSearch:findInIndex(index, file)
+    if type(index) ~= "table" or type(index.books) ~= "table" then
+        return nil
+    end
+    local target = canonical(file)
+    for _, book in ipairs(index.books) do
+        if book.path == file or canonical(book.path) == target then
+            return book
+        end
+    end
+    return nil
+end
+
+-- 1人の著者の著書一覧を開く (既存の著書一覧画面をそのまま使う)。
+-- 索引にその著者が居なければ、長押しした本だけの一覧を出す。
+function BookSearch:openAuthorBookList(index, author_name, fallback_book)
+    local groups = BookSearch.groupByAuthor(index and index.books)
+    local key = BookSearch.normalize(author_name)
+    for _, group in ipairs(groups) do
+        if BookSearch.normalize(group.name) == key then
+            self:recordAuthorOpened(group.name)
+            self:showBookList(group.name, group.books, true, 1, false,
+                { author_name = group.name })
+            return true
+        end
+    end
+    if fallback_book then
+        self:recordAuthorOpened(author_name)
+        self:showBookList(author_name, { fallback_book }, true, 1, false,
+            { author_name = author_name })
+        return true
+    end
+    return false
+end
+
+-- ファイルブラウザで長押しした本の、同作者の著書一覧を開く。
+-- 著者は 長押しダイアログのbook_props → 索引 → メタデータ取得
+-- の順で決める。共著の場合は著者を選ぶ一覧を先に出す。
+function BookSearch:showSameAuthorBooks(file, book_props)
+    if not essential_ok() then return end
+    self:withIndex(function()
+        safe_call(function()
+            local index = self:loadIndex()
+            local indexed_book = self:findInIndex(index, file)
+            local authors_text
+            if type(book_props) == "table"
+                    and type(book_props.authors) == "string"
+                    and book_props.authors ~= "" then
+                authors_text = book_props.authors
+            elseif indexed_book and indexed_book.authors ~= "" then
+                authors_text = indexed_book.authors
+            else
+                local _title, fetched = self:fetchMetadata(file)
+                authors_text = fetched
+            end
+            local names = BookSearch.splitAuthors(authors_text)
+            if #names == 0 then
+                showInfo("この本の著者が分かりませんでした。\\n"
+                    .. "メタデータに著者が無い本では使えません。\\n"
+                    .. "索引を再スキャンすると直る場合があります。", 6)
+                return
+            end
+            local fallback_book = indexed_book or {
+                path = file,
+                title = sanitize_text(
+                    (type(book_props) == "table" and book_props.title)
+                    or stem_of(file), 200),
+                authors = authors_text,
+            }
+            self:closeList()
+            if #names == 1 then
+                self:openAuthorBookList(index, names[1], fallback_book)
+                return
+            end
+            -- 共著: どの著者の一覧か選んでもらう
+            local items = {}
+            for _, name in ipairs(names) do
+                items[#items + 1] = {
+                    text = truncate_middle(name, 48),
+                    callback = function()
+                        safe_call(function()
+                            self:openAuthorBookList(index, name,
+                                fallback_book)
+                        end, "著書一覧の表示")
+                    end,
+                }
+            end
+            self:showList("著者を選んでください", items)
+        end, "同作者の著書一覧の表示")
+    end)
 end
 
 local SEARCH_LABELS = {
