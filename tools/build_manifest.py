@@ -21,6 +21,7 @@ PLUGINS = [
     ("readestbulksync", "Readest進捗・履歴一括同期"),
     ("fixepubdates", "EPUBの異常な日時を修正"),
     ("booksearch", "著者・題名で本を探す"),
+    ("localbackup", "ローカルバックアップ"),
     ("pluginupdater", "自作プラグインの更新"),
 ]
 
