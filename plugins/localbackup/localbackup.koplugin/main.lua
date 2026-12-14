@@ -4,8 +4,8 @@
 KOReaderの設定・ユーザープラグイン・フォント・読書履歴/統計・
 書籍設定・スタイル調整・検索プラグイン設定などを、端末内の
 フォルダへzip形式でバックアップし、復元もできる自作プラグイン。
-あわせて、同一Wi-Fi内のKOReader端末同士で読書位置と
-検索プラグインの著者一覧・著書一覧設定だけを双方向同期する
+あわせて、同一Wi-Fi内のKOReader端末同士で読書位置・読書履歴・
+読書統計と、検索プラグインの著者一覧・著書一覧設定を双方向同期する
 Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
 文字の大きさ・余白などの表示設定と書籍ファイル自体は同期しない。
 
@@ -39,6 +39,11 @@ Wi-Fi同期:
     解決失敗し受付もIPv4で待ち受けないため、IPv4専用を使う。
   - 認証はペアリングコード (両端末で同じ数字を設定)。通信は
     暗号化されないため、自宅などの信頼できるWi-Fiでのみ使うこと。
+  - 読書履歴は本ごとに最終読書日時の新しい方を採用し、並びは
+    最終読書日時順にする。読書統計はページ単位イベント
+    (statistics.sqlite3 の page_stat_data) を和集合で統合し、
+    同じ本・同じページ・同じ開始時刻のイベントは重複排除する
+    (duration は大きい方)。統計DBが無い端末では統計だけ飛ばす。
   - 競合解決: 読書位置は進んでいる方、著者履歴は新しい方、
     手動順・並び順モードは著者ごとに統合し競合時は
     booksearch_order.lua の更新日時が新しい端末側を採用する。
@@ -1424,7 +1429,7 @@ end
 
 ----------------------------------------------------------------------
 -- Wi-Fi同期 (旧 lansync.koplugin を統合)
--- 同期するのは読書位置と著者一覧・著書一覧設定だけ。
+-- 同期するのは読書位置・読書履歴・読書統計と著者一覧・著書一覧設定。
 -- 表示設定と書籍ファイルは同期しない。
 ----------------------------------------------------------------------
 
@@ -1516,6 +1521,114 @@ local function merge_positions(local_list, remote_list)
         elseif side == "remote" then stats.remote_only = stats.remote_only + 1
         else stats.both = stats.both + 1 end
     end
+    return merged, stats
+end
+
+
+-- 読書履歴エントリの妥当性 (識別キーと最終読書日時があること)
+local function valid_history(entry)
+    if type(entry) ~= "table" then return false end
+    if not position_key(entry) then return false end
+    local t = tonumber(entry.time)
+    return t ~= nil and t > 0
+end
+
+-- 履歴リスト同士を統合する。本ごとに新しい方を採用し、
+-- 最終読書日時の新しい順に並べる。戻り値: 統合リスト, 統計
+local function merge_history(local_list, remote_list)
+    local by_key = {}
+    local stats = { local_only = 0, remote_only = 0, both = 0, invalid = 0 }
+    local function add(entry, side)
+        if not valid_history(entry) then
+            stats.invalid = stats.invalid + 1
+            return
+        end
+        local key = position_key(entry)
+        local cur = by_key[key]
+        if cur then
+            if (tonumber(entry.time) or 0) > (tonumber(cur.entry.time) or 0) then
+                cur.entry = entry
+            end
+            if cur.side ~= side then cur.side = "both" end
+        else
+            by_key[key] = { entry = entry, side = side }
+        end
+    end
+    for _, e in ipairs(local_list or {}) do add(e, "local") end
+    for _, e in ipairs(remote_list or {}) do add(e, "remote") end
+    local merged = {}
+    for _, v in pairs(by_key) do
+        merged[#merged + 1] = v.entry
+        if v.side == "local" then stats.local_only = stats.local_only + 1
+        elseif v.side == "remote" then stats.remote_only = stats.remote_only + 1
+        else stats.both = stats.both + 1 end
+    end
+    table.sort(merged, function(a, b)
+        return (tonumber(a.time) or 0) > (tonumber(b.time) or 0)
+    end)
+    return merged, stats
+end
+
+-- 読書統計の本キー (hash優先、次に題名＋著者)
+local function stat_book_key(book)
+    if type(book) ~= "table" then return nil end
+    if type(book.hash) == "string" and book.hash ~= "" then
+        return "hash:" .. book.hash
+    end
+    local title = normalize(book.title)
+    if title ~= "" then
+        return "ta:" .. title .. "\n" .. normalize(book.authors)
+    end
+    return nil
+end
+
+local function valid_stat_event(ev)
+    if type(ev) ~= "table" then return false end
+    if not stat_book_key(ev) then return false end
+    local page = tonumber(ev.page)
+    local start = tonumber(ev.start_time)
+    local dur = tonumber(ev.duration)
+    return page ~= nil and page >= 0 and start ~= nil and start > 0
+        and dur ~= nil and dur >= 0
+end
+
+-- 統計イベント同士を統合する。同じ本・同じページ・同じ開始時刻は
+-- 同一イベントとして重複排除し、duration は大きい方を残す。
+-- 戻り値: 統合リスト, 統計
+local function merge_stats(local_list, remote_list)
+    local by_key = {}
+    local stats = { local_only = 0, remote_only = 0, both = 0, invalid = 0 }
+    local function add(ev, side)
+        if not valid_stat_event(ev) then
+            stats.invalid = stats.invalid + 1
+            return
+        end
+        local key = stat_book_key(ev) .. "\n"
+            .. tostring(math.floor(tonumber(ev.page))) .. "\n"
+            .. tostring(math.floor(tonumber(ev.start_time)))
+        local cur = by_key[key]
+        if cur then
+            if (tonumber(ev.duration) or 0)
+                    > (tonumber(cur.entry.duration) or 0) then
+                cur.entry = ev
+            end
+            if cur.side ~= side then cur.side = "both" end
+        else
+            by_key[key] = { entry = ev, side = side }
+        end
+    end
+    for _, e in ipairs(local_list or {}) do add(e, "local") end
+    for _, e in ipairs(remote_list or {}) do add(e, "remote") end
+    local merged = {}
+    for _, v in pairs(by_key) do
+        merged[#merged + 1] = v.entry
+        if v.side == "local" then stats.local_only = stats.local_only + 1
+        elseif v.side == "remote" then stats.remote_only = stats.remote_only + 1
+        else stats.both = stats.both + 1 end
+    end
+    table.sort(merged, function(a, b)
+        return (tonumber(a.start_time) or 0) < (tonumber(b.start_time) or 0)
+    end)
     return merged, stats
 end
 
@@ -1940,8 +2053,8 @@ end
 
 -- 統合済み位置をローカルへ適用する。
 -- 戻り値: 適用数, 対象外(端末に無い/開いている本)数
-function LocalBackup:applyPositions(merged)
-    local local_entries = self:collectPositions()
+function LocalBackup:applyPositions(merged, local_entries)
+    local_entries = local_entries or self:collectPositions()
     -- ローカル本の索引: hash / 題名+著者(一意) / ファイル名(一意)
     local by_hash, by_ta, by_file = {}, {}, {}
     local function index(map, key, entry)
@@ -2010,10 +2123,318 @@ function LocalBackup:applyPositions(merged)
     return applied, skipped
 end
 
+
+-- ローカル本の索引を作る (hash / 題名+著者一意 / ファイル名一意)
+local function local_book_index(local_entries)
+    local by_hash, by_ta, by_file = {}, {}, {}
+    local function index(map, key, entry)
+        if key == "" then return end
+        if map[key] == nil then map[key] = entry
+        else map[key] = false end
+    end
+    for _, entry in ipairs(local_entries or {}) do
+        if entry.hash then by_hash[entry.hash] = entry end
+        index(by_ta, normalize(entry.title) .. "\n"
+            .. normalize(entry.authors), entry)
+        index(by_file, normalize(entry.filename), entry)
+    end
+    return by_hash, by_ta, by_file
+end
+
+local function find_local_book(entry, by_hash, by_ta, by_file)
+    if entry.hash and by_hash[entry.hash] then
+        return by_hash[entry.hash]
+    end
+    local cand = by_ta[normalize(entry.title) .. "\n"
+        .. normalize(entry.authors)]
+    if cand then return cand end
+    cand = by_file[normalize(entry.filename)]
+    if cand then return cand end
+    return nil
+end
+
+-- 読書履歴 (最近開いた本) を収集する
+function LocalBackup:collectHistory(local_entries)
+    local by_path = {}
+    for _, entry in ipairs(local_entries or {}) do
+        if entry._local_path then by_path[entry._local_path] = entry end
+    end
+    local entries = {}
+    local ok_hist, ReadHistory = pcall(require, "readhistory")
+    if not ok_hist or not ReadHistory
+            or type(ReadHistory.hist) ~= "table" then
+        return entries
+    end
+    for _, item in ipairs(ReadHistory.hist) do
+        if type(item) == "table" and type(item.file) == "string"
+                and type(item.time) == "number" and item.time > 0 then
+            local known = by_path[item.file]
+            if not known and is_file(item.file) then
+                known = self:positionEntry(item.file, nil)
+            end
+            entries[#entries + 1] = {
+                hash = known and known.hash or nil,
+                title = known and known.title or filename_of(item.file),
+                authors = known and known.authors or "",
+                filename = filename_of(item.file),
+                time = math.floor(item.time),
+            }
+        end
+    end
+    return entries
+end
+
+-- 統合済み履歴をローカルへ適用する。
+-- 戻り値: 適用数, 対象外(端末に無い/開いている本)数
+function LocalBackup:applyHistory(merged, local_entries)
+    local ok_hist, ReadHistory = pcall(require, "readhistory")
+    if not ok_hist or not ReadHistory
+            or type(ReadHistory.addItem) ~= "function"
+            or type(ReadHistory.hist) ~= "table" then
+        return 0, #(merged or {})
+    end
+    local by_hash, by_ta, by_file = local_book_index(
+        local_entries or self:collectPositions())
+    local existing_time = {}
+    for _, item in ipairs(ReadHistory.hist) do
+        if type(item) == "table" and type(item.file) == "string" then
+            existing_time[item.file] = tonumber(item.time) or 0
+        end
+    end
+    local current = self.ui and self.ui.document
+        and self.ui.document.file
+    local applied, skipped = 0, 0
+    -- 古い順に addItem すると、最後に追加した新しいものが先頭に来る
+    for i = #(merged or {}), 1, -1 do
+        local entry = merged[i]
+        local local_entry = find_local_book(entry, by_hash, by_ta, by_file)
+        if not local_entry or not local_entry._local_path then
+            skipped = skipped + 1
+        elseif current and local_entry._local_path == current then
+            skipped = skipped + 1
+        elseif (tonumber(entry.time) or 0)
+                > (existing_time[local_entry._local_path] or 0) then
+            local ok = pcall(function()
+                return ReadHistory:addItem(local_entry._local_path,
+                    math.floor(tonumber(entry.time)), true)
+            end)
+            if ok then
+                applied = applied + 1
+                existing_time[local_entry._local_path] = entry.time
+            else
+                skipped = skipped + 1
+            end
+        end
+    end
+    if applied > 0 then
+        if ReadHistory._reduce then pcall(function() ReadHistory:_reduce() end) end
+        if ReadHistory._flush then pcall(function() ReadHistory:_flush() end) end
+    end
+    return applied, skipped
+end
+
+local STATS_MAX_EVENTS = 60000
+
+function LocalBackup:statisticsDbPath()
+    local dir = self:settingsDir()
+    return dir and (dir .. "/statistics.sqlite3") or nil
+end
+
+local function open_statistics_db(path)
+    if not path or not is_file(path) then return nil, "統計DBがありません" end
+    local ok, SQ3 = pcall(require, "lua-ljsqlite3/init")
+    if not ok or not SQ3 or type(SQ3.open) ~= "function" then
+        return nil, "lua-ljsqlite3 が使えません"
+    end
+    local ok_conn, conn = pcall(SQ3.open, path)
+    if not ok_conn or not conn then
+        return nil, "統計DBを開けません: " .. tostring(conn)
+    end
+    pcall(function() conn:exec("PRAGMA busy_timeout=3000;") end)
+    return conn
+end
+
+-- 読書統計イベントを収集する。戻り値: {books, events, truncated} or nil, err
+function LocalBackup:collectStats()
+    local conn, err = open_statistics_db(self:statisticsDbPath())
+    if not conn then return nil, err end
+    local ok, result = pcall(function()
+        local books = {}
+        local brows = conn:exec([[
+            SELECT id, title, authors, last_open, pages, series, language, md5
+            FROM book;]])
+        local book_by_id = {}
+        if type(brows) == "table" and type(brows.id) == "table" then
+            for i = 1, #brows.id do
+                local book = {
+                    hash = type(brows.md5[i]) == "string"
+                        and brows.md5[i] ~= "" and brows.md5[i] or nil,
+                    title = type(brows.title[i]) == "string"
+                        and brows.title[i] or "",
+                    authors = type(brows.authors[i]) == "string"
+                        and brows.authors[i] or "",
+                    last_open = tonumber(brows.last_open[i]) or 0,
+                    pages = tonumber(brows.pages[i]) or 0,
+                    series = type(brows.series[i]) == "string"
+                        and brows.series[i] or nil,
+                    language = type(brows.language[i]) == "string"
+                        and brows.language[i] or nil,
+                }
+                if stat_book_key(book) then
+                    books[#books + 1] = book
+                    book_by_id[tonumber(brows.id[i])] = book
+                end
+            end
+        end
+        local erows = conn:exec(string.format([[
+            SELECT id_book, page, start_time, duration, total_pages
+            FROM page_stat_data ORDER BY start_time DESC LIMIT %d;]],
+            STATS_MAX_EVENTS + 1))
+        local events, truncated = {}, false
+        if type(erows) == "table" and type(erows.id_book) == "table" then
+            if #erows.id_book > STATS_MAX_EVENTS then truncated = true end
+            for i = 1, math.min(#erows.id_book, STATS_MAX_EVENTS) do
+                local book = book_by_id[tonumber(erows.id_book[i])]
+                if book then
+                    events[#events + 1] = {
+                        hash = book.hash, title = book.title,
+                        authors = book.authors,
+                        page = tonumber(erows.page[i]) or 0,
+                        start_time = tonumber(erows.start_time[i]) or 0,
+                        duration = tonumber(erows.duration[i]) or 0,
+                        total_pages = tonumber(erows.total_pages[i]) or 0,
+                    }
+                end
+            end
+        end
+        return { books = books, events = events, truncated = truncated }
+    end)
+    pcall(function() conn:close() end)
+    if not ok then return nil, tostring(result) end
+    return result
+end
+
+-- 統合済み統計をローカルDBへ適用する。
+-- 戻り値: 追加イベント数, 既存(重複)数, ok, err
+function LocalBackup:applyStats(merged_events, merged_books)
+    if not merged_events or #merged_events == 0 then
+        return 0, 0, true, nil
+    end
+    local conn, err = open_statistics_db(self:statisticsDbPath())
+    if not conn then return 0, 0, false, err end
+    -- 開いている本は統計プラグインが保持中のため対象外にする
+    local current = self.ui and self.ui.document
+        and self.ui.document.file
+    local current_key = nil
+    if current then
+        local entry = self:positionEntry(current, nil)
+        if entry then current_key = stat_book_key(entry) end
+    end
+    local inserted, existing = 0, 0
+    local ok, apply_err = pcall(function()
+        conn:exec("BEGIN TRANSACTION;")
+        local book_id_by_key = {}
+        local brows = conn:exec(
+            "SELECT id, title, authors, md5 FROM book;")
+        if type(brows) == "table" and type(brows.id) == "table" then
+            for i = 1, #brows.id do
+                local key = stat_book_key({
+                    hash = type(brows.md5[i]) == "string"
+                        and brows.md5[i] ~= "" and brows.md5[i] or nil,
+                    title = brows.title[i], authors = brows.authors[i],
+                })
+                if key and not book_id_by_key[key] then
+                    book_id_by_key[key] = tonumber(brows.id[i])
+                end
+            end
+        end
+        local book_meta = {}
+        for _, book in ipairs(merged_books or {}) do
+            local key = stat_book_key(book)
+            if key then book_meta[key] = book end
+        end
+        local insert_book = conn:prepare([[
+            INSERT INTO book (title, authors, notes, last_open, highlights,
+                pages, series, language, md5, total_read_time,
+                total_read_pages) VALUES (?, ?, 0, ?, 0, ?, ?, ?, ?, 0, 0);]])
+        local insert_event = conn:prepare([[
+            INSERT OR IGNORE INTO page_stat_data
+                (id_book, page, start_time, duration, total_pages)
+            VALUES (?, ?, ?, ?, ?);]])
+        local update_event = conn:prepare([[
+            UPDATE page_stat_data SET duration = MAX(duration, ?)
+            WHERE id_book = ? AND page = ? AND start_time = ?;]])
+        local touched = {}
+        for _, ev in ipairs(merged_events) do
+            local key = stat_book_key(ev)
+            if key and key ~= current_key then
+                local id_book = book_id_by_key[key]
+                if not id_book then
+                    local meta = book_meta[key] or ev
+                    insert_book:reset():bind(
+                        meta.title or ev.title or "",
+                        meta.authors or ev.authors or "",
+                        math.floor(tonumber(meta.last_open) or 0),
+                        math.floor(tonumber(meta.pages) or 0),
+                        meta.series, meta.language, meta.hash or ev.hash):step()
+                    id_book = tonumber(conn:rowexec(
+                        "SELECT last_insert_rowid();"))
+                    book_id_by_key[key] = id_book
+                end
+                if id_book then
+                    touched[id_book] = true
+                    insert_event:reset():bind(id_book,
+                        math.floor(tonumber(ev.page) or 0),
+                        math.floor(tonumber(ev.start_time) or 0),
+                        math.floor(tonumber(ev.duration) or 0),
+                        math.floor(tonumber(ev.total_pages) or 0)):step()
+                    local changes = tonumber(conn:rowexec(
+                        "SELECT changes();")) or 0
+                    if changes > 0 then
+                        inserted = inserted + 1
+                    else
+                        existing = existing + 1
+                        update_event:reset():bind(
+                            math.floor(tonumber(ev.duration) or 0),
+                            id_book,
+                            math.floor(tonumber(ev.page) or 0),
+                            math.floor(tonumber(ev.start_time) or 0)):step()
+                    end
+                end
+            end
+        end
+        insert_book:close()
+        insert_event:close()
+        update_event:close()
+        -- 合計と最終読書日時を再計算する
+        for id_book in pairs(touched) do
+            local stmt = conn:prepare([[
+                UPDATE book SET
+                    total_read_time = (SELECT COALESCE(SUM(duration), 0)
+                        FROM page_stat_data WHERE id_book = ?),
+                    total_read_pages = (SELECT COUNT(*)
+                        FROM page_stat_data WHERE id_book = ?),
+                    last_open = MAX(COALESCE(last_open, 0),
+                        (SELECT COALESCE(MAX(start_time), 0)
+                         FROM page_stat_data WHERE id_book = ?))
+                WHERE id = ?;]])
+            stmt:reset():bind(id_book, id_book, id_book, id_book):step()
+            stmt:close()
+        end
+        conn:exec("COMMIT;")
+    end)
+    if not ok then
+        pcall(function() conn:exec("ROLLBACK;") end)
+    end
+    pcall(function() conn:close() end)
+    return inserted, existing, ok, ok and nil or tostring(apply_err)
+end
+
 -- 送信ペイロードを作る (_local_path は除く)
-function LocalBackup:buildPayload()
+function LocalBackup:buildPayload(local_entries)
+    local_entries = local_entries or self:collectPositions()
     local positions = {}
-    for _, entry in ipairs(self:collectPositions()) do
+    for _, entry in ipairs(local_entries) do
         local copy = {}
         for k, v in pairs(entry) do
             if k ~= "_local_path" then copy[k] = v end
@@ -2021,8 +2442,11 @@ function LocalBackup:buildPayload()
         positions[#positions + 1] = copy
     end
     local booksearch, mtime = self:readBooksearch()
+    local stats_data = self:collectStats()
     return {
         positions = positions,
+        history = self:collectHistory(local_entries),
+        stats = stats_data,
         booksearch = booksearch_to_wire(booksearch),
         booksearch_mtime = mtime,
     }
@@ -2030,17 +2454,58 @@ end
 
 -- 相手ペイロードと統合してローカルへ適用し、統合結果を返す
 function LocalBackup:mergeAndApply(remote_payload)
-    local local_payload = self:buildPayload()
+    remote_payload = type(remote_payload) == "table" and remote_payload or {}
+    local local_entries = self:collectPositions()
+    local local_payload = self:buildPayload(local_entries)
     local merged_positions, pos_stats = merge_positions(
         local_payload.positions, remote_payload.positions)
     local local_bs, local_mtime = self:readBooksearch()
     local merged_bs, bs_stats = merge_booksearch(
         local_bs, booksearch_from_wire(remote_payload.booksearch),
         local_mtime, remote_payload.booksearch_mtime)
-    local applied, skipped = self:applyPositions(merged_positions)
+    local applied, skipped = self:applyPositions(
+        merged_positions, local_entries)
+    local merged_history, hist_stats = merge_history(
+        local_payload.history, remote_payload.history)
+    local hist_applied, hist_skipped = self:applyHistory(
+        merged_history, local_entries)
+    local local_stats = type(local_payload.stats) == "table"
+        and local_payload.stats or {}
+    local remote_stats = type(remote_payload.stats) == "table"
+        and remote_payload.stats or {}
+    local merged_events, stats_stats = merge_stats(
+        local_stats.events, remote_stats.events)
+    local merged_books, seen_book = {}, {}
+    for _, side in ipairs({ local_stats, remote_stats }) do
+        for _, book in ipairs(side.books or {}) do
+            local key = stat_book_key(book)
+            if key and not seen_book[key] then
+                seen_book[key] = book
+                merged_books[#merged_books + 1] = book
+            elseif key and (tonumber(book.last_open) or 0)
+                    > (tonumber(seen_book[key].last_open) or 0) then
+                for i, b in ipairs(merged_books) do
+                    if stat_book_key(b) == key then
+                        merged_books[i] = book
+                        break
+                    end
+                end
+                seen_book[key] = book
+            end
+        end
+    end
+    local stats_inserted, stats_existing, stats_ok, stats_err =
+        self:applyStats(merged_events, merged_books)
     local bs_ok, bs_err = self:writeBooksearch(merged_bs)
     return {
         positions = merged_positions,
+        history = merged_history,
+        stats = {
+            books = merged_books,
+            events = merged_events,
+            truncated = local_stats.truncated
+                or remote_stats.truncated or false,
+        },
         booksearch = booksearch_to_wire(merged_bs),
         booksearch_mtime = os.time(),
     }, {
@@ -2048,6 +2513,18 @@ function LocalBackup:mergeAndApply(remote_payload)
         positions_applied = applied,
         positions_skipped = skipped,
         pos_stats = pos_stats,
+        history_total = #merged_history,
+        history_applied = hist_applied,
+        history_skipped = hist_skipped,
+        hist_stats = hist_stats,
+        stats_total = #merged_events,
+        stats_inserted = stats_inserted,
+        stats_existing = stats_existing,
+        stats_stats = stats_stats,
+        stats_ok = stats_ok,
+        stats_err = stats_err,
+        stats_truncated = local_stats.truncated
+            or remote_stats.truncated or false,
         bs_stats = bs_stats,
         booksearch_ok = bs_ok,
         booksearch_err = bs_err,
@@ -2596,13 +3073,28 @@ function LocalBackup:showSyncResult(peer_name, stats)
             stats.positions_skipped),
         string.format("著者・著書一覧設定: 著者%d件を統合",
             stats.bs_stats and stats.bs_stats.authors or 0),
+        string.format("読書履歴: 全%d冊（この端末へ適用 %d冊、"
+            .. "対象外 %d冊）",
+            stats.history_total or 0, stats.history_applied or 0,
+            stats.history_skipped or 0),
+        string.format("読書統計: 全%d件（追加 %d件、重複 %d件）",
+            stats.stats_total or 0, stats.stats_inserted or 0,
+            stats.stats_existing or 0),
     }
+    if stats.stats_ok == false then
+        lines[#lines + 1] = "読書統計は同期できませんでした: "
+            .. tostring(stats.stats_err)
+    end
+    if stats.stats_truncated then
+        lines[#lines + 1] = "読書統計が多いため、"
+            .. "新しい分だけ同期しました。"
+    end
     if not stats.booksearch_ok then
         lines[#lines + 1] = "設定の保存に失敗: "
             .. tostring(stats.booksearch_err)
     end
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "著者一覧の表示へ反映するには、"
+    lines[#lines + 1] = "履歴・統計・著者一覧の表示へ反映するには、"
         .. "KOReaderの再起動が必要な場合があります。"
     showInfo(table.concat(lines, "\n"), 10)
 end
@@ -3233,7 +3725,7 @@ function LocalBackup:showSyncStatus()
         lines[#lines + 1] = "受付中: いいえ"
     end
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "同期するもの: 読書位置、著者一覧・著書一覧の設定"
+    lines[#lines + 1] = "同期するもの: 読書位置、読書履歴、読書統計、著者一覧・著書一覧の設定"
     lines[#lines + 1] = "同期しないもの: 文字の大きさ・余白などの表示設定、本のファイル"
     showInfo(table.concat(lines, "\n"), 12)
 end
@@ -3439,6 +3931,9 @@ LocalBackup._test = {
         valid_position = valid_position,
         pick_position = pick_position,
         merge_positions = merge_positions,
+        merge_history = merge_history,
+        merge_stats = merge_stats,
+        stat_book_key = stat_book_key,
         merge_booksearch = merge_booksearch,
         booksearch_to_wire = booksearch_to_wire,
         booksearch_from_wire = booksearch_from_wire,
