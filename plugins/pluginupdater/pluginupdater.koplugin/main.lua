@@ -146,6 +146,7 @@ local ALLOWLIST = {
     { name = "fixepubdates", fullname = "EPUBの異常な日時を修正" },
     { name = "booksearch", fullname = "著者・題名で本を探す" },
     { name = "localbackup", fullname = "ローカルバックアップ" },
+    { name = "dictselect", fullname = "辞書の選択範囲調整" },
     { name = "pluginupdater", fullname = "自作プラグインの更新" },
 }
 local ALLOW_BY_NAME = {}
