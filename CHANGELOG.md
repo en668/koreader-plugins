@@ -5,6 +5,9 @@
 
 ## 2026-12-14
 
+- pluginupdater v1.2.1: 更新元URLの既定値をGitHub公開リポジトリ
+  `en668/koreader-plugins` に設定。未設定でも更新確認ができ、
+  保存済み設定は優先。設定画面から変更と既定へのリセットが可能。
 - pluginupdater v1.2.0: Google Drive API直接接続（APIキー方式）、
   DriveSyncローカルフォルダ、URL（GitHub等）の3方式に対応。
   更新元はGitHub公開リポジトリを採用。

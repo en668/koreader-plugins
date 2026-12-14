@@ -11,7 +11,7 @@ KOReader用の自作プラグイン集です。更新プラグイン（pluginupd
 | Readest進捗・履歴一括同期 | `readestbulksync.koplugin` | v1.0.0 | 全書籍の進捗・履歴一括同期、ライブラリ取り込み、重複整理、読書位置保護 |
 | EPUBの異常な日時を修正 | `fixepubdates.koplugin` | v1.1.0 | 正常な日時を記録し、異常時は記録日時で修正 |
 | 著者・題名で本を探す | `booksearch.koplugin` | v1.8.0 | 著者一覧、題名・著者名検索。入口は🔎タブの一番上 |
-| 自作プラグインの更新 | `pluginupdater.koplugin` | v1.2.0 | このリポジトリから自作プラグインを更新する |
+| 自作プラグインの更新 | `pluginupdater.koplugin` | v1.2.1 | このリポジトリから自作プラグインを更新する（URL設定不要） |
 
 各プラグインの詳しい説明と変更履歴は `plugins/<名前>/README.md` を見てください。
 全体の変更履歴は [CHANGELOG.md](CHANGELOG.md) にまとめています。
@@ -29,20 +29,15 @@ KOReader用の自作プラグイン集です。更新プラグイン（pluginupd
 2. KOReaderを完全に終了して再起動します。
 3. 更新も自動で受け取りたい場合は、`pluginupdater.koplugin` も入れてください。
 
-## 更新プラグインの設定方法（GitHub）
+## 更新プラグインの使い方（GitHub）
+
+更新元URLの既定値は、このリポジトリの `manifest.json` の raw URL
+`https://raw.githubusercontent.com/en668/koreader-plugins/main/manifest.json`
+です。URLを設定しなくても使えます。保存済みの設定がある場合は
+そちらが優先され、メニューの「更新元を既定に戻す」で既定へ戻せます。
 
 1. KOReaderで ツール →「自作プラグインの更新」を開きます。
-2. 「更新元の種類」→「URL（GitHub等／Google Drive直接リンク）」を選びます。
-3. 「更新元URL」に、このリポジトリの `manifest.json` の raw URL を設定します。
-
-   ```
-   https://raw.githubusercontent.com/<ユーザー名>/<リポジトリ名>/main/manifest.json
-   ```
-
-   例: リポジトリ名が `koreader-plugins` なら
-   `https://raw.githubusercontent.com/<ユーザー名>/koreader-plugins/main/manifest.json`
-
-4. 「更新を確認する」を押すと、現在版と最新版の一覧が出ます。
+2. 「更新を確認する」を押すと、現在版と最新版の一覧が出ます。
    更新がある項目をタップするか、「すべて更新する」を選んでください。
    更新後はKOReaderの再起動を案内します。
 
