@@ -12,9 +12,12 @@ gettextの翻訳テーブル (gettext.translation / gettext.context) へ
   - プラグイン読み込み時と、言語切り替え (changeLang) 後に再適用する。
   - ツールメニューからオン/オフできる (切り替え後は再起動で反映)。
 
+  - 並び順の選択肢のようにモジュール読み込み時に文字列化される文言は、
+    既に確定したラベル (BookList.collates) も日本語へ差し替える。
+
 制限:
-  - プラグイン読み込み前に既に文字列化された文言 (モジュール読み込み時に
-    確定する一部メニュー等) には効かないことがある。
+  - 上記以外でプラグイン読み込み前に既に文字列化された文言には
+    効かないことがある。
   - 収録はよく目にする画面 (ファイルブラウザ、コレクション、
     ブックマーク/ハイライト、辞書、ステータスバー、表示設定等) を優先。
     言語名の一覧や他プラグインの文言、長い説明文は含まない。
@@ -663,6 +666,30 @@ local TRANSLATIONS = {
     ["style"] = "スタイル",
     ["style, color"] = "スタイル、色",
     ["text"] = "テキスト",
+    ["Authors"] = "著者",
+    ["Bypass the WAIT_FOR ioctls"] = "WAIT_FOR ioctlを迂回",
+    ["Last: %1"] = "最後に開いた書籍: %1",
+    ["Open last document"] = "最後に開いた書籍を開く",
+    ["Open next file in last book folder"] = "前回の本のフォルダーで次のファイルを開く",
+    ["Open previous document"] = "最後に開いた書籍を開く",
+    ["Open previous file in last book folder"] = "前回の本のフォルダーで前のファイルを開く",
+    ["Previous: %1"] = "最後に開いた書籍: %1",
+    ["Reverse sorting"] = "逆順に並び替え",
+    ["Series"] = "シリーズ",
+    ["Show filename in Open last/previous menu items"] = "「最後に開いた書籍を開く」メニューの項目にファイル名を表示",
+    ["Sort by"] = "並び順",
+    ["Sort by: %1"] = "並び順: %1",
+    ["Start with: %1"] = "起動時の画面: %1",
+    ["Title"] = "題名",
+    ["Would you like to open the last document: %1?"] = "最後に開いた書籍を開きますか？\n%1",
+    ["Would you like to open the previous document: %1?"] = "最後に開いた書籍を開きますか？\n%1",
+    ["date modified"] = "更新日",
+    ["favorites"] = "お気に入り",
+    ["file browser"] = "ファイルブラウザー",
+    ["folder shortcuts"] = "フォルダーのショートカット",
+    ["history"] = "履歴",
+    ["size"] = "サイズ",
+    ["type"] = "種類",
 }
 
 -- 複数形のある文言 (ngettext用。日本語は単複同形なので [0] に入れる)
@@ -818,6 +845,61 @@ local function is_japanese()
         or lang:sub(1, 3) == "ja-")
 end
 
+
+-- 並び順の選択肢は BookList モジュールの読み込み時に文字列化されるため、
+-- 翻訳テーブルへ足すだけでは英語のまま残る。確定済みのラベルも差し替える。
+-- 本体に正しい訳がある場合はそれを優先し、英語のままの場合と、
+-- 本体の誤訳 (fuzzy) が入っている場合だけこちらの訳を使う。
+local COLLATE_LABELS = {
+    strcoll = { msgid = "name", ja = "名前", bad = { ["名前を変更"] = true } },
+    natural = { msgid = "name (natural sorting)", ja = "名前（自然順）",
+        bad = { ["ファイル名(文字列順)で並び替え"] = true } },
+    access = { msgid = "last read date", ja = "最後に読んだ日" },
+    date = { msgid = "date modified", ja = "更新日" },
+    size = { msgid = "size", ja = "サイズ" },
+    type = { msgid = "type", ja = "種類" },
+    percent_unopened_first = { msgid = "percent - unopened first",
+        ja = "進捗率 - 未読を先に" },
+    percent_unopened_last = { msgid = "percent - unopened last",
+        ja = "進捗率 - 未読を後に" },
+    percent_natural = { msgid = "percent \u{2013} unopened \u{2013} finished last",
+        ja = "進捗率 \u{2013} 未読 \u{2013} 読了を後に" },
+    title = { msgid = "Title", ja = "題名" },
+    authors = { msgid = "Authors", ja = "著者", bad = { ["作者"] = true } },
+    series = { msgid = "Series", ja = "シリーズ" },
+    keywords = { msgid = "Keywords", ja = "キーワード",
+        bad = { ["キーワード:"] = true } },
+    rating = { msgid = "rating", ja = "評価", bad = { ["評価: %1"] = true } },
+}
+
+local function patch_collate_labels()
+    if not is_enabled() or not is_japanese() then return 0 end
+    local ok, BookList = pcall(require, "ui/widget/booklist")
+    if not ok or type(BookList) ~= "table" or type(BookList.collates) ~= "table" then
+        return 0
+    end
+    local patched = 0
+    for id, label in pairs(COLLATE_LABELS) do
+        local collate = BookList.collates[id]
+        if type(collate) == "table" and type(collate.text) == "string" then
+            local current = collate.text
+            local body = type(gettext.translation) == "table"
+                and gettext.translation[label.msgid] or nil
+            if type(body) ~= "string" or body == "" or (label.bad and label.bad[body]) then
+                body = nil
+            end
+            local desired = body or label.ja
+            if current == label.msgid or (label.bad and label.bad[current]) then
+                if current ~= desired then
+                    collate.text = desired
+                    patched = patched + 1
+                end
+            end
+        end
+    end
+    return patched
+end
+
 -- 翻訳テーブルへ不足分を追加する。既存の訳は上書きしない。
 local function apply_translations()
     if not is_enabled() or not is_japanese() then return 0 end
@@ -848,6 +930,8 @@ local function apply_translations()
             end
         end
     end
+    local ok, patched = pcall(patch_collate_labels)
+    if ok and type(patched) == "number" then added = added + patched end
     return added
 end
 
@@ -915,6 +999,11 @@ end
 function JaTranslation:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
+        -- 既に構築済みのメニュー (並び順・起動時の画面など) があれば、
+        -- 次に開くときに翻訳済みの文言で作り直させる
+        if self.ui.menu.tab_item_table and self.ui.menu.teardownMenu then
+            pcall(function() self.ui.menu:teardownMenu() end)
+        end
     end
     local ok, err = pcall(apply_translations)
     if not ok then logger.warn("JaTranslation: apply failed:", err) end
@@ -928,6 +1017,8 @@ JaTranslation._internals = {
     apply_translations = apply_translations,
     is_japanese = is_japanese,
     is_enabled = is_enabled,
+    patch_collate_labels = patch_collate_labels,
+    collate_labels = COLLATE_LABELS,
 }
 
 return JaTranslation
