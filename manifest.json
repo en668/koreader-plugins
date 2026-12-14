@@ -51,12 +51,20 @@
       "notes": "「単語全体」の日本語判定を漢字だけ／カタカナだけの連続に変更（ひらがなでは広がらない）"
     },
     {
+      "name": "jatranslation",
+      "fullname": "未翻訳部分の日本語化",
+      "version": "1.0.0",
+      "zip_url": "jatranslation.koplugin.zip",
+      "sha256": "94225184af064f8fa16ef802be55d9c884786d79f88e2dcb31179e66bff3a196",
+      "notes": "初版。KOReader本体で未翻訳のメニュー・ダイアログ文言（約690件）を日本語で補う。表示言語が日本語のときだけ適用し、本体の既存訳は上書きしない"
+    },
+    {
       "name": "pluginupdater",
       "fullname": "自作プラグインの更新",
-      "version": "1.6.0",
+      "version": "1.7.0",
       "zip_url": "pluginupdater.koplugin.zip",
-      "sha256": "d64b62bb4fc0a4a2ab6ad20be9aef9578fa145d4c7b1ba1e504f1753fc424edb",
-      "notes": "Google Drive／ローカルフォルダ方式を廃止し、更新元をmanifest URL方式（既定GitHub）のみに整理。旧設定は起動時に削除"
+      "sha256": "6c44345a03edab7d7529f8918d4db005e1ad92eb0a0aeb6b885b86c012e76066",
+      "notes": "更新対象に未翻訳部分の日本語化（jatranslation）を追加し、対象を8件に拡大"
     }
   ]
 }
