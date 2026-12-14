@@ -1553,7 +1553,7 @@ end
 --     次の描画タイミングで開く。
 ----------------------------------------------------------------------
 
-local LIST_CHUNK = 200 -- 一度にMenuへ渡す上限 (超えたら「次へ」で切替)
+local LIST_CHUNK = 50 -- 一度にMenuへ渡す上限 (描画・進捗取得の負荷を抑える)
 
 -- 本の一覧表示はファイルブラウザに寄せ、題名だけを出し、
 -- 右側 (mandatory) に進捗と更新日を出す。著者名と拡張子
@@ -2472,60 +2472,47 @@ end
 -- フッターの戻るボタン (onReturn) も同じ。
 function BookSearch:_createListMenu(entry)
     local menu
-    -- Menu個体単位で判定する。戻る処理では下の一覧を新しいMenuで
-    -- 先に表示してから古いMenuを閉じるため、古いMenuの
-    -- close_callback が遅れて呼ばれても、新しいMenuを閉じない。
+    -- 物理Menuは1枚だけ使い回す。close_callback / onReturn は
+    -- その時点で一番上にある論理entryに対して働く。
     local function close_callback()
-        if menu and entry.menu == menu then
-            safe_call(function() self:_onListClose(entry) end, "一覧を閉じる")
+        if menu and self._list_menu == menu then
+            local stack = self:_menuStack()
+            local top = stack[#stack]
+            if top then
+                safe_call(function() self:_onListClose(top) end, "一覧を閉じる")
+            end
         end
     end
-    local width, height = screen_size()
+    -- 本体標準に最も近い最小構成にする。covers_fullscreen /
+    -- is_borderless / single_line / align_baselines / width / height /
+    -- ui 等の追加指定は、Android描画スレッドのネイティブ
+    -- クラッシュ切り分けのため外した (v1.18.0)。
     local opts = {
         title = entry.title,
         item_table = entry.items,
-        ui = self.ui,
-        covers_fullscreen = true, -- UIManagerの再描画へのヒント
-        is_borderless = true,
         is_popout = false,
-        single_line = true,
-        align_baselines = true,
         close_callback = close_callback,
-        -- 長押しはMenuのonMenuHoldで受ける (itemのhold_callbackは
-        -- TouchMenu用で、Menuでは呼ばれない)
         onMenuHold = function(_, item)
-            if entry.on_hold and item then
-                safe_call(function() entry.on_hold(item) end, "長押し操作")
+            local stack = self:_menuStack()
+            local top = stack[#stack]
+            if top and top.on_hold and item then
+                safe_call(function() top.on_hold(item) end, "長押し操作")
             end
             return true
         end,
     }
-    if width and height then
-        opts.width = width
-        opts.height = height
-    end
     local ok, result = pcall(function() return Menu:new(opts) end)
     if not ok or not result then
-        -- フィールド仕様違い等に備え、最小構成で再試行する
-        logger.warn("BookSearch: Menu:new failed, retrying minimal", result)
-        local ok2, result2 = pcall(function()
-            return Menu:new{
-                title = entry.title,
-                item_table = entry.items,
-                close_callback = close_callback,
-            }
-        end)
-        if not ok2 or not result2 then
-            error("一覧画面を作れませんでした: " .. tostring(result)
-                .. " / 最小構成でも失敗: " .. tostring(result2))
-        end
-        menu = result2
-    else
-        menu = result
+        error("一覧画面を作れませんでした: " .. tostring(result))
     end
+    menu = result
     menu.onReturn = function()
-        if entry.menu == menu then
-            safe_call(function() self:_onListClose(entry) end, "前の一覧へ戻る")
+        if self._list_menu == menu then
+            local stack = self:_menuStack()
+            local top = stack[#stack]
+            if top then
+                safe_call(function() self:_onListClose(top) end, "前の一覧へ戻る")
+            end
         end
     end
     return menu
@@ -2534,11 +2521,35 @@ end
 -- entry の一覧を新しく作って表示する (まだ古いMenuは閉じない)。
 -- 戻り値: 新しいMenu。失敗したら error。
 function BookSearch:_showEntryMenu(entry)
-    local menu = self:_createListMenu(entry)
+    -- 既に物理Menuが表示中なら、新しい全画面Menuを重ねず
+    -- 中身だけ差し替える。全画面Menuの生成・破棄を繰り返す
+    -- 経路そのものを無くす (v1.18.0)。
+    local menu = self._list_menu
+    if menu and not self._list_menu_closed then
+        local ok, err = pcall(function()
+            menu:switchItemTable(entry.title, entry.items, 1)
+        end)
+        if ok then
+            entry.menu = menu
+            entry.closed = false
+            pcall(function() UIManager:setDirty(menu, "ui") end)
+            return menu
+        end
+        logger.warn("BookSearch: switchItemTable failed", err)
+        -- 差し替え失敗時は古いMenuを閉じてから作り直す
+        self._list_menu = nil
+        self._list_menu_closed = true
+        pcall(function() UIManager:close(menu) end)
+    end
+    menu = self:_createListMenu(entry)
     local ok_show, show_err = pcall(function() UIManager:show(menu) end)
     if not ok_show then
         error("一覧画面を表示できませんでした: " .. tostring(show_err))
     end
+    self._list_menu = menu
+    self._list_menu_closed = false
+    entry.menu = menu
+    entry.closed = false
     return menu
 end
 
@@ -2555,44 +2566,16 @@ end
 function BookSearch:_popEntry(entry)
     local stack = self:_menuStack()
     if stack[#stack] ~= entry then return end
-    local prev = stack[#stack - 1]
+    table.remove(stack)
+    local prev = stack[#stack]
     if not prev then
-        table.remove(stack)
-        self:_closeEntryMenu(entry)
-        self:_syncMenuRef()
+        self:closeList()
         return
     end
-    -- 下の一覧Menuは重ね表示の間も残っている。通常はそれを
-    -- そのまま再利用し、上の一覧だけを閉じる。新しいMenuを作って
-    -- 古いMenuを2枚閉じる遷移は、Android描画スレッドの
-    -- ネイティブクラッシュを避けるため行わない。
-    if prev.menu and not prev.closed then
-        table.remove(stack) -- entry を外す
-        self:_closeEntryMenu(entry)
-        self:_syncMenuRef()
-        pcall(function() UIManager:setDirty(prev.menu, "ui") end)
-        return
-    end
-    -- 下のMenuが無い場合だけ作り直す。
-    local prev_page = prev.menu and prev.menu.page or nil
-    local new_menu = self:_showEntryMenu(prev)
-    if prev_page and prev_page > 1 and new_menu.updateItems then
-        pcall(function()
-            new_menu.page = prev_page
-            new_menu:updateItems()
-        end)
-    end
-    -- 2. その後で上の一覧と、下の古いMenuを閉じる
-    local old_prev_menu = prev.menu
-    prev.menu = new_menu
-    prev.closed = false
-    table.remove(stack) -- entry を外す
-    self:_closeEntryMenu(entry)
-    if old_prev_menu and old_prev_menu ~= new_menu then
-        pcall(function() UIManager:close(old_prev_menu) end)
-    end
+    -- 同じ物理Menuの中身を前の一覧へ差し替えるだけ。
+    -- Menuの生成・破棄は行わない。
+    self:_showEntryMenu(prev)
     self:_syncMenuRef()
-    pcall(function() UIManager:setDirty(new_menu, "ui") end)
 end
 
 -- ×ボタン・戻るキー・フッターの戻るボタン共通の処理。
@@ -2621,51 +2604,26 @@ function BookSearch:showList(title, items, back_state, replace, opts)
     title = truncate_middle(title, 64)
     if type(items) ~= "table" then items = {} end
     local stack = self:_menuStack()
-    local has_back
-    if replace then
-        has_back = back_state ~= nil
-    else
-        has_back = back_state ~= nil or #stack > 0
-    end
+    local has_back = back_state ~= nil or (not replace and #stack > 0)
     if replace and stack[#stack] then
         local entry = stack[#stack]
-        entry.on_hold = opts and opts.on_hold or nil
-        local display_items = self:_displayItems(entry, items, has_back)
-        local menu = entry.menu
-        local ok, err = menu and pcall(function()
-            menu:switchItemTable(title, display_items, 1)
-        end)
-        if ok then
-            entry.title = title
-            entry.items = display_items
-            entry.has_back = has_back
-            pcall(function() UIManager:setDirty(menu, "ui") end)
-            pcall(function() UIManager:forceRePaint() end)
-            return
-        end
-        -- 差し替えに失敗したら、新しいMenuを先に表示してから
-        -- 古いMenuを閉じる (点滅と全閉じを避ける)。
-        logger.warn("BookSearch: switchItemTable failed, recreating", err)
         entry.title = title
-        entry.items = display_items
         entry.has_back = has_back
-        local old_menu = entry.menu
-        local new_menu = self:_showEntryMenu(entry)
-        entry.menu = new_menu
-        entry.closed = false
-        if old_menu and old_menu ~= new_menu then
-            pcall(function() UIManager:close(old_menu) end)
-        end
+        entry.on_hold = opts and opts.on_hold or nil
+        entry.items = self:_displayItems(entry, items, has_back)
+        self:_showEntryMenu(entry)
         self:_syncMenuRef()
         return
     end
     local entry = { title = title, has_back = has_back,
         on_hold = opts and opts.on_hold or nil }
     entry.items = self:_displayItems(entry, items, has_back)
-    local menu = self:_showEntryMenu(entry)
-    entry.menu = menu
-    entry.closed = false
     stack[#stack + 1] = entry
+    local ok, err = pcall(function() self:_showEntryMenu(entry) end)
+    if not ok then
+        table.remove(stack)
+        error(err)
+    end
     self:_syncMenuRef()
 end
 
@@ -2693,12 +2651,15 @@ end
 -- 重ねた一覧Menuをすべて閉じる (本を開くとき・入口から開き直すとき)。
 function BookSearch:closeList()
     local stack = self:_menuStack()
-    while #stack > 0 do
-        local entry = table.remove(stack)
-        self:_closeEntryMenu(entry)
-    end
+    for i = #stack, 1, -1 do stack[i] = nil end
+    local menu = self._list_menu
+    self._list_menu = nil
+    self._list_menu_closed = true
     self._menu = nil
     self._list_back_state = nil
+    if menu then
+        pcall(function() UIManager:close(menu) end)
+    end
 end
 
 -- 本一覧を出す。多い場合は LIST_CHUNK 冊ごとに切り替える。
