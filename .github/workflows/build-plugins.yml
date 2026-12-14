@@ -1,0 +1,40 @@
+name: Build plugin zips
+
+# ソース(テキスト)だけをpushすれば、zipとmanifest.jsonはここで作って
+# 同じリポジトリへ自動コミットする。zipを手でアップロードする必要はない。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/**"
+      - "tools/build_manifest.py"
+      - ".github/workflows/build-plugins.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-plugins
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # 自動コミット自身では再実行しない
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build zips and manifest
+        run: python3 tools/build_manifest.py
+      - name: Commit generated files if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json "*.koplugin.zip"
+          if git diff --cached --quiet; then
+            echo "No changes."
+          else
+            git commit -m "Build plugin zips and manifest [skip ci]"
+            git push
+          fi
