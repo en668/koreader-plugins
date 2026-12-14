@@ -1,0 +1,2724 @@
+--[[--
+ローカルバックアップ (localbackup.koplugin)
+
+KOReaderの設定・ユーザープラグイン・フォント・読書履歴/統計・
+書籍設定・スタイル調整・検索プラグイン設定などを、端末内の
+フォルダへzip形式でバックアップし、復元もできる自作プラグイン。
+あわせて、同一Wi-Fi内のKOReader端末同士で読書位置と
+検索プラグインの著者一覧・著書一覧設定だけを双方向同期する
+Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
+文字の大きさ・余白などの表示設定と書籍ファイル自体は同期しない。
+
+バックアップ:
+  - 対象はカテゴリごとに選べる。電子書籍ファイル自体は既定では
+    含めない (選べばホームフォルダ配下の本も含める)。
+  - 保存先は既定で <データフォルダ>/backups/ (変更可能)。
+    ファイル名は localbackup-YYYYMMDD-HHMMSS.zip。
+  - 保持数 (最新N件) を設定でき、古いものは自動削除する。
+  - zip作成・展開はKOReader公式の ffi/archiver
+    (Archiver.Writer / Reader、2025.08以降) を使う。
+    古いKOReaderでは ffi/zipwriter (作成) と
+    Device:unpackArchive (展開) へフォールバックする。
+  - 復元はバックアップ一覧から選び、カテゴリを絞った部分復元が
+    できる。復元前に現在の状態のスナップショット
+    (snapshot-YYYYMMDD-HHMMSS.zip、最新3件保持) を自動で作る。
+  - 定期リマインダー: 前回バックアップから設定日数経つと、
+    起動時に知らせる (無人自動実行はしない)。
+
+Wi-Fi同期:
+  - 手動実行のみ (自動常駐はしない)。片方の端末で「受付を開始」し、
+    もう片方で「同期相手を探して同期」する。
+  - 相手の発見はUDPブロードキャスト。見つからない場合はIP直接入力。
+    本体の同期はTCPでJSONを1往復する。KOReader同梱のLuaSocket
+    (socket / socket.tcp / socket.udp) と rapidjson を使う。
+  - 認証はペアリングコード (両端末で同じ数字を設定)。通信は
+    暗号化されないため、自宅などの信頼できるWi-Fiでのみ使うこと。
+  - 競合解決: 読書位置は進んでいる方、著者履歴は新しい方、
+    手動順・並び順モードは著者ごとに統合し競合時は
+    booksearch_order.lua の更新日時が新しい端末側を採用する。
+  - 本の識別は partial_md5 → 題名＋著者 → ファイル名 の順。
+  - 同期設定キーと通信プロトコルは旧 lansync と互換のため、
+    ペアリングコードや端末名はそのまま引き継がれる。
+
+zip内レイアウト:
+  localbackup/manifest.txt          … 作成日時・対象カテゴリ等
+  localbackup/<カテゴリ>/<相対パス>  … 各ファイル
+復元時はカテゴリごとの配置先 (データフォルダ / ホームフォルダ)
+へ上書き展開する。バックアップに無いファイルは消さない。
+
+@module koplugin.LocalBackup
+--]]
+
+-- 読み込み時のrequireが1つでも失敗すると、PluginLoaderはこの
+-- プラグインを有効一覧にも無効一覧にも入れず、プラグイン管理からも
+-- 消えてしまう。そのため読み込み時はすべてpcallで守り、失敗した
+-- モジュールはダミーに差し替えて、少なくともプラグインとして
+-- 表示・登録される状態を保証する (他の自作プラグインと同じ対策)。
+local function stub_module()
+    local stub = {}
+    function stub:extend(o)
+        o = o or {}
+        setmetatable(o, { __index = self })
+        return o
+    end
+    function stub:new(o)
+        o = o or {}
+        setmetatable(o, { __index = self })
+        return o
+    end
+    setmetatable(stub, {
+        __index = function() return function() return 0 end end,
+        __call = function(_, o) return stub:new(o) end,
+    })
+    return stub
+end
+
+local load_errors = {}
+local essential_errors = {}
+-- 同期だけに必要なモジュール。欠けてもバックアップは使えるよう分ける。
+local sync_essential_errors = {}
+local function safe_require(name, essential)
+    local ok, mod = pcall(require, name)
+    if ok and mod ~= nil then return mod end
+    load_errors[#load_errors + 1] = name
+    if essential then
+        essential_errors[#essential_errors + 1] = name
+    end
+    return stub_module()
+end
+
+local function safe_require_sync(name)
+    local ok, mod = pcall(require, name)
+    if ok and mod ~= nil then return mod end
+    load_errors[#load_errors + 1] = name
+    sync_essential_errors[#sync_essential_errors + 1] = name
+    return stub_module()
+end
+
+local logger = safe_require("logger")
+if type(logger.warn) ~= "function" then
+    logger = { warn = function() end, info = function() end,
+        dbg = function() end, err = function() end }
+end
+local ConfirmBox = safe_require("ui/widget/confirmbox", true)
+local DataStorage = safe_require("datastorage", true)
+local DocSettings = safe_require_sync("docsettings")
+local InfoMessage = safe_require("ui/widget/infomessage", true)
+local InputDialog = safe_require("ui/widget/inputdialog", true)
+local LuaSettings = safe_require_sync("luasettings")
+local ok_input, InputContainer = pcall(require, "ui/widget/container/inputcontainer")
+if not ok_input then InputContainer = nil end
+local Menu = safe_require("ui/widget/menu", true)
+-- device は frontend/device.lua なので require("device")。
+local Device = safe_require("device", true)
+local Screen = (type(Device) == "table" and type(Device.screen) == "table")
+    and Device.screen or stub_module()
+local UIManager = safe_require("ui/uimanager", true)
+local WidgetContainer = safe_require("ui/widget/container/widgetcontainer", true)
+local lfs = safe_require("libs/libkoreader-lfs", true)
+-- LuaSocket / rapidjson はKOReader同梱。無い環境では同期だけ使えない。
+local ok_socket, socket = pcall(require, "socket")
+if not ok_socket then socket = nil end
+local json = nil
+for _, name in ipairs({ "rapidjson", "dkjson", "json" }) do
+    local ok, mod = pcall(require, name)
+    if ok and type(mod) == "table" and mod.encode and mod.decode then
+        json = mod
+        break
+    end
+end
+if #load_errors > 0 then
+    logger.warn("LocalBackup: modules failed to load:",
+        table.concat(load_errors, ", "))
+end
+
+local LocalBackup = WidgetContainer:extend{
+    name = "localbackup",
+    is_doc_only = false,
+}
+
+local SETTING_FOLDER = "localbackup_folder"
+local SETTING_KEEP = "localbackup_keep"
+local SETTING_CATEGORIES = "localbackup_categories"
+local SETTING_REMINDER_DAYS = "localbackup_reminder_days"
+local SETTING_LAST_BACKUP = "localbackup_last_backup"
+local SETTING_LAST_REMIND = "localbackup_last_remind"
+-- Wi-Fi同期用。旧 lansync と同じキーを使い、設定を引き継ぐ。
+local SYNC_PORT = 47123
+local SYNC_PROTOCOL = 1
+local SYNC_MAX_PAYLOAD = 8 * 1024 * 1024
+local SETTING_SYNC_CODE = "lansync_pairing_code"
+local SETTING_SYNC_DEVICE_NAME = "lansync_device_name"
+local SETTING_SYNC_LAST = "lansync_last_sync"
+local SEARCH_KEY_WIRE = "__search__"
+local SEARCH_KEY_LOCAL = "\0search"
+
+local DEFAULT_KEEP = 5
+local SNAPSHOT_KEEP = 3
+local BACKUP_PREFIX = "localbackup-"
+local SNAPSHOT_PREFIX = "snapshot-"
+
+-- バックアップ対象カテゴリ。default は既定で含めるかどうか。
+local CATEGORIES = {
+    { id = "settings", label = "設定", default = true },
+    { id = "plugins", label = "ユーザープラグイン", default = true },
+    { id = "fonts", label = "フォント", default = true },
+    { id = "history", label = "読書履歴・統計", default = true },
+    { id = "booksettings", label = "書籍設定（進捗・栞）", default = true },
+    { id = "style", label = "スタイル調整・パッチ", default = true },
+    { id = "booksearch", label = "検索プラグイン設定（著者・著書一覧）", default = true },
+    { id = "books", label = "電子書籍ファイル（ホーム配下）", default = false },
+}
+local CATEGORY_BY_ID = {}
+for _, cat in ipairs(CATEGORIES) do
+    CATEGORY_BY_ID[cat.id] = cat
+end
+
+local BOOK_EXTENSIONS = {
+    epub = true, pdf = true, mobi = true, azw = true, azw3 = true,
+    cbz = true, cbr = true, fb2 = true, txt = true, html = true,
+    htm = true, docx = true, rtf = true, chm = true, djvu = true,
+    xps = true, zip = true,
+}
+
+----------------------------------------------------------------------
+-- 純粋関数・ファイル操作の土台
+----------------------------------------------------------------------
+
+local function defer(fn)
+    if UIManager.nextTick then
+        local ok = pcall(UIManager.nextTick, UIManager, fn)
+        if ok then return end
+    end
+    fn()
+end
+
+local function showInfo(text, timeout)
+    UIManager:show(InfoMessage:new{
+        text = text,
+        timeout = timeout or 4,
+    })
+end
+
+local function normalize_dir(dir)
+    if type(dir) ~= "string" or dir == "" then return nil end
+    dir = dir:gsub("/+$", "")
+    if dir == "" then dir = "/" end
+    return dir
+end
+
+local function is_dir(path)
+    if type(path) ~= "string" then return false end
+    local attr = lfs.attributes(path)
+    return attr ~= nil and attr.mode == "directory"
+end
+
+local function is_file(path)
+    if type(path) ~= "string" then return false end
+    local attr = lfs.attributes(path)
+    return attr ~= nil and attr.mode == "file"
+end
+
+local function ensure_dir(path)
+    if is_dir(path) then return true end
+    local parent = path:match("^(.*)/[^/]+$")
+    if parent and parent ~= "" and not is_dir(parent) then
+        if not ensure_dir(parent) then return false end
+    end
+    local ok = pcall(lfs.mkdir, path)
+    return ok and is_dir(path)
+end
+
+local function remove_tree(path)
+    local attr = lfs.attributes(path)
+    if not attr then return true end
+    if attr.mode ~= "directory" then
+        return os.remove(path) ~= nil
+    end
+    local ok, iter, dir_obj = pcall(lfs.dir, path)
+    if ok and iter then
+        for name in iter, dir_obj do
+            if name ~= "." and name ~= ".." then
+                remove_tree(path .. "/" .. name)
+            end
+        end
+    end
+    return lfs.rmdir(path) ~= nil
+end
+
+local function format_size(bytes)
+    bytes = tonumber(bytes) or 0
+    if bytes < 1024 then
+        return string.format("%d B", bytes)
+    elseif bytes < 1024 * 1024 then
+        return string.format("%.1f KB", bytes / 1024)
+    elseif bytes < 1024 * 1024 * 1024 then
+        return string.format("%.1f MB", bytes / (1024 * 1024))
+    end
+    return string.format("%.2f GB", bytes / (1024 * 1024 * 1024))
+end
+
+-- zip内の相対パスとして安全か (絶対パス・親参照でないか)。
+local function safe_relpath(rel)
+    if type(rel) ~= "string" or rel == "" then return nil end
+    local path = rel:gsub("\\", "/")
+    if path:sub(1, 1) == "/" or path:match("^%a:") then return nil end
+    for part in path:gmatch("[^/]+") do
+        if part == ".." then return nil end
+    end
+    return path
+end
+
+-- zipエントリ名を (カテゴリ, 相対パス) に分解する。
+-- 想定外のエントリは nil。
+local function parse_entry(entry_path)
+    if type(entry_path) ~= "string" then return nil end
+    local cat, rel = entry_path:match("^localbackup/([^/]+)/(.+)$")
+    if not cat or not CATEGORY_BY_ID[cat] then return nil end
+    rel = safe_relpath(rel)
+    if not rel then return nil end
+    return cat, rel
+end
+
+-- カテゴリと相対パスから復元先の絶対パスを決める。
+local function dest_for(cat, rel, data_dir, home_dir)
+    if cat == "books" then
+        if not home_dir then return nil end
+        return home_dir .. "/" .. rel
+    end
+    if cat == "booksettings" and rel:sub(1, 4) == "sdr/" then
+        if not home_dir then return nil end
+        return home_dir .. "/" .. rel:sub(5)
+    end
+    if not data_dir then return nil end
+    return data_dir .. "/" .. rel
+end
+
+-- バックアップファイル名から種類と日時表示を取り出す。
+local function parse_backup_name(filename)
+    if type(filename) ~= "string" then return nil end
+    local kind, stamp = filename:match("^(localbackup)%-(%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d)")
+    if not kind then
+        kind, stamp = filename:match("^(snapshot)%-(%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d)")
+    end
+    if not kind then return nil end
+    local y, mo, d, h, mi, s = stamp:match(
+        "^(%d%d%d%d)(%d%d)(%d%d)%-(%d%d)(%d%d)(%d%d)$")
+    local label = string.format("%s-%s-%s %s:%s:%s", y, mo, d, h, mi, s)
+    return kind, label
+end
+
+-- 保持数ローテーション: 新しい順に並んだ一覧から、削除対象を返す。
+-- keep が 0 以下なら無制限 (削除なし)。
+local function rotation_targets(sorted_newest_first, keep)
+    local targets = {}
+    if not keep or keep <= 0 then return targets end
+    for i = keep + 1, #sorted_newest_first do
+        targets[#targets + 1] = sorted_newest_first[i]
+    end
+    return targets
+end
+
+-- リマインダーを出すべきか。last_backup / now は epoch秒。
+local function reminder_due(last_backup, now, days)
+    if not days or days <= 0 then return false end
+    if not last_backup then return false end
+    return (now - last_backup) >= days * 86400
+end
+
+----------------------------------------------------------------------
+-- 設定
+----------------------------------------------------------------------
+
+function LocalBackup:dataDir()
+    local ok, dir = pcall(function() return DataStorage:getDataDir() end)
+    if ok then return normalize_dir(dir) end
+    return nil
+end
+
+function LocalBackup:homeDir()
+    local dir = G_reader_settings:readSetting("home_dir")
+    return normalize_dir(dir)
+end
+
+function LocalBackup:backupFolder()
+    local folder = normalize_dir(
+        G_reader_settings:readSetting(SETTING_FOLDER))
+    if folder then return folder end
+    local data_dir = self:dataDir()
+    if data_dir then return data_dir .. "/backups" end
+    return nil
+end
+
+function LocalBackup:keepCount()
+    local keep = tonumber(G_reader_settings:readSetting(SETTING_KEEP))
+    if keep == nil then return DEFAULT_KEEP end
+    return keep
+end
+
+function LocalBackup:selectedCategories()
+    local saved = G_reader_settings:readSetting(SETTING_CATEGORIES)
+    local selected = {}
+    for _, cat in ipairs(CATEGORIES) do
+        if type(saved) == "table" and saved[cat.id] ~= nil then
+            selected[cat.id] = saved[cat.id] and true or false
+        else
+            selected[cat.id] = cat.default
+        end
+    end
+    return selected
+end
+
+function LocalBackup:setCategorySelected(id, value)
+    local selected = self:selectedCategories()
+    selected[id] = value and true or false
+    G_reader_settings:saveSetting(SETTING_CATEGORIES, selected)
+end
+
+function LocalBackup:reminderDays()
+    return tonumber(G_reader_settings:readSetting(SETTING_REMINDER_DAYS)) or 0
+end
+
+function LocalBackup:essentialErrorText()
+    if #essential_errors == 0 then return nil end
+    return "必須モジュールを読み込めなかったため、"
+        .. "このプラグインは使えません。\n"
+        .. "読み込みに失敗したモジュール: "
+        .. table.concat(essential_errors, ", ")
+end
+
+----------------------------------------------------------------------
+-- 対象ファイルの収集
+----------------------------------------------------------------------
+
+-- ディレクトリ配下を再帰的に集める。
+-- opts: { max_depth, skip_dir(name, path), skip_file(name, path),
+--         only_ext(table), exclude_prefix }
+-- 戻り値: { {src=絶対パス, rel=baseからの相対パス, size}, ... }
+local function walk(base, opts)
+    opts = opts or {}
+    local results = {}
+    local function recurse(dir, rel_prefix, depth)
+        local ok, iter, dir_obj = pcall(lfs.dir, dir)
+        if not ok or not iter then return end
+        for name in iter, dir_obj do
+            if name ~= "." and name ~= ".." then
+                local path = dir .. "/" .. name
+                local rel = rel_prefix == "" and name
+                    or (rel_prefix .. "/" .. name)
+                local attr = lfs.attributes(path)
+                if attr and attr.mode == "directory" then
+                    local skip = opts.skip_dir
+                        and opts.skip_dir(name, path)
+                    if not skip
+                            and (not opts.max_depth
+                                or depth < opts.max_depth) then
+                        recurse(path, rel, depth + 1)
+                    end
+                elseif attr and attr.mode == "file" then
+                    local skip = false
+                    if opts.skip_file and opts.skip_file(name, path) then
+                        skip = true
+                    end
+                    if opts.only_ext then
+                        local ext = name:match("%.([^.]+)$")
+                        if not ext
+                                or not opts.only_ext[ext:lower()] then
+                            skip = true
+                        end
+                    end
+                    if opts.exclude_prefix
+                            and path:sub(1, #opts.exclude_prefix + 1)
+                                == opts.exclude_prefix .. "/" then
+                        skip = true
+                    end
+                    if not skip then
+                        results[#results + 1] = {
+                            src = path, rel = rel,
+                            size = attr.size or 0,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    if is_dir(base) then
+        recurse(base, "", 1)
+    end
+    return results
+end
+
+local function add_file(list, src, rel)
+    local attr = lfs.attributes(src)
+    if attr and attr.mode == "file" then
+        list[#list + 1] = { src = src, rel = rel, size = attr.size or 0 }
+        return true
+    end
+    return false
+end
+
+-- カテゴリごとの対象収集。戻り値: files, notes(注意書きの配列)
+function LocalBackup:collectCategory(cat_id)
+    local data_dir = self:dataDir()
+    local home_dir = self:homeDir()
+    local backup_folder = self:backupFolder()
+    local files = {}
+    local notes = {}
+    if not data_dir then
+        return files, { "データフォルダが取得できません。" }
+    end
+    local function prefix_walk(subdir, opts)
+        opts = opts or {}
+        opts.exclude_prefix = backup_folder
+        for _, f in ipairs(walk(data_dir .. "/" .. subdir, opts)) do
+            files[#files + 1] = {
+                src = f.src, rel = subdir .. "/" .. f.rel, size = f.size,
+            }
+        end
+    end
+
+    if cat_id == "settings" then
+        -- settings配下 (統計DBは「読書履歴・統計」側で扱う)
+        prefix_walk("settings", {
+            skip_file = function(name)
+                -- booksearch_order.lua は「検索プラグイン設定」
+                -- カテゴリで扱い、booksearch_index.lua (索引) は
+                -- 再作成できるため含めない
+                return name:match("^statistics%.sqlite3") ~= nil
+                    or name == "booksearch_order.lua"
+                    or name == "booksearch_index.lua"
+                    or name:match("%.tmp$") ~= nil
+                    or name:match("%.part$") ~= nil
+            end,
+        })
+        add_file(files, data_dir .. "/defaults.persistent.lua",
+            "defaults.persistent.lua")
+    elseif cat_id == "plugins" then
+        prefix_walk("plugins", {
+            skip_dir = function(name)
+                -- 更新プラグインの退避など、ドット始まりは除く
+                return name:sub(1, 1) == "."
+            end,
+            skip_file = function(name)
+                return name:match("%.tmp$") ~= nil
+            end,
+        })
+    elseif cat_id == "fonts" then
+        prefix_walk("fonts")
+    elseif cat_id == "history" then
+        add_file(files, data_dir .. "/history.lua", "history.lua")
+        add_file(files, data_dir .. "/settings/history.lua",
+            "settings/history.lua")
+        add_file(files, data_dir .. "/settings/statistics.sqlite3",
+            "settings/statistics.sqlite3")
+        add_file(files, data_dir .. "/settings/statistics.sqlite3-wal",
+            "settings/statistics.sqlite3-wal")
+        add_file(files, data_dir .. "/settings/statistics.sqlite3-shm",
+            "settings/statistics.sqlite3-shm")
+    elseif cat_id == "booksettings" then
+        prefix_walk("docsettings")
+        prefix_walk("hashdocsettings")
+        if home_dir and is_dir(home_dir) then
+            -- ホーム配下の .sdr フォルダ (書籍ごとの設定)
+            local sdr_files = walk(home_dir, {
+                max_depth = 8,
+                exclude_prefix = backup_folder,
+                skip_dir = function(name, path)
+                    -- .sdr の中だけを対象にしたいので、.sdr 以外の
+                    -- 深い階層も辿るが、隠しフォルダは除く
+                    if name:sub(1, 1) == "." and name ~= ".sdr"
+                            and not name:match("%.sdr$") then
+                        return true
+                    end
+                    return false
+                end,
+            })
+            for _, f in ipairs(sdr_files) do
+                if f.rel:match("%.sdr/") then
+                    files[#files + 1] = {
+                        src = f.src, rel = "sdr/" .. f.rel, size = f.size,
+                    }
+                end
+            end
+        else
+            notes[#notes + 1] =
+                "ホームフォルダ未設定のため、.sdr は対象外です。"
+        end
+    elseif cat_id == "booksearch" then
+        -- 著者一覧・著書一覧の設定 (手動順、並び順モード、著者履歴)。
+        -- 索引 booksearch_index.lua は再スキャンで再作成できるため含めない。
+        if not add_file(files,
+                data_dir .. "/settings/booksearch_order.lua",
+                "settings/booksearch_order.lua") then
+            notes[#notes + 1] =
+                "検索プラグインの設定ファイルがまだありません。"
+        end
+    elseif cat_id == "style" then
+        prefix_walk("styletweaks")
+        prefix_walk("patches")
+    elseif cat_id == "books" then
+        if home_dir and is_dir(home_dir) then
+            local book_files = walk(home_dir, {
+                max_depth = 8,
+                only_ext = BOOK_EXTENSIONS,
+                exclude_prefix = backup_folder,
+                skip_dir = function(name)
+                    return name:match("%.sdr$") ~= nil
+                        or name:sub(1, 1) == "."
+                end,
+            })
+            for _, f in ipairs(book_files) do
+                files[#files + 1] = f
+            end
+        else
+            notes[#notes + 1] =
+                "ホームフォルダ未設定のため、本は対象外です。"
+        end
+    end
+    return files, notes
+end
+
+-- 選択カテゴリ全体の収集。戻り値: plan, total_size, notes
+-- plan = { {cat=id, files={...}}, ... } (ファイルのあるものだけ)
+function LocalBackup:collectPlan(selected)
+    local plan = {}
+    local total_size = 0
+    local notes = {}
+    for _, cat in ipairs(CATEGORIES) do
+        if selected[cat.id] then
+            local files, cat_notes = self:collectCategory(cat.id)
+            for _, note in ipairs(cat_notes) do
+                notes[#notes + 1] = note
+            end
+            if #files > 0 then
+                plan[#plan + 1] = { cat = cat.id, files = files }
+                for _, f in ipairs(files) do
+                    total_size = total_size + (f.size or 0)
+                end
+            end
+        end
+    end
+    return plan, total_size, notes
+end
+
+----------------------------------------------------------------------
+-- zip作成・展開 (公式 ffi/archiver、古い版はフォールバック)
+----------------------------------------------------------------------
+
+local function read_file(path)
+    local fh = io.open(path, "rb")
+    if not fh then return nil end
+    local content = fh:read("*a")
+    fh:close()
+    return content
+end
+
+-- plan の内容を zip_path へ書き出す。progress(done, total, label)。
+-- 戻り値: true / nil, error
+local function write_zip(zip_path, plan, manifest_text, progress)
+    local total = 0
+    for _, group in ipairs(plan) do
+        total = total + #group.files
+    end
+    local done = 0
+    local last_report = 0
+    local function report(label)
+        done = done + 1
+        local now = os.time()
+        if progress and (done == total or now ~= last_report) then
+            last_report = now
+            progress(done, total, label)
+        end
+    end
+
+    local ok_arc, Archiver = pcall(require, "ffi/archiver")
+    if ok_arc and Archiver and Archiver.Writer then
+        local writer = Archiver.Writer:new()
+        if not writer:open(zip_path, "zip") then
+            return nil, "zipを作成できません: " .. tostring(writer.err)
+        end
+        local fail_err
+        if manifest_text then
+            if not writer:addFileFromMemory(
+                    "localbackup/manifest.txt", manifest_text) then
+                fail_err = "マニフェストを書けません: "
+                    .. tostring(writer.err)
+            end
+        end
+        if not fail_err then
+            for _, group in ipairs(plan) do
+                for _, f in ipairs(group.files) do
+                    local entry = "localbackup/" .. group.cat .. "/" .. f.rel
+                    writer:addPath(entry, f.src, false)
+                    -- addPath の戻り値は正常終了時も false になる版が
+                    -- あるため、err の有無で判定する
+                    if writer.err then
+                        fail_err = "ファイルを入れられません: " .. f.src
+                            .. " (" .. tostring(writer.err) .. ")"
+                        break
+                    end
+                    report(f.rel)
+                end
+                if fail_err then break end
+            end
+        end
+        pcall(function() writer:close() end)
+        if fail_err then return nil, fail_err end
+        return true
+    end
+
+    -- 古いKOReader向けフォールバック (ffi/zipwriter)。
+    -- add(entry_path, content) 形式のため、ファイル内容を
+    -- メモリへ読む。大きな本を含む場合は注意。
+    local ok_zw, ZipWriter = pcall(require, "ffi/zipwriter")
+    if ok_zw and ZipWriter then
+        local zip = ZipWriter:new{}
+        if not zip:open(zip_path) then
+            return nil, "zipを作成できません。"
+        end
+        local fail_err
+        if manifest_text then
+            zip:add("localbackup/manifest.txt", manifest_text)
+        end
+        for _, group in ipairs(plan) do
+            for _, f in ipairs(group.files) do
+                local content = read_file(f.src)
+                if content == nil then
+                    fail_err = "ファイルを読めません: " .. f.src
+                    break
+                end
+                zip:add("localbackup/" .. group.cat .. "/" .. f.rel, content)
+                report(f.rel)
+            end
+            if fail_err then break end
+        end
+        pcall(function() zip:close() end)
+        if fail_err then return nil, fail_err end
+        return true
+    end
+    return nil, "このKOReaderにはzip作成の手段がありません。"
+end
+
+-- zipの中身を調べる。戻り値: entries, categories_present / nil, error
+-- entries = { {path, cat, rel, size}, ... } (ファイルのみ)
+local function inspect_zip(zip_path)
+    local ok_arc, Archiver = pcall(require, "ffi/archiver")
+    if ok_arc and Archiver and Archiver.Reader then
+        local arc = Archiver.Reader:new()
+        if not arc:open(zip_path) then
+            local err = arc.err
+            pcall(function() arc:close() end)
+            return nil, "zipを開けません: " .. tostring(err)
+        end
+        local entries = {}
+        local present = {}
+        for entry in arc:iterate() do
+            if entry.mode == "file" then
+                local cat, rel = parse_entry(entry.path)
+                if cat then
+                    entries[#entries + 1] = {
+                        path = entry.path, cat = cat, rel = rel,
+                        size = entry.size or 0,
+                    }
+                    present[cat] = true
+                end
+            end
+        end
+        pcall(function() arc:close() end)
+        return entries, present
+    end
+    -- 古いKOReader向け: 一時フォルダへ展開して中身を調べる
+    if Device and type(Device.unpackArchive) == "function" then
+        local staging = zip_path .. ".inspect-staging"
+        remove_tree(staging)
+        if not ensure_dir(staging) then
+            return nil, "一時フォルダを作れません。"
+        end
+        local ok, result = pcall(Device.unpackArchive, Device,
+            zip_path, staging, false)
+        if not ok or not result then
+            remove_tree(staging)
+            return nil, "zipを開けません。"
+        end
+        local entries = {}
+        local present = {}
+        for _, cat in ipairs(CATEGORIES) do
+            local base = staging .. "/localbackup/" .. cat.id
+            for _, f in ipairs(walk(base)) do
+                entries[#entries + 1] = {
+                    path = "localbackup/" .. cat.id .. "/" .. f.rel,
+                    cat = cat.id, rel = f.rel, size = f.size,
+                }
+                present[cat.id] = true
+            end
+        end
+        remove_tree(staging)
+        return entries, present
+    end
+    return nil, "このKOReaderではzipの中身を確認できません。"
+end
+
+-- 選択カテゴリのエントリを復元先へ展開する。
+-- 戻り値: restored_count / nil, error
+function LocalBackup:extractSelected(zip_path, selected, progress)
+    local data_dir = self:dataDir()
+    local home_dir = self:homeDir()
+    local ok_arc, Archiver = pcall(require, "ffi/archiver")
+    if ok_arc and Archiver and Archiver.Reader then
+        local arc = Archiver.Reader:new()
+        if not arc:open(zip_path) then
+            local err = arc.err
+            pcall(function() arc:close() end)
+            return nil, "zipを開けません: " .. tostring(err)
+        end
+        local restored = 0
+        local skipped = 0
+        local fail_err
+        local last_report = 0
+        for entry in arc:iterate() do
+            if entry.mode == "file" then
+                local cat, rel = parse_entry(entry.path)
+                if cat and selected[cat] then
+                    local dest = dest_for(cat, rel, data_dir, home_dir)
+                    if not dest then
+                        skipped = skipped + 1
+                    else
+                        local parent = dest:match("^(.*)/[^/]+$")
+                        if parent then ensure_dir(parent) end
+                        if arc:extractToPath(entry.path, dest) then
+                            restored = restored + 1
+                            local now = os.time()
+                            if progress and now ~= last_report then
+                                last_report = now
+                                progress(restored, rel)
+                            end
+                        else
+                            fail_err = "展開に失敗しました: " .. entry.path
+                                .. " (" .. tostring(arc.err) .. ")"
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        pcall(function() arc:close() end)
+        if fail_err then return nil, fail_err end
+        return restored, skipped
+    end
+
+    -- 古いKOReader向け: 一時フォルダへ全展開してから選んでコピー
+    if Device and type(Device.unpackArchive) == "function" then
+        local staging = (data_dir or "/tmp") .. "/localbackup-staging"
+        remove_tree(staging)
+        if not ensure_dir(staging) then
+            return nil, "一時フォルダを作れません。"
+        end
+        local ok, result = pcall(Device.unpackArchive, Device,
+            zip_path, staging, false)
+        if not ok or not result then
+            remove_tree(staging)
+            return nil, "zipの展開に失敗しました。"
+        end
+        local restored = 0
+        local skipped = 0
+        for _, cat in ipairs(CATEGORIES) do
+            if selected[cat.id] then
+                local base = staging .. "/localbackup/" .. cat.id
+                for _, f in ipairs(walk(base)) do
+                    local dest = dest_for(cat.id, f.rel, data_dir, home_dir)
+                    if not dest then
+                        skipped = skipped + 1
+                    else
+                        local parent = dest:match("^(.*)/[^/]+$")
+                        if parent then ensure_dir(parent) end
+                        local content = read_file(f.src)
+                        local fh = content and io.open(dest, "wb")
+                        if fh then
+                            fh:write(content)
+                            fh:close()
+                            restored = restored + 1
+                        else
+                            skipped = skipped + 1
+                        end
+                    end
+                end
+            end
+        end
+        remove_tree(staging)
+        return restored, skipped
+    end
+    return nil, "このKOReaderにはzip展開の手段がありません。"
+end
+
+----------------------------------------------------------------------
+-- バックアップ一覧・ローテーション
+----------------------------------------------------------------------
+
+-- 保存先のバックアップ一覧 (新しい順)。
+-- 戻り値: { {path, name, kind, label, size, mtime}, ... }
+function LocalBackup:listBackups()
+    local folder = self:backupFolder()
+    local list = {}
+    if not folder or not is_dir(folder) then return list end
+    local ok, iter, dir_obj = pcall(lfs.dir, folder)
+    if not ok or not iter then return list end
+    for name in iter, dir_obj do
+        if name:match("%.zip$") then
+            local kind, label = parse_backup_name(name)
+            if kind then
+                local path = folder .. "/" .. name
+                local attr = lfs.attributes(path)
+                list[#list + 1] = {
+                    path = path, name = name, kind = kind, label = label,
+                    size = attr and attr.size or 0,
+                    mtime = attr and attr.modification or 0,
+                }
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.mtime ~= b.mtime then return a.mtime > b.mtime end
+        return a.name > b.name
+    end)
+    return list
+end
+
+function LocalBackup:pruneBackups()
+    local keep = self:keepCount()
+    local backups = {}
+    local snapshots = {}
+    for _, item in ipairs(self:listBackups()) do
+        if item.kind == "snapshot" then
+            snapshots[#snapshots + 1] = item
+        else
+            backups[#backups + 1] = item
+        end
+    end
+    local deleted = 0
+    for _, item in ipairs(rotation_targets(backups, keep)) do
+        if os.remove(item.path) then deleted = deleted + 1 end
+    end
+    for _, item in ipairs(rotation_targets(snapshots, SNAPSHOT_KEEP)) do
+        if os.remove(item.path) then deleted = deleted + 1 end
+    end
+    return deleted
+end
+
+local function unique_path(folder, prefix)
+    local stamp = os.date("%Y%m%d-%H%M%S")
+    local path = folder .. "/" .. prefix .. stamp .. ".zip"
+    local n = 2
+    while is_file(path) do
+        path = folder .. "/" .. prefix .. stamp .. "-" .. n .. ".zip"
+        n = n + 1
+    end
+    return path
+end
+
+local function build_manifest(kind, plan, total_size)
+    local lines = {
+        "localbackup_manifest=1",
+        "kind=" .. kind,
+        "created=" .. os.date("%Y-%m-%d %H:%M:%S"),
+        "total_size=" .. tostring(total_size),
+    }
+    for _, group in ipairs(plan) do
+        lines[#lines + 1] = string.format("category.%s=%d",
+            group.cat, #group.files)
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+----------------------------------------------------------------------
+-- 実行中の入力ロックと進捗表示 (他の自作プラグインと同じ方式)
+----------------------------------------------------------------------
+
+local InputShield
+if InputContainer then
+    InputShield = InputContainer:extend{ modal = true }
+    function InputShield:handleEvent(event)
+        if event and (event.handler == "Gesture"
+                or event.handler == "KeyPress") then
+            return true
+        end
+        return InputContainer.handleEvent(self, event)
+    end
+end
+
+function LocalBackup:showInputShield()
+    if self._input_shield or not InputShield then return end
+    local ok, shield = pcall(function() return InputShield:new{} end)
+    if ok and shield then
+        self._input_shield = shield
+        UIManager:show(shield)
+    end
+end
+
+function LocalBackup:hideInputShield()
+    if self._input_shield then
+        local shield = self._input_shield
+        self._input_shield = nil
+        pcall(function() UIManager:close(shield) end)
+    end
+end
+
+function LocalBackup:showProgress(label)
+    self:hideProgress()
+    self._progress_dialog = InfoMessage:new{
+        text = label .. "\n終わるまで画面は操作できません。",
+        dismissable = false,
+        modal = true,
+    }
+    UIManager:show(self._progress_dialog)
+    pcall(function() UIManager:forceRePaint() end)
+end
+
+function LocalBackup:hideProgress()
+    if self._progress_dialog then
+        local dialog = self._progress_dialog
+        self._progress_dialog = nil
+        pcall(function() UIManager:close(dialog) end)
+    end
+end
+
+function LocalBackup:runWithProgress(title, work, done)
+    if self._running then
+        showInfo("すでに実行中です。", 3)
+        return
+    end
+    self._running = true
+    self:showInputShield()
+    self:showProgress(title)
+    defer(function()
+        local ok, result, err = pcall(work, function(label)
+            self:showProgress(label)
+        end)
+        self:hideProgress()
+        self:hideInputShield()
+        self._running = false
+        if not ok then
+            done(nil, tostring(result))
+        else
+            done(result, err)
+        end
+    end)
+end
+
+----------------------------------------------------------------------
+-- バックアップ実行
+----------------------------------------------------------------------
+
+-- selected カテゴリを kind ("localbackup"/"snapshot") で保存する。
+-- 戻り値: path, file_count / nil, error
+function LocalBackup:createBackup(selected, kind, progress)
+    local folder = self:backupFolder()
+    if not folder then
+        return nil, "保存先フォルダが取得できません。"
+    end
+    if not ensure_dir(folder) then
+        return nil, "保存先フォルダを作れません:\n" .. folder
+    end
+    progress("対象ファイルを集めています…")
+    local plan, total_size = self:collectPlan(selected)
+    if #plan == 0 then
+        return nil, "バックアップ対象のファイルがありません。"
+    end
+    local prefix = kind == "snapshot" and SNAPSHOT_PREFIX or BACKUP_PREFIX
+    local zip_path = unique_path(folder, prefix)
+    local tmp_path = zip_path .. ".tmp"
+    os.remove(tmp_path)
+    local manifest = build_manifest(kind, plan, total_size)
+    local ok, err = write_zip(tmp_path, plan, manifest,
+        function(done, total, label)
+            progress(string.format("バックアップ中… %d / %d\n%s",
+                done, total, label))
+        end)
+    if not ok then
+        os.remove(tmp_path)
+        return nil, err
+    end
+    if not os.rename(tmp_path, zip_path) then
+        os.remove(tmp_path)
+        return nil, "バックアップファイルを作成できません:\n" .. zip_path
+    end
+    local file_count = 0
+    for _, group in ipairs(plan) do
+        file_count = file_count + #group.files
+    end
+    return zip_path, file_count
+end
+
+function LocalBackup:confirmAndBackup()
+    local essential = self:essentialErrorText()
+    if essential then showInfo(essential, 6) return end
+    local selected = self:selectedCategories()
+    local any = false
+    for _, cat in ipairs(CATEGORIES) do
+        if selected[cat.id] then any = true end
+    end
+    if not any then
+        showInfo("バックアップ対象が選ばれていません。\n"
+            .. "「バックアップ対象」から選んでください。", 5)
+        return
+    end
+    self:runWithProgress("対象ファイルを集めています…", function(progress)
+        local plan, total_size, notes = self:collectPlan(selected)
+        return { plan = plan, total_size = total_size, notes = notes }
+    end, function(result, err)
+        if err then
+            showInfo("対象の収集に失敗しました。\n" .. tostring(err), 6)
+            return
+        end
+        if #result.plan == 0 then
+            showInfo("バックアップ対象のファイルがありません。", 5)
+            return
+        end
+        local lines = { "この内容でバックアップしますか？", "" }
+        local file_count = 0
+        for _, group in ipairs(result.plan) do
+            lines[#lines + 1] = string.format("・%s: %d件",
+                CATEGORY_BY_ID[group.cat].label, #group.files)
+            file_count = file_count + #group.files
+        end
+        lines[#lines + 1] = string.format("合計 %d件 / %s",
+            file_count, format_size(result.total_size))
+        lines[#lines + 1] = "保存先: " .. tostring(self:backupFolder())
+        for _, note in ipairs(result.notes) do
+            lines[#lines + 1] = "※" .. note
+        end
+        UIManager:show(ConfirmBox:new{
+            text = table.concat(lines, "\n"),
+            ok_text = "バックアップする",
+            cancel_text = "キャンセル",
+            ok_callback = function()
+                self:doBackup(selected)
+            end,
+        })
+    end)
+end
+
+function LocalBackup:doBackup(selected)
+    self:runWithProgress("バックアップ中…", function(progress)
+        local path, count_or_err = self:createBackup(
+            selected, "localbackup", progress)
+        if not path then return nil, count_or_err end
+        local deleted = self:pruneBackups()
+        return { path = path, count = count_or_err, deleted = deleted }
+    end, function(result, err)
+        if err then
+            showInfo("バックアップに失敗しました。\n" .. tostring(err), 8)
+            return
+        end
+        G_reader_settings:saveSetting(SETTING_LAST_BACKUP, os.time())
+        local text = string.format(
+            "バックアップが完了しました。\n%d件\n%s",
+            result.count, result.path)
+        if result.deleted > 0 then
+            text = text .. string.format(
+                "\n古いバックアップを%d件削除しました。", result.deleted)
+        end
+        showInfo(text, 6)
+    end)
+end
+
+----------------------------------------------------------------------
+-- 復元
+----------------------------------------------------------------------
+
+function LocalBackup:showRestoreList()
+    local essential = self:essentialErrorText()
+    if essential then showInfo(essential, 6) return end
+    local list = self:listBackups()
+    if #list == 0 then
+        showInfo("バックアップがまだありません。\n保存先: "
+            .. tostring(self:backupFolder()), 5)
+        return
+    end
+    local items = {}
+    for _, item in ipairs(list) do
+        local kind_label = item.kind == "snapshot"
+            and "復元前スナップショット" or "バックアップ"
+        items[#items + 1] = {
+            text = string.format("%s  %s  (%s)",
+                item.label, kind_label, format_size(item.size)),
+            callback = function()
+                self:prepareRestore(item)
+            end,
+        }
+    end
+    local menu
+    menu = Menu:new{
+        title = "復元するバックアップを選ぶ",
+        item_table = items,
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+        close_callback = function() UIManager:close(menu) end,
+    }
+    UIManager:show(menu)
+end
+
+function LocalBackup:prepareRestore(item)
+    self:runWithProgress("バックアップの中身を確認中…", function()
+        local entries, present_or_err = inspect_zip(item.path)
+        if not entries then return nil, present_or_err end
+        return { entries = entries, present = present_or_err }
+    end, function(result, err)
+        if err then
+            showInfo("バックアップを確認できませんでした。\n"
+                .. tostring(err), 8)
+            return
+        end
+        if #result.entries == 0 then
+            showInfo("このバックアップには復元できる"
+                .. "ファイルがありません。", 5)
+            return
+        end
+        self:showRestoreCategorySelect(item, result.present)
+    end)
+end
+
+function LocalBackup:showRestoreCategorySelect(item, present)
+    local selected = {}
+    for _, cat in ipairs(CATEGORIES) do
+        if present[cat.id] then selected[cat.id] = true end
+    end
+    local menu
+    local function build_items()
+        local items = {}
+        for _, cat in ipairs(CATEGORIES) do
+            if present[cat.id] then
+                items[#items + 1] = {
+                    text = (selected[cat.id] and "☑ " or "☐ ")
+                        .. cat.label,
+                    callback = function()
+                        selected[cat.id] = not selected[cat.id]
+                        menu:switchItemTable(
+                            "復元する項目を選ぶ", build_items(), 1)
+                    end,
+                }
+            end
+        end
+        items[#items + 1] = {
+            text = "この項目で復元する",
+            callback = function()
+                UIManager:close(menu)
+                self:confirmRestore(item, selected)
+            end,
+        }
+        return items
+    end
+    menu = Menu:new{
+        title = "復元する項目を選ぶ",
+        item_table = build_items(),
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+        close_callback = function() UIManager:close(menu) end,
+    }
+    UIManager:show(menu)
+end
+
+function LocalBackup:confirmRestore(item, selected)
+    local labels = {}
+    for _, cat in ipairs(CATEGORIES) do
+        if selected[cat.id] then labels[#labels + 1] = cat.label end
+    end
+    if #labels == 0 then
+        showInfo("復元する項目が選ばれていません。", 4)
+        return
+    end
+    local text = string.format(
+        "%s のバックアップから復元しますか？\n\n項目: %s\n\n"
+        .. "現在のファイルは上書きされます。"
+        .. "復元前に現在の状態のスナップショットを自動で作るため、"
+        .. "あとから戻すこともできます。",
+        item.label, table.concat(labels, "、"))
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = "復元する",
+        cancel_text = "キャンセル",
+        ok_callback = function()
+            self:doRestore(item, selected)
+        end,
+    })
+end
+
+function LocalBackup:doRestore(item, selected)
+    self:runWithProgress("復元前スナップショットを作成中…",
+        function(progress)
+            local snapshot_path, snapshot_err = self:createBackup(
+                selected, "snapshot", progress)
+            if not snapshot_path then
+                return nil, "スナップショットを作れなかったため、"
+                    .. "復元を中止しました。\n" .. tostring(snapshot_err)
+            end
+            progress("復元中…")
+            local restored, skipped_or_err = self:extractSelected(
+                item.path, selected, function(count, label)
+                    progress(string.format("復元中… %d件\n%s",
+                        count, label))
+                end)
+            if not restored then
+                return nil, tostring(skipped_or_err)
+                    .. "\nスナップショット: " .. snapshot_path
+            end
+            self:pruneBackups()
+            return {
+                restored = restored,
+                skipped = skipped_or_err or 0,
+                snapshot_path = snapshot_path,
+            }
+        end, function(result, err)
+            if err then
+                showInfo("復元に失敗しました。\n" .. tostring(err), 8)
+                return
+            end
+            local text = string.format(
+                "復元が完了しました。%d件を戻しました。\n"
+                .. "反映にはKOReaderの再起動が必要です。\n"
+                .. "今すぐ再起動しますか？",
+                result.restored)
+            if result.skipped > 0 then
+                text = text .. string.format(
+                    "\n※%d件は配置先が決められず戻せませんでした。",
+                    result.skipped)
+            end
+            UIManager:show(ConfirmBox:new{
+                text = text,
+                ok_text = "今すぐ再起動",
+                cancel_text = "あとで",
+                ok_callback = function()
+                    if UIManager.restartKOReader then
+                        return UIManager:restartKOReader()
+                    end
+                    showInfo("自動再起動できませんでした。\n"
+                        .. "KOReaderを手動で再起動してください。", 6)
+                end,
+            })
+        end)
+end
+
+----------------------------------------------------------------------
+-- 保存先・保持数・リマインダーの設定UI
+----------------------------------------------------------------------
+
+function LocalBackup:promptFolder()
+    local essential = self:essentialErrorText()
+    if essential then showInfo(essential, 6) return end
+    local ok, PathChooser = pcall(require, "ui/widget/pathchooser")
+    if not ok or not PathChooser then
+        local dialog
+        dialog = InputDialog:new{
+            title = "保存先フォルダのパス",
+            input = self:backupFolder() or "",
+            input_hint = "/sdcard/koreader/backups",
+            description = "バックアップzipを保存するフォルダのパスを"
+                .. "入力してください。",
+            buttons = {
+                {
+                    {
+                        text = "キャンセル",
+                        id = "close",
+                        callback = function() UIManager:close(dialog) end,
+                    },
+                    {
+                        text = "保存",
+                        is_enter_default = true,
+                        callback = function()
+                            local path = dialog:getInputText()
+                            UIManager:close(dialog)
+                            if path then
+                                path = path:match("^%s*(.-)%s*$")
+                            end
+                            if path and path ~= "" then
+                                self:saveFolder(path)
+                            end
+                        end,
+                    },
+                },
+            },
+        }
+        UIManager:show(dialog)
+        dialog:onShowKeyboard()
+        return
+    end
+    local start = self:backupFolder() or self:homeDir()
+    if not is_dir(start) then start = "/" end
+    local chooser = PathChooser:new{
+        title = "保存先フォルダを選ぶ",
+        select_directory = true,
+        select_file = false,
+        show_files = false,
+        path = start,
+        onConfirm = function(dir)
+            if type(dir) == "string" and dir ~= "" then
+                self:saveFolder(dir)
+            end
+        end,
+    }
+    UIManager:show(chooser)
+end
+
+function LocalBackup:saveFolder(dir)
+    dir = normalize_dir(dir)
+    if not dir then return end
+    if not ensure_dir(dir) then
+        showInfo("フォルダを作れません:\n" .. dir, 5)
+        return
+    end
+    G_reader_settings:saveSetting(SETTING_FOLDER, dir)
+    showInfo("保存先を設定しました。\n" .. dir, 4)
+end
+
+function LocalBackup:showStatus()
+    local last = tonumber(
+        G_reader_settings:readSetting(SETTING_LAST_BACKUP))
+    local list = self:listBackups()
+    local backup_count = 0
+    for _, item in ipairs(list) do
+        if item.kind ~= "snapshot" then
+            backup_count = backup_count + 1
+        end
+    end
+    local keep = self:keepCount()
+    local lines = {
+        "保存先: " .. tostring(self:backupFolder()),
+        string.format("バックアップ: %d件（保持数: %s）",
+            backup_count, keep <= 0 and "無制限" or (keep .. "件")),
+        "最終バックアップ: " .. (last
+            and os.date("%Y-%m-%d %H:%M", last) or "まだありません"),
+    }
+    showInfo(table.concat(lines, "\n"), 8)
+end
+
+----------------------------------------------------------------------
+-- Wi-Fi同期 (旧 lansync.koplugin を統合)
+-- 同期するのは読書位置と著者一覧・著書一覧設定だけ。
+-- 表示設定と書籍ファイルは同期しない。
+----------------------------------------------------------------------
+
+-- 題名・著者の照合用正規化 (booksearch と同じ考え方の簡易版:
+-- 小文字化と空白除去。全角/かな変換はしない)
+local function normalize(text)
+    if type(text) ~= "string" then return "" end
+    local out = text:lower():gsub("%s+", "")
+    out = out:gsub("\227\128\128", "") -- 全角空白
+    return out
+end
+
+local function filename_of(path)
+    if type(path) ~= "string" then return "" end
+    return path:match("([^/\\]+)$") or path
+end
+
+-- 読書位置エントリの識別キー。hash優先、次に題名＋著者、最後にファイル名。
+local function position_key(entry)
+    if type(entry) ~= "table" then return nil end
+    if type(entry.hash) == "string" and entry.hash ~= "" then
+        return "hash:" .. entry.hash
+    end
+    local title = normalize(entry.title)
+    if title ~= "" then
+        return "ta:" .. title .. "\n" .. normalize(entry.authors)
+    end
+    local fn = normalize(entry.filename)
+    if fn ~= "" then return "file:" .. fn end
+    return nil
+end
+
+local function valid_position(entry)
+    if type(entry) ~= "table" then return false end
+    if not position_key(entry) then return false end
+    local pct = tonumber(entry.percent)
+    local xp = entry.xpointer
+    if pct == nil and type(xp) ~= "string" then return false end
+    if pct ~= nil and (pct < 0 or pct > 1) then return false end
+    return true
+end
+
+-- 2つの位置のうち採用する方を返す。進んでいる方、ほぼ同じなら新しい方。
+local function pick_position(a, b)
+    if not valid_position(a) then return b end
+    if not valid_position(b) then return a end
+    local pa = tonumber(a.percent) or 0
+    local pb = tonumber(b.percent) or 0
+    if math.abs(pa - pb) > 0.001 then
+        return pa > pb and a or b
+    end
+    local ta = tonumber(a.updated_at) or 0
+    local tb = tonumber(b.updated_at) or 0
+    if ta ~= tb then return ta > tb and a or b end
+    -- 同点なら xpointer のある方
+    if type(a.xpointer) == "string" and type(b.xpointer) ~= "string" then
+        return a
+    end
+    return b
+end
+
+-- 位置リスト同士を統合する。戻り値: 統合リスト, 統計
+local function merge_positions(local_list, remote_list)
+    local by_key, order = {}, {}
+    local stats = { local_only = 0, remote_only = 0, both = 0, invalid = 0 }
+    local function add(entry, side)
+        if not valid_position(entry) then
+            stats.invalid = stats.invalid + 1
+            return
+        end
+        local key = position_key(entry)
+        if by_key[key] then
+            by_key[key].entry = pick_position(by_key[key].entry, entry)
+            if by_key[key].side ~= side then
+                by_key[key].side = "both"
+            end
+        else
+            by_key[key] = { entry = entry, side = side }
+            order[#order + 1] = key
+        end
+    end
+    for _, e in ipairs(local_list or {}) do add(e, "local") end
+    for _, e in ipairs(remote_list or {}) do add(e, "remote") end
+    local merged = {}
+    for _, key in ipairs(order) do
+        merged[#merged + 1] = by_key[key].entry
+        local side = by_key[key].side
+        if side == "local" then stats.local_only = stats.local_only + 1
+        elseif side == "remote" then stats.remote_only = stats.remote_only + 1
+        else stats.both = stats.both + 1 end
+    end
+    return merged, stats
+end
+
+local function deep_equal(a, b)
+    if type(a) ~= type(b) then return false end
+    if type(a) ~= "table" then return a == b end
+    for k, v in pairs(a) do
+        if not deep_equal(v, b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
+
+-- booksearch設定の統合。
+-- local_data / remote_data: {orders, sort_modes, author_history,
+--   author_history_seq, author_list_sort_mode}
+-- local_mtime / remote_mtime: booksearch_order.lua の更新日時
+local function merge_booksearch(local_data, remote_data,
+        local_mtime, remote_mtime)
+    local_data = type(local_data) == "table" and local_data or {}
+    remote_data = type(remote_data) == "table" and remote_data or {}
+    local remote_newer = (tonumber(remote_mtime) or 0)
+        > (tonumber(local_mtime) or 0)
+    local merged = {
+        orders = {}, sort_modes = {}, author_history = {},
+    }
+    local stats = { authors = 0, conflicts = 0 }
+    -- 手動順: 著者ごとに統合、競合は新しいファイル側
+    local seen = {}
+    for _, side in ipairs({ local_data, remote_data }) do
+        for key in pairs(type(side.orders) == "table" and side.orders or {}) do
+            seen[key] = true
+        end
+    end
+    for key in pairs(seen) do
+        local l = type(local_data.orders) == "table"
+            and local_data.orders[key] or nil
+        local r = type(remote_data.orders) == "table"
+            and remote_data.orders[key] or nil
+        if l and r and not deep_equal(l, r) then
+            stats.conflicts = stats.conflicts + 1
+            merged.orders[key] = remote_newer and r or l
+        else
+            merged.orders[key] = l or r
+        end
+        stats.authors = stats.authors + 1
+    end
+    -- 並び順モード: キーごとに統合、競合は新しいファイル側
+    local mode_keys = {}
+    for _, side in ipairs({ local_data, remote_data }) do
+        for key in pairs(type(side.sort_modes) == "table"
+                and side.sort_modes or {}) do
+            mode_keys[key] = true
+        end
+    end
+    for key in pairs(mode_keys) do
+        local l = type(local_data.sort_modes) == "table"
+            and local_data.sort_modes[key] or nil
+        local r = type(remote_data.sort_modes) == "table"
+            and remote_data.sort_modes[key] or nil
+        if l and r and l ~= r then
+            merged.sort_modes[key] = remote_newer and r or l
+        else
+            merged.sort_modes[key] = l or r
+        end
+    end
+    -- 著者履歴: 著者ごとに新しい方
+    local hist_keys = {}
+    for _, side in ipairs({ local_data, remote_data }) do
+        for key in pairs(type(side.author_history) == "table"
+                and side.author_history or {}) do
+            hist_keys[key] = true
+        end
+    end
+    for key in pairs(hist_keys) do
+        local l = type(local_data.author_history) == "table"
+            and local_data.author_history[key] or nil
+        local r = type(remote_data.author_history) == "table"
+            and remote_data.author_history[key] or nil
+        if l and r then
+            local lt = type(l) == "table"
+                and (tonumber(l.last_opened) or 0) or 0
+            local rt = type(r) == "table"
+                and (tonumber(r.last_opened) or 0) or 0
+            if lt ~= rt then
+                merged.author_history[key] = lt > rt and l or r
+            else
+                local ls = type(l) == "table" and (tonumber(l.seq) or 0) or 0
+                local rs = type(r) == "table" and (tonumber(r.seq) or 0) or 0
+                merged.author_history[key] = ls >= rs and l or r
+            end
+        else
+            merged.author_history[key] = l or r
+        end
+    end
+    merged.author_history_seq = math.max(
+        tonumber(local_data.author_history_seq) or 0,
+        tonumber(remote_data.author_history_seq) or 0)
+    if local_data.author_list_sort_mode
+            and remote_data.author_list_sort_mode
+            and local_data.author_list_sort_mode
+                ~= remote_data.author_list_sort_mode then
+        merged.author_list_sort_mode = remote_newer
+            and remote_data.author_list_sort_mode
+            or local_data.author_list_sort_mode
+    else
+        merged.author_list_sort_mode = local_data.author_list_sort_mode
+            or remote_data.author_list_sort_mode or "name"
+    end
+    return merged, stats
+end
+
+-- 送受信用に検索キーを変換する (JSONキーに \0 を入れないため)
+local function booksearch_to_wire(data)
+    if type(data) ~= "table" then return data end
+    local out = {}
+    for k, v in pairs(data) do out[k] = v end
+    if type(data.sort_modes) == "table" then
+        local modes = {}
+        for k, v in pairs(data.sort_modes) do
+            modes[k == SEARCH_KEY_LOCAL and SEARCH_KEY_WIRE or k] = v
+        end
+        out.sort_modes = modes
+    end
+    return out
+end
+
+local function booksearch_from_wire(data)
+    if type(data) ~= "table" then return data end
+    local out = {}
+    for k, v in pairs(data) do out[k] = v end
+    if type(data.sort_modes) == "table" then
+        local modes = {}
+        for k, v in pairs(data.sort_modes) do
+            modes[k == SEARCH_KEY_WIRE and SEARCH_KEY_LOCAL or k] = v
+        end
+        out.sort_modes = modes
+    end
+    return out
+end
+
+local function valid_code(code)
+    return type(code) == "string" and code:match("^%d%d%d%d%d?%d?%d?%d?$") ~= nil
+end
+
+local function code_matches(expected, given)
+    if not valid_code(expected) or type(given) ~= "string" then
+        return false
+    end
+    return expected == given
+end
+
+----------------------------------------------------------------------
+-- Wi-Fi同期: ローカルデータの収集と適用
+----------------------------------------------------------------------
+
+function LocalBackup:syncEssentialErrorText()
+    if #essential_errors > 0 or #sync_essential_errors > 0 then
+        local failed = {}
+        for _, name in ipairs(essential_errors) do
+            failed[#failed + 1] = name
+        end
+        for _, name in ipairs(sync_essential_errors) do
+            failed[#failed + 1] = name
+        end
+        return "必須モジュールを読み込めなかったため、"
+            .. "Wi-Fi同期は使えません。\n"
+            .. table.concat(failed, ", ")
+    end
+    if not socket or not socket.tcp or not socket.udp then
+        return "LuaSocket (socket) が使えないため同期できません。"
+    end
+    if not json then
+        return "JSONモジュール (rapidjson等) が使えないため同期できません。"
+    end
+    return nil
+end
+
+function LocalBackup:pairingCode()
+    local code = G_reader_settings:readSetting(SETTING_SYNC_CODE)
+    if valid_code(code) then return code end
+    math.randomseed(os.time() + math.floor((os.clock() or 0) * 1000))
+    code = string.format("%06d", math.random(0, 999999))
+    G_reader_settings:saveSetting(SETTING_SYNC_CODE, code)
+    return code
+end
+
+function LocalBackup:deviceName()
+    local name = G_reader_settings:readSetting(SETTING_SYNC_DEVICE_NAME)
+    if type(name) == "string" and name ~= "" then return name end
+    local ok, model = pcall(function() return Device.model end)
+    if ok and type(model) == "string" and model ~= "" then
+        return model
+    end
+    return "KOReader端末"
+end
+
+function LocalBackup:settingsDir()
+    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
+    if ok and type(dir) == "string" and dir ~= "" then return dir end
+    local ok2, data = pcall(function() return DataStorage:getDataDir() end)
+    if ok2 and type(data) == "string" then return data .. "/settings" end
+    return nil
+end
+
+function LocalBackup:booksearchPath()
+    local dir = self:settingsDir()
+    return dir and (dir .. "/booksearch_order.lua") or nil
+end
+
+function LocalBackup:readBooksearch()
+    local path = self:booksearchPath()
+    local data = {
+        orders = {}, sort_modes = {}, author_history = {},
+        author_history_seq = 0, author_list_sort_mode = "name",
+    }
+    local mtime = 0
+    if path and is_file(path) then
+        local attr = lfs.attributes(path)
+        mtime = attr and attr.modification or 0
+        local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
+        if ok and settings then
+            for _, key in ipairs({ "orders", "sort_modes",
+                    "author_history", "author_history_seq",
+                    "author_list_sort_mode" }) do
+                local ok_read, value = pcall(function()
+                    return settings:readSetting(key)
+                end)
+                if ok_read and value ~= nil then data[key] = value end
+            end
+        end
+    end
+    return data, mtime
+end
+
+function LocalBackup:writeBooksearch(data)
+    local path = self:booksearchPath()
+    if not path then return false, "設定フォルダが取得できません" end
+    local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
+    if not ok or not settings then
+        return false, "booksearch_order.lua を開けません"
+    end
+    local ok_write, err = pcall(function()
+        settings:saveSetting("orders", data.orders or {})
+        settings:saveSetting("sort_modes", data.sort_modes or {})
+        settings:saveSetting("author_history", data.author_history or {})
+        settings:saveSetting("author_history_seq",
+            math.floor(tonumber(data.author_history_seq) or 0))
+        settings:saveSetting("author_list_sort_mode",
+            data.author_list_sort_mode or "name")
+        settings:flush()
+    end)
+    if not ok_write then return false, tostring(err) end
+    return true
+end
+
+local function doc_path_from_sidecar(sidecar_file)
+    local ok, settings = pcall(DocSettings.openSettingsFile, sidecar_file)
+    if ok and settings and settings.data
+            and type(settings.data.doc_path) == "string" then
+        return settings.data.doc_path
+    end
+    return nil
+end
+
+local function is_metadata_file(name)
+    return name:match("^metadata%..+%.lua$") ~= nil
+end
+
+-- 対象書籍パスを集める (履歴 + docsettings + ホーム配下.sdr + 現在の本)
+function LocalBackup:collectBookPaths()
+    local seen, candidates = {}, {}
+    local history_time = {}
+    local function add(path)
+        if type(path) ~= "string" or path == "" then return end
+        if not seen[path] then
+            seen[path] = true
+            candidates[#candidates + 1] = path
+        end
+    end
+    local ok_hist, ReadHistory = pcall(require, "readhistory")
+    if ok_hist and ReadHistory and type(ReadHistory.hist) == "table" then
+        for _, item in ipairs(ReadHistory.hist) do
+            if type(item) == "table" then
+                add(item.file)
+                if type(item.file) == "string"
+                        and type(item.time) == "number" then
+                    history_time[item.file] = item.time
+                end
+            end
+        end
+    end
+    local count = 0
+    local function scan(root, only_sdr)
+        if not is_dir(root) then return end
+        local stack = { { path = root, depth = 0 } }
+        while #stack > 0 do
+            local item = table.remove(stack)
+            local ok, iter, dir_obj = pcall(lfs.dir, item.path)
+            if ok then
+                for entry in iter, dir_obj do
+                    if entry ~= "." and entry ~= ".." then
+                        count = count + 1
+                        if count > 30000 then return end
+                        local full = item.path .. "/" .. entry
+                        local mode = lfs.attributes(full, "mode")
+                        if mode == "directory" then
+                            if entry:match("%.sdr$") then
+                                local ok2, iter2, obj2 = pcall(lfs.dir, full)
+                                if ok2 then
+                                    for name in iter2, obj2 do
+                                        if is_metadata_file(name) then
+                                            add(doc_path_from_sidecar(
+                                                full .. "/" .. name))
+                                        end
+                                    end
+                                end
+                            elseif item.depth < 8
+                                    and entry:sub(1, 1) ~= "." then
+                                stack[#stack + 1] = {
+                                    path = full, depth = item.depth + 1 }
+                            end
+                        elseif mode == "file" and not only_sdr
+                                and is_metadata_file(entry) then
+                            add(doc_path_from_sidecar(full))
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local ok_dir, doc_dir = pcall(function()
+        return DataStorage:getDocSettingsDir() end)
+    if ok_dir then scan(doc_dir, false) end
+    local ok_hash, hash_dir = pcall(function()
+        return DataStorage:getDocSettingsHashDir() end)
+    if ok_hash then scan(hash_dir, false) end
+    local home_dir = G_reader_settings:readSetting("home_dir")
+    if type(home_dir) == "string" and is_dir(home_dir) then
+        scan(home_dir, true)
+    end
+    local current = self.ui and self.ui.document
+        and self.ui.document.file
+    if current then add(current) end
+    local targets = {}
+    for _, path in ipairs(candidates) do
+        if is_file(path) then
+            local ok_side, has = pcall(function()
+                return DocSettings:hasSidecarFile(path) end)
+            if ok_side and has then
+                targets[#targets + 1] = path
+            end
+        end
+    end
+    table.sort(targets)
+    return targets, history_time
+end
+
+-- 1冊分の位置エントリを作る。表示設定は含めない。
+function LocalBackup:positionEntry(file, history_time)
+    local current = self.ui and self.ui.document
+        and self.ui.document.file
+    local is_current = current == file
+    local ds
+    if is_current and self.ui.doc_settings then
+        ds = self.ui.doc_settings
+    else
+        local ok, opened = pcall(function() return DocSettings:open(file) end)
+        if not ok or not opened then return nil end
+        ds = opened
+    end
+    local data = ds.data or {}
+    local percent = tonumber(data.percent_finished)
+    local xpointer = data.last_xpointer
+    if is_current and self.ui.getCurrentPage and self.ui.document then
+        local ok_page, page = pcall(function()
+            return self.ui:getCurrentPage() end)
+        local ok_total, total = pcall(function()
+            return self.ui.document:getPageCount() end)
+        if ok_page and ok_total and type(page) == "number"
+                and type(total) == "number" and total > 0 then
+            percent = page / total
+        end
+        if self.ui.rolling and self.ui.rolling.getLastProgress then
+            local ok_xp, xp = pcall(function()
+                return self.ui.rolling:getLastProgress() end)
+            if ok_xp and type(xp) == "string" then xpointer = xp end
+        end
+    end
+    if percent == nil and type(xpointer) ~= "string" then
+        return nil
+    end
+    local props = type(data.doc_props) == "table" and data.doc_props or {}
+    local title = type(props.title) == "string" and props.title ~= ""
+        and props.title or filename_of(file)
+    return {
+        hash = type(data.partial_md5_checksum) == "string"
+            and data.partial_md5_checksum or nil,
+        title = title,
+        authors = type(props.authors) == "string" and props.authors or "",
+        filename = filename_of(file),
+        percent = percent,
+        xpointer = type(xpointer) == "string" and xpointer or nil,
+        updated_at = history_time and history_time[file] or 0,
+        -- 適用側の対応付け用 (送信されても相手のパスとしては使わない)
+        _local_path = file,
+    }
+end
+
+function LocalBackup:collectPositions()
+    local paths, history_time = self:collectBookPaths()
+    local entries = {}
+    for _, file in ipairs(paths) do
+        local entry = self:positionEntry(file, history_time)
+        if entry then entries[#entries + 1] = entry end
+    end
+    return entries
+end
+
+-- 統合済み位置をローカルへ適用する。
+-- 戻り値: 適用数, 対象外(端末に無い/開いている本)数
+function LocalBackup:applyPositions(merged)
+    local local_entries = self:collectPositions()
+    -- ローカル本の索引: hash / 題名+著者(一意) / ファイル名(一意)
+    local by_hash, by_ta, by_file = {}, {}, {}
+    local function index(map, key, entry)
+        if key == "" then return end
+        if map[key] == nil then map[key] = entry
+        else map[key] = false end
+    end
+    for _, entry in ipairs(local_entries) do
+        if entry.hash then by_hash[entry.hash] = entry end
+        index(by_ta, normalize(entry.title) .. "\n"
+            .. normalize(entry.authors), entry)
+        index(by_file, normalize(entry.filename), entry)
+    end
+    local current = self.ui and self.ui.document
+        and self.ui.document.file
+    local applied, skipped = 0, 0
+    for _, entry in ipairs(merged or {}) do
+        local local_entry = nil
+        if entry.hash and by_hash[entry.hash] then
+            local_entry = by_hash[entry.hash]
+        end
+        if not local_entry then
+            local cand = by_ta[normalize(entry.title) .. "\n"
+                .. normalize(entry.authors)]
+            if cand then local_entry = cand end
+        end
+        if not local_entry then
+            local cand = by_file[normalize(entry.filename)]
+            if cand then local_entry = cand end
+        end
+        if not local_entry or not local_entry._local_path then
+            skipped = skipped + 1
+        elseif current and local_entry._local_path == current then
+            -- 開いている本は上書きしない (閉じる時に戻ってしまうため)
+            skipped = skipped + 1
+        else
+            local winner = pick_position(local_entry, entry)
+            if winner == entry
+                    and not deep_equal(
+                        { percent = local_entry.percent,
+                          xpointer = local_entry.xpointer },
+                        { percent = entry.percent,
+                          xpointer = entry.xpointer }) then
+                local ok, ds = pcall(function()
+                    return DocSettings:open(local_entry._local_path) end)
+                if ok and ds then
+                    local ok_write = pcall(function()
+                        if type(entry.xpointer) == "string" then
+                            ds:saveSetting("last_xpointer", entry.xpointer)
+                        end
+                        if tonumber(entry.percent) then
+                            ds:saveSetting("percent_finished",
+                                tonumber(entry.percent))
+                        end
+                        -- last_page は端末の文字サイズ等で変わるため書かない
+                        ds:flush()
+                    end)
+                    if ok_write then applied = applied + 1
+                    else skipped = skipped + 1 end
+                else
+                    skipped = skipped + 1
+                end
+            end
+        end
+    end
+    return applied, skipped
+end
+
+-- 送信ペイロードを作る (_local_path は除く)
+function LocalBackup:buildPayload()
+    local positions = {}
+    for _, entry in ipairs(self:collectPositions()) do
+        local copy = {}
+        for k, v in pairs(entry) do
+            if k ~= "_local_path" then copy[k] = v end
+        end
+        positions[#positions + 1] = copy
+    end
+    local booksearch, mtime = self:readBooksearch()
+    return {
+        positions = positions,
+        booksearch = booksearch_to_wire(booksearch),
+        booksearch_mtime = mtime,
+    }
+end
+
+-- 相手ペイロードと統合してローカルへ適用し、統合結果を返す
+function LocalBackup:mergeAndApply(remote_payload)
+    local local_payload = self:buildPayload()
+    local merged_positions, pos_stats = merge_positions(
+        local_payload.positions, remote_payload.positions)
+    local local_bs, local_mtime = self:readBooksearch()
+    local merged_bs, bs_stats = merge_booksearch(
+        local_bs, booksearch_from_wire(remote_payload.booksearch),
+        local_mtime, remote_payload.booksearch_mtime)
+    local applied, skipped = self:applyPositions(merged_positions)
+    local bs_ok, bs_err = self:writeBooksearch(merged_bs)
+    return {
+        positions = merged_positions,
+        booksearch = booksearch_to_wire(merged_bs),
+        booksearch_mtime = os.time(),
+    }, {
+        positions_total = #merged_positions,
+        positions_applied = applied,
+        positions_skipped = skipped,
+        pos_stats = pos_stats,
+        bs_stats = bs_stats,
+        booksearch_ok = bs_ok,
+        booksearch_err = bs_err,
+    }
+end
+
+----------------------------------------------------------------------
+-- 通信 (UDP発見 + TCP同期)
+----------------------------------------------------------------------
+
+local function encode_json(tbl)
+    local ok, text = pcall(json.encode, tbl)
+    if ok and type(text) == "string" then return text end
+    return nil
+end
+
+local function decode_json(text)
+    if type(text) ~= "string" then return nil end
+    local ok, value = pcall(json.decode, text)
+    if ok and type(value) == "table" then return value end
+    return nil
+end
+
+-- 長さヘッダ付きでJSONを送る
+local function send_message(conn, tbl)
+    local text = encode_json(tbl)
+    if not text then return false, "JSON化に失敗しました" end
+    if #text > SYNC_MAX_PAYLOAD then
+        return false, "同期データが大きすぎます"
+    end
+    local ok, err = conn:send(string.format("%d\n", #text))
+    if not ok then return false, tostring(err) end
+    ok, err = conn:send(text)
+    if not ok then return false, tostring(err) end
+    return true
+end
+
+local function receive_message(conn)
+    local header, err = conn:receive("*l")
+    if not header then return nil, tostring(err) end
+    local length = tonumber(header)
+    if not length or length <= 0 or length > SYNC_MAX_PAYLOAD then
+        return nil, "不正なデータ長です"
+    end
+    local body, err2 = conn:receive(length)
+    if not body then return nil, tostring(err2) end
+    local value = decode_json(body)
+    if not value then return nil, "JSONを読み取れません" end
+    return value
+end
+
+function LocalBackup:localIP()
+    if not socket then return nil end
+    local ok, ip = pcall(function()
+        local udp = socket.udp()
+        udp:setpeername("8.8.8.8", 80)
+        local addr = udp:getsockname()
+        udp:close()
+        return addr
+    end)
+    if ok and type(ip) == "string" and ip ~= "0.0.0.0" then
+        return ip
+    end
+    local ok2, ip2 = pcall(function()
+        return socket.dns.toip(socket.dns.gethostname())
+    end)
+    if ok2 and type(ip2) == "string" then return ip2 end
+    return nil
+end
+
+-- UDPブロードキャストで相手を探す。戻り値: { {name=, ip=}, ... }
+function LocalBackup:discoverPeers(timeout_sec)
+    local peers, seen = {}, {}
+    local udp = socket.udp()
+    if not udp then return peers end
+    pcall(function() udp:setoption("broadcast", true) end)
+    pcall(function() udp:setsockname("*", 0) end)
+    udp:settimeout(0.2)
+    local message = encode_json({
+        type = "lansync_discover", protocol = SYNC_PROTOCOL,
+        name = self:deviceName(),
+    }) or "lansync_discover"
+    pcall(function() udp:sendto(message, "255.255.255.255", SYNC_PORT) end)
+    local my_ip = self:localIP()
+    local deadline = os.time() + (timeout_sec or 2)
+    while os.time() < deadline do
+        local data, ip = udp:receivefrom()
+        if data and ip and ip ~= my_ip and not seen[ip] then
+            local value = decode_json(data)
+            if value and value.type == "lansync_here" then
+                seen[ip] = true
+                peers[#peers + 1] = {
+                    ip = ip,
+                    name = type(value.name) == "string"
+                        and value.name or ip,
+                }
+            end
+        end
+    end
+    udp:close()
+    return peers
+end
+
+-- クライアント側: 相手へ接続して同期する
+function LocalBackup:syncWithPeer(ip)
+    local essential = self:syncEssentialErrorText()
+    if essential then showInfo(essential, 6) return end
+    showInfo("同期中…\n相手: " .. ip, 3)
+    local conn, err = socket.tcp()
+    if not conn then
+        showInfo("接続を作れませんでした。", 5)
+        return
+    end
+    conn:settimeout(10)
+    local ok, connect_err = conn:connect(ip, SYNC_PORT)
+    if not ok then
+        conn:close()
+        showInfo("相手に接続できませんでした。\n"
+            .. "相手側で「受付を開始」しているか、"
+            .. "同じWi-Fiか確認してください。\n"
+            .. tostring(connect_err), 8)
+        return
+    end
+    local sent, send_err = send_message(conn, {
+        type = "lansync_sync",
+        protocol = SYNC_PROTOCOL,
+        code = self:pairingCode(),
+        name = self:deviceName(),
+        payload = self:buildPayload(),
+    })
+    if not sent then
+        conn:close()
+        showInfo("送信に失敗しました。\n" .. tostring(send_err), 8)
+        return
+    end
+    local response, recv_err = receive_message(conn)
+    conn:close()
+    if not response then
+        showInfo("相手からの応答を受け取れませんでした。\n"
+            .. tostring(recv_err), 8)
+        return
+    end
+    if response.type == "lansync_error" then
+        showInfo("同期できませんでした。\n"
+            .. tostring(response.message or "相手が拒否しました"), 8)
+        return
+    end
+    if response.type ~= "lansync_result"
+            or type(response.payload) ~= "table" then
+        showInfo("相手の応答が不正です。", 8)
+        return
+    end
+    local _, stats = self:mergeAndApply(response.payload)
+    G_reader_settings:saveSetting(SETTING_SYNC_LAST, os.time())
+    self:showSyncResult(response.name, stats)
+end
+
+function LocalBackup:showSyncResult(peer_name, stats)
+    local lines = {
+        "同期が終わりました。",
+        "相手: " .. tostring(peer_name or "不明"),
+        string.format("読書位置: 全%d冊（この端末へ適用 %d冊、"
+            .. "対象外 %d冊）",
+            stats.positions_total, stats.positions_applied,
+            stats.positions_skipped),
+        string.format("著者・著書一覧設定: 著者%d件を統合",
+            stats.bs_stats and stats.bs_stats.authors or 0),
+    }
+    if not stats.booksearch_ok then
+        lines[#lines + 1] = "設定の保存に失敗: "
+            .. tostring(stats.booksearch_err)
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "著者一覧の表示へ反映するには、"
+        .. "KOReaderの再起動が必要な場合があります。"
+    showInfo(table.concat(lines, "\n"), 10)
+end
+
+-- サーバー側: 受付を開始する (非ブロッキングでポーリング)
+function LocalBackup:startReceiving()
+    local essential = self:syncEssentialErrorText()
+    if essential then showInfo(essential, 6) return end
+    if self._server then
+        showInfo("すでに受付中です。", 4)
+        return
+    end
+    local server, err = socket.tcp()
+    if not server then
+        showInfo("受付を開始できませんでした。", 5)
+        return
+    end
+    pcall(function() server:setoption("reuseaddr", true) end)
+    local ok, bind_err = server:bind("*", SYNC_PORT)
+    if not ok then
+        server:close()
+        showInfo("受付を開始できませんでした。\n"
+            .. tostring(bind_err or err), 8)
+        return
+    end
+    server:listen(1)
+    server:settimeout(0)
+    local udp = socket.udp()
+    if udp then
+        pcall(function() udp:setsockname("*", SYNC_PORT) end)
+        udp:settimeout(0)
+    end
+    self._server = server
+    self._udp = udp
+    self._receive_deadline = os.time() + 180
+    local ip = self:localIP() or "不明"
+    local dialog
+    dialog = ConfirmBox:new{
+        text = string.format(
+            "同期の受付中です。\n\n"
+            .. "この端末: %s\nIPアドレス: %s\n"
+            .. "ペアリングコード: %s\n\n"
+            .. "もう一方の端末で「同期相手を探して同期」を"
+            .. "実行してください。\n"
+            .. "3分で自動的に受付を終了します。",
+            self:deviceName(), ip, self:pairingCode()),
+        ok_text = "受付をやめる",
+        cancel_text = "閉じる（受付は続く）",
+        ok_callback = function()
+            self:stopReceiving()
+            showInfo("受付を終了しました。", 3)
+        end,
+    }
+    self._receive_dialog = dialog
+    UIManager:show(dialog)
+    self:pollReceiving()
+end
+
+function LocalBackup:stopReceiving()
+    if self._server then
+        pcall(function() self._server:close() end)
+        self._server = nil
+    end
+    if self._udp then
+        pcall(function() self._udp:close() end)
+        self._udp = nil
+    end
+    if self._receive_dialog then
+        pcall(function() UIManager:close(self._receive_dialog) end)
+        self._receive_dialog = nil
+    end
+end
+
+function LocalBackup:pollReceiving()
+    if not self._server then return end
+    if os.time() > (self._receive_deadline or 0) then
+        self:stopReceiving()
+        showInfo("受付時間を過ぎたため終了しました。", 4)
+        return
+    end
+    -- 発見要求への応答
+    if self._udp then
+        for _ = 1, 4 do
+            local data, ip, port = self._udp:receivefrom()
+            if not data then break end
+            local value = decode_json(data)
+            if value and value.type == "lansync_discover" and ip and port then
+                local reply = encode_json({
+                    type = "lansync_here", protocol = SYNC_PROTOCOL,
+                    name = self:deviceName(),
+                })
+                if reply then
+                    pcall(function()
+                        self._udp:sendto(reply, ip, port) end)
+                end
+            end
+        end
+    end
+    local conn = self._server:accept()
+    if conn then
+        conn:settimeout(10)
+        local request, recv_err = receive_message(conn)
+        if not request then
+            pcall(function()
+                send_message(conn, {
+                    type = "lansync_error",
+                    message = "データを受け取れませんでした: "
+                        .. tostring(recv_err),
+                })
+            end)
+            conn:close()
+        elseif request.type ~= "lansync_sync"
+                or request.protocol ~= SYNC_PROTOCOL
+                or type(request.payload) ~= "table" then
+            send_message(conn, {
+                type = "lansync_error",
+                message = "対応していない同期要求です",
+            })
+            conn:close()
+        elseif not code_matches(self:pairingCode(), request.code) then
+            send_message(conn, {
+                type = "lansync_error",
+                message = "ペアリングコードが合いません。"
+                    .. "両端末で同じコードを設定してください",
+            })
+            conn:close()
+            showInfo("ペアリングコードが合わない同期要求を"
+                .. "拒否しました。", 6)
+        else
+            local merged, stats = self:mergeAndApply(request.payload)
+            send_message(conn, {
+                type = "lansync_result",
+                protocol = SYNC_PROTOCOL,
+                name = self:deviceName(),
+                payload = merged,
+            })
+            conn:close()
+            G_reader_settings:saveSetting(SETTING_SYNC_LAST, os.time())
+            self:stopReceiving()
+            self:showSyncResult(request.name, stats)
+            return
+        end
+    end
+    if UIManager.scheduleIn then
+        UIManager:scheduleIn(0.5, function()
+            pcall(function() self:pollReceiving() end)
+        end)
+    end
+end
+
+----------------------------------------------------------------------
+-- UI
+----------------------------------------------------------------------
+
+function LocalBackup:findAndSync()
+    local essential = self:syncEssentialErrorText()
+    if essential then showInfo(essential, 6) return end
+    showInfo("同期相手を探しています…", 3)
+    local peers = self:discoverPeers(2)
+    if #peers == 0 then
+        showInfo("相手が見つかりませんでした。\n"
+            .. "相手側で「受付を開始」してから、"
+            .. "もう一度試してください。\n"
+            .. "見つからない場合はIPアドレスの直接入力も使えます。", 8)
+        return
+    end
+    if #peers == 1 then
+        self:syncWithPeer(peers[1].ip)
+        return
+    end
+    local items = {}
+    for _, peer in ipairs(peers) do
+        local ip = peer.ip
+        items[#items + 1] = {
+            text = string.format("%s (%s)", peer.name, peer.ip),
+            callback = function() self:syncWithPeer(ip) end,
+        }
+    end
+    local menu
+    menu = Menu:new{
+        title = "同期相手を選ぶ",
+        item_table = items,
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+        close_callback = function() UIManager:close(menu) end,
+    }
+    UIManager:show(menu)
+end
+
+function LocalBackup:promptPeerIP()
+    local dialog
+    dialog = InputDialog:new{
+        title = "相手のIPアドレス",
+        input = "",
+        input_hint = "192.168.1.10",
+        description = "受付中の相手端末に表示された"
+            .. "IPアドレスを入力してください。",
+        buttons = {
+            {
+                {
+                    text = "キャンセル",
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = "同期する",
+                    is_enter_default = true,
+                    callback = function()
+                        local ip = dialog:getInputText() or ""
+                        ip = ip:match("^%s*(.-)%s*$") or ""
+                        UIManager:close(dialog)
+                        if ip:match("^%d+%.%d+%.%d+%.%d+$") then
+                            self:syncWithPeer(ip)
+                        else
+                            showInfo("IPアドレスの形式が正しくありません。", 5)
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function LocalBackup:promptCode()
+    local dialog
+    dialog = InputDialog:new{
+        title = "ペアリングコード",
+        input = self:pairingCode(),
+        input_hint = "6桁の数字",
+        description = "両方の端末で同じ4〜8桁の数字を"
+            .. "設定してください。",
+        buttons = {
+            {
+                {
+                    text = "キャンセル",
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = "保存",
+                    is_enter_default = true,
+                    callback = function()
+                        local code = dialog:getInputText() or ""
+                        code = code:match("^%s*(.-)%s*$") or ""
+                        UIManager:close(dialog)
+                        if valid_code(code) then
+                            G_reader_settings:saveSetting(
+                                SETTING_SYNC_CODE, code)
+                            showInfo("ペアリングコードを設定しました。", 4)
+                        else
+                            showInfo("4〜8桁の数字で入力してください。", 5)
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function LocalBackup:promptDeviceName()
+    local dialog
+    dialog = InputDialog:new{
+        title = "この端末の名前",
+        input = self:deviceName(),
+        description = "相手を探したときに表示される名前です。",
+        buttons = {
+            {
+                {
+                    text = "キャンセル",
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = "保存",
+                    is_enter_default = true,
+                    callback = function()
+                        local name = dialog:getInputText() or ""
+                        name = name:match("^%s*(.-)%s*$") or ""
+                        UIManager:close(dialog)
+                        if name ~= "" then
+                            G_reader_settings:saveSetting(
+                                SETTING_SYNC_DEVICE_NAME, name)
+                            showInfo("端末名を設定しました。", 4)
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function LocalBackup:showSyncStatus()
+    local last = tonumber(
+        G_reader_settings:readSetting(SETTING_SYNC_LAST))
+    local lines = {
+        "この端末: " .. self:deviceName(),
+        "IPアドレス: " .. tostring(self:localIP() or "不明"),
+        "ペアリングコード: " .. self:pairingCode(),
+        "最終同期: " .. (last
+            and os.date("%Y-%m-%d %H:%M", last) or "まだありません"),
+        "",
+        "同期するもの: 読書位置、著者一覧・著書一覧の設定",
+        "同期しないもの: 文字の大きさ・余白などの表示設定、本のファイル",
+    }
+    showInfo(table.concat(lines, "\n"), 10)
+end
+
+----------------------------------------------------------------------
+-- リマインダー
+----------------------------------------------------------------------
+
+function LocalBackup:checkReminder()
+    local days = self:reminderDays()
+    if days <= 0 then return end
+    local last = tonumber(
+        G_reader_settings:readSetting(SETTING_LAST_BACKUP))
+    if not reminder_due(last, os.time(), days) then return end
+    local today = os.date("%Y-%m-%d")
+    if G_reader_settings:readSetting(SETTING_LAST_REMIND) == today then
+        return
+    end
+    G_reader_settings:saveSetting(SETTING_LAST_REMIND, today)
+    UIManager:show(ConfirmBox:new{
+        text = string.format(
+            "前回のバックアップから%d日以上経っています。\n"
+            .. "今すぐバックアップしますか？", days),
+        ok_text = "今すぐバックアップ",
+        cancel_text = "後で",
+        ok_callback = function()
+            self:confirmAndBackup()
+        end,
+    })
+end
+
+----------------------------------------------------------------------
+-- メニュー登録
+----------------------------------------------------------------------
+
+function LocalBackup:init()
+    if self.ui and self.ui.menu
+            and type(self.ui.menu.registerToMainMenu) == "function" then
+        local ok, err = pcall(self.ui.menu.registerToMainMenu,
+            self.ui.menu, self)
+        if not ok then
+            logger.warn("LocalBackup: registerToMainMenu failed", err)
+        end
+    end
+    -- 起動直後の表示を邪魔しないよう少し待ってから確認する
+    if UIManager.scheduleIn then
+        pcall(function()
+            UIManager:scheduleIn(5, function()
+                pcall(function() self:checkReminder() end)
+            end)
+        end)
+    end
+end
+
+function LocalBackup:addToMainMenu(menu_items)
+    local category_items = {}
+    for _, cat in ipairs(CATEGORIES) do
+        local cat_id = cat.id
+        category_items[#category_items + 1] = {
+            text = cat.label,
+            checked_func = function()
+                return self:selectedCategories()[cat_id]
+            end,
+            callback = function()
+                local selected = self:selectedCategories()
+                self:setCategorySelected(cat_id, not selected[cat_id])
+            end,
+            keep_menu_open = true,
+        }
+    end
+
+    local keep_items = {}
+    for _, keep in ipairs({ 3, 5, 10, 0 }) do
+        local keep_value = keep
+        keep_items[#keep_items + 1] = {
+            text = keep == 0 and "無制限" or ("最新" .. keep .. "件"),
+            checked_func = function()
+                return self:keepCount() == keep_value
+            end,
+            callback = function()
+                G_reader_settings:saveSetting(SETTING_KEEP, keep_value)
+                self:pruneBackups()
+            end,
+        }
+    end
+
+    local reminder_items = {}
+    for _, days in ipairs({ 0, 3, 7, 14, 30 }) do
+        local days_value = days
+        reminder_items[#reminder_items + 1] = {
+            text = days == 0 and "知らせない" or (days .. "日ごと"),
+            checked_func = function()
+                return self:reminderDays() == days_value
+            end,
+            callback = function()
+                G_reader_settings:saveSetting(
+                    SETTING_REMINDER_DAYS, days_value)
+            end,
+        }
+    end
+
+    menu_items.local_backup = {
+        text = "ローカルバックアップ",
+        sorting_hint = "tools",
+        sub_item_table = {
+            {
+                text = "今すぐバックアップ",
+                callback = function() self:confirmAndBackup() end,
+            },
+            {
+                text = "バックアップから復元",
+                callback = function() self:showRestoreList() end,
+            },
+            {
+                text = "Wi-Fi同期",
+                sub_item_table = {
+                    {
+                        text = "同期相手を探して同期",
+                        callback = function() self:findAndSync() end,
+                    },
+                    {
+                        text = "受付を開始（相手から同期）",
+                        callback = function() self:startReceiving() end,
+                    },
+                    {
+                        text = "IPアドレスを直接入力して同期",
+                        callback = function() self:promptPeerIP() end,
+                    },
+                    {
+                        text_func = function()
+                            return "ペアリングコード: "
+                                .. self:pairingCode()
+                        end,
+                        callback = function() self:promptCode() end,
+                        keep_menu_open = true,
+                    },
+                    {
+                        text_func = function()
+                            return "この端末の名前: "
+                                .. self:deviceName()
+                        end,
+                        callback = function()
+                            self:promptDeviceName()
+                        end,
+                        keep_menu_open = true,
+                    },
+                    {
+                        text = "状態・説明を表示",
+                        callback = function()
+                            self:showSyncStatus()
+                        end,
+                        keep_menu_open = true,
+                    },
+                },
+            },
+            {
+                text = "バックアップ設定",
+                sub_item_table = {
+                    {
+                        text = "バックアップ対象",
+                        sub_item_table = category_items,
+                    },
+                    {
+                        text_func = function()
+                            return "保存先フォルダ: "
+                                .. tostring(self:backupFolder())
+                        end,
+                        callback = function() self:promptFolder() end,
+                        keep_menu_open = true,
+                    },
+                    {
+                        text = "保持数",
+                        sub_item_table = keep_items,
+                    },
+                    {
+                        text = "定期リマインダー",
+                        sub_item_table = reminder_items,
+                    },
+                },
+            },
+            {
+                text = "状態を表示",
+                callback = function() self:showStatus() end,
+                keep_menu_open = true,
+            },
+        },
+    }
+end
+
+-- モックテスト用に純粋関数を公開する
+LocalBackup._test = {
+    parse_entry = parse_entry,
+    dest_for = dest_for,
+    parse_backup_name = parse_backup_name,
+    rotation_targets = rotation_targets,
+    reminder_due = reminder_due,
+    safe_relpath = safe_relpath,
+    format_size = format_size,
+    categories = CATEGORIES,
+    sync = {
+        normalize = normalize,
+        position_key = position_key,
+        valid_position = valid_position,
+        pick_position = pick_position,
+        merge_positions = merge_positions,
+        merge_booksearch = merge_booksearch,
+        booksearch_to_wire = booksearch_to_wire,
+        booksearch_from_wire = booksearch_from_wire,
+        valid_code = valid_code,
+        code_matches = code_matches,
+        deep_equal = deep_equal,
+    },
+}
+
+return LocalBackup
