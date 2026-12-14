@@ -12,8 +12,9 @@ gettextの翻訳テーブル (gettext.translation / gettext.context) へ
   - プラグイン読み込み時と、言語切り替え (changeLang) 後に再適用する。
   - ツールメニューからオン/オフできる (切り替え後は再起動で反映)。
 
-  - 並び順の選択肢のようにモジュール読み込み時に文字列化される文言は、
-    既に確定したラベル (BookList.collates) も日本語へ差し替える。
+  - 並び順の選択肢や本の状態名のようにモジュール読み込み時に
+    文字列化される文言は、確定済みラベル (BookList.collates) の
+    差し替えと BookList.getBookStatusString のラップで日本語にする。
 
 制限:
   - 上記以外でプラグイン読み込み前に既に文字列化された文言には
@@ -690,6 +691,24 @@ local TRANSLATIONS = {
     ["history"] = "履歴",
     ["size"] = "サイズ",
     ["type"] = "種類",
+    -- 本の状態まわり (状態名の確定済み文字列は下のラップでも差し替える)
+    ["Book status"] = "本の状態",
+    ["Book Status"] = "本の状態",
+    ["Update Status"] = "状態を変更",
+    ["Reading"] = "読書中",
+    ["On hold"] = "保留中",
+    ["Finished"] = "読了",
+    ["Filter by book status"] = "本の状態で絞り込み",
+    ["Book status and return to file browser"] = "本の状態を表示してファイルブラウザーに戻る",
+    ["Statistics"] = "統計",
+    ["Review"] = "レビュー",
+    ["Days"] = "日数",
+    ["Time"] = "時間",
+    ["Read pages"] = "読んだページ数",
+    ["A few words about the book"] = "本についてのひとこと",
+    ["Save review"] = "レビューを保存",
+    ["%1\u{202f}% Completed"] = "%1\u{202f}% 読了",
+    ["%1, %2 to read"] = "%1、残り%2ページ",
 }
 
 -- 複数形のある文言 (ngettext用。日本語は単複同形なので [0] に入れる)
@@ -709,6 +728,8 @@ local PLURAL_TRANSLATIONS = {
     ["Applied style and color to 1 highlight"] = "1件のハイライトにスタイルと色を適用しました",
     ["Failed to delete 1 file."] = "1件のファイルの削除に失敗しました。",
     ["File size: 1 byte"] = "ファイルサイズ: 1バイト",
+    ["Finished \u{2013} 1 page"] = "読了 \u{2013} %1ページ",
+    ["On hold \u{2013} 1 page"] = "保留中 \u{2013} %1ページ",
 }
 
 -- 文脈付き文言 (pgettext用): 文脈 -> { 英語原文 -> 日本語訳 }
@@ -900,6 +921,50 @@ local function patch_collate_labels()
     return patched
 end
 
+-- 本の状態名 (すべて/削除済み/新規/読書中/保留中/読了) は BookList の
+-- 読み込み時にローカル変数へ確定するため、翻訳テーブルへ足すだけでは
+-- 英語のまま残る。getBookStatusString を包んで、英語のままの場合だけ
+-- 日本語へ差し替える (本体に訳がある場合はそのまま使う)。
+local STATUS_LABELS = {
+    all = "すべて", deleted = "削除済み", new = "新規",
+    reading = "読書中", abandoned = "保留中", complete = "読了",
+}
+local STATUS_ENGLISH = {
+    All = true, Deleted = true, New = true,
+    Reading = true, ["On hold"] = true, Finished = true,
+}
+
+local function patch_book_status_string()
+    if not is_enabled() or not is_japanese() then return 0 end
+    local ok, BookList = pcall(require, "ui/widget/booklist")
+    if not ok or type(BookList) ~= "table"
+            or type(BookList.getBookStatusString) ~= "function"
+            or BookList._jatranslation_status_wrapped then
+        return 0
+    end
+    local orig = BookList.getBookStatusString
+    BookList.getBookStatusString = function(status, with_prefix, singular)
+        local base = orig(status, false, singular)
+        if type(base) ~= "string" or not STATUS_ENGLISH[base]
+                or not STATUS_LABELS[status]
+                or not is_enabled() or not is_japanese() then
+            return orig(status, with_prefix, singular)
+        end
+        local ja = STATUS_LABELS[status]
+        if with_prefix then
+            local fmt = type(gettext.translation) == "table"
+                and gettext.translation["Status: %1"] or nil
+            if type(fmt) ~= "string" or not fmt:find("%%1") then
+                fmt = "状態: %1"
+            end
+            return (fmt:gsub("%%1", function() return ja end))
+        end
+        return ja
+    end
+    BookList._jatranslation_status_wrapped = true
+    return 1
+end
+
 -- 翻訳テーブルへ不足分を追加する。既存の訳は上書きしない。
 local function apply_translations()
     if not is_enabled() or not is_japanese() then return 0 end
@@ -932,6 +997,8 @@ local function apply_translations()
     end
     local ok, patched = pcall(patch_collate_labels)
     if ok and type(patched) == "number" then added = added + patched end
+    local ok2, wrapped = pcall(patch_book_status_string)
+    if ok2 and type(wrapped) == "number" then added = added + wrapped end
     return added
 end
 
@@ -1019,6 +1086,8 @@ JaTranslation._internals = {
     is_enabled = is_enabled,
     patch_collate_labels = patch_collate_labels,
     collate_labels = COLLATE_LABELS,
+    patch_book_status_string = patch_book_status_string,
+    status_labels = STATUS_LABELS,
 }
 
 return JaTranslation
