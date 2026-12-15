@@ -16,13 +16,17 @@ Android端末で、再起動したタイミングでたまに気づく、とい�
 あわせて、ファイルブラウザ表示の読書進捗 (percent_finished) の
 取得し直しも同じ走査で同時に行う。Web小説EPUBを更新して章が
 増えると、保存済み percent_finished は開き直すまで古いまま残り、
-ブラウザでは100%なのに開くと58%といったずれが出る。本プラグインは
+ブラウザでは100%なのに開くと58%といったずれが出る。また、本体の
+アップデート後はEPUBが変わっていなくても、保存済み進捗が100%や
+総ページ数1のまま残って開いた画面とずれることがある。本プラグインは
 EPUBが前回開いた時から変わっている本 (sidecar の
-partial_md5_checksum と現在の partialMD5 の不一致) について、
-保存済み読書位置 (last_xpointer) から本文文字数比で進捗を
-再計算し、percent_finished だけを直す。読書位置そのものは
-動かさない。本を開く (レンダリングする) ことはしないため、
-開いた時に表示されるページ比とは数%ずれる場合がある。
+partial_md5_checksum と現在の partialMD5 の不一致) と、sidecar の
+値だけで「ずれている疑い」が分かる本 (進捗100%・総ページ数1・
+進捗未保存など) について、保存済み読書位置 (last_xpointer) から
+本文文字数比で進捗を再計算し、大きくずれている場合だけ
+percent_finished を直す。読書位置そのものは動かさない。本を開く
+(レンダリングする) ことはしないため、開いた時に表示される
+ページ比とは数%ずれる場合がある。
 
 他のプラグインへの依存はない。対象フォルダはホームフォルダ、
 追加で指定したフォルダ、開いている本のフォルダ。
@@ -991,18 +995,26 @@ end
 -- 再計算され、閉じる時に ReaderRolling:onSaveSettings が保存する。
 -- EPUBが外部で更新されて章が増えても、開き直すまでは保存値が
 -- 古いまま残る (ブラウザ100%・開くと58% の正体)。doc_pages も
--- ReaderUI が開いた時にだけ更新する。
+-- ReaderUI が開いた時にだけ更新する。さらに本体アップデートで
+-- stable pages (pagemap_doc_pages) や連続表示の percent_finished の
+-- 保存方式が変わると、EPUBが変わっていなくても保存済み進捗が
+-- 100%・総ページ数1のまま残り、開いた画面 (全体が1ページ扱いで
+-- その71%等) とずれることがある。
 --
 -- ここでは本を開かず (レンダリングせず)、保存済み last_xpointer の
 -- 位置をEPUB本文の文字数比へ換算して percent_finished を直す。
 -- DocFragment[N] は spine の N-1 番目 (crengine の仕様) なので、
 -- その章までの本文文字数 + 章内の位置 / 全文文字数 が進捗になる。
 -- ページ比とは画像・章頭の改ページ分だけずれる場合があるため、
--- 書き換えは「EPUBが前回開いた時から変わっている本」に限る。
--- 変わったかどうかは sidecar の partial_md5_checksum (ReaderUI は
--- 未設定の時だけ書くので、更新後は古い値が残る) と現在の
--- partialMD5 の不一致で判定する。読書位置 (last_xpointer) 自体は
--- 絶対に書き換えない。
+-- 全冊は再計算せず、(1) EPUBが前回開いた時から変わっている本
+-- (sidecar の partial_md5_checksum と現在の partialMD5 の不一致) と
+-- (2) sidecar の値だけで疑いが分かる本 (percent_finished が100%・
+-- doc_pages / pagemap_doc_pages が1以下・percent_finished 未保存・
+-- 進捗0%なのに位置が序盤でない) だけを再計算し、(2) は大きく
+-- (3%以上) ずれている場合だけ直す。読書位置 (last_xpointer) 自体は
+-- 絶対に書き換えない。doc_pages はEPUBが変わった本だけ割合で
+-- 追随させ、1以下という明らかに壊れた値は消して次に開いた時に
+-- 本体に再計算させる (文字数推定で総ページ数を捏造しない)。
 ----------------------------------------------------------------------
 
 local function utf8_len(s)
@@ -1052,6 +1064,11 @@ local function parse_xpointer(xp)
     local fragment = tonumber(xp:match("DocFragment%[(%d+)%]")) or 1
     local rest = xp:match("DocFragment%[%d+%]/(.*)$")
         or xp:match("DocFragment/(.*)$")
+    if not rest then
+        -- DocFragment が無い形式 (spine 1件の本等): /body/ 以降が
+        -- 章内のステップ。ここを空にすると進捗0%と誤判定する。
+        rest = xp:match("^/body%[?%d*%]?/(.*)$")
+    end
     if not rest then return fragment, {} end
     local steps = {}
     for step in rest:gmatch("[^/]+") do
@@ -1266,16 +1283,35 @@ local function resolve_href(base_dir, href)
     return table.concat(parts, "/")
 end
 
+-- zipエントリ名の表記ゆれをそろえる (先頭 ./ や /、区切り \)
+local function normalize_entry_name(name)
+    if type(name) ~= "string" then return nil end
+    name = name:gsub("\\", "/")
+    name = name:gsub("^%./", ""):gsub("^/", "")
+    return name
+end
+
 -- EPUBのspine順に本文文字数を数え、対象章までの文字数と全文を返す。
--- 戻り値: total_chars, before_chars, target_html, target_chars
--- 失敗時: nil, エラー文字列
+-- 戻り値: total_chars, before_chars, target_html, target_chars, approx
+-- 失敗時: nil, エラー文字列, 理由カテゴリ
+--
+-- ffi/archiver の Reader は、本体 (ArchiveViewer / Device:unpackArchive)
+-- や他プラグインの実例どおり、まず iterate() でエントリ一覧を取って
+-- から entry.path をキーに extractToMemory する。一覧を取らずに
+-- "META-INF/container.xml" と直接抽出すると読めない版があるため、
+-- 必ず一覧経由で実エントリ名 (表記ゆれ含む) を引く。
 function FixEpubDates:epubSpineTextStats(path, target_fragment)
     if not Archiver or not Archiver.Reader then
-        return nil, "EPUBを開く仕組み（ffi/archiver）が使えません"
+        return nil, "EPUBを開く仕組み（ffi/archiver）が使えません",
+            "archiver"
     end
     local arc = Archiver.Reader:new()
     if not arc:open(path) then
+        local err = arc.err
+        pcall(function() arc:close() end)
         return nil, "EPUB（zip）を開けませんでした"
+            .. (err and ("（" .. tostring(err) .. "）") or ""),
+            "epub_open"
     end
     local function done(...)
         pcall(function()
@@ -1283,31 +1319,122 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         end)
         return ...
     end
+    -- エントリ一覧を先に取る (正規化名・小文字 -> 実エントリ名)
+    local entry_names, by_normalized = {}, {}
+    local ok_iter, iter_err = pcall(function()
+        for entry in arc:iterate() do
+            if entry.path and entry.mode ~= "directory" then
+                table.insert(entry_names, entry.path)
+                local key = normalize_entry_name(entry.path)
+                if key then
+                    key = key:lower()
+                    if not by_normalized[key] then
+                        by_normalized[key] = entry.path
+                    end
+                end
+            end
+        end
+    end)
+    if not ok_iter then
+        return done(nil, "EPUBのエントリ一覧が読めません（"
+            .. tostring(iter_err) .. "）", "epub_open")
+    end
+    local function find_entry(name)
+        if type(name) ~= "string" then return nil end
+        -- そのまま / URLデコード / 実体参照デコード の表記ゆれを試す
+        for _, variant in ipairs({
+            name, url_decode(name), decode_entities(name),
+            url_decode(decode_entities(name)),
+        }) do
+            local key = normalize_entry_name(variant)
+            if key and by_normalized[key:lower()] then
+                return by_normalized[key:lower()]
+            end
+        end
+        return nil
+    end
     local function extract(name)
+        local entry_path = find_entry(name)
+        if not entry_path then return nil end
         local ok, content = pcall(function()
-            return arc:extractToMemory(name)
+            return arc:extractToMemory(entry_path)
         end)
         if ok and type(content) == "string" and content ~= "" then
             return content
         end
-        return nil
+        -- 一覧取得後の抽出が効かない版向けに、開き直して
+        -- 該当エントリの位置で抽出する
+        local arc2 = Archiver.Reader:new()
+        if not arc2:open(path) then
+            pcall(function() arc2:close() end)
+            return nil
+        end
+        local found
+        pcall(function()
+            for entry in arc2:iterate() do
+                if entry.path == entry_path then
+                    local ok2, content2 = pcall(function()
+                        return arc2:extractToMemory(entry.path)
+                    end)
+                    if ok2 and type(content2) == "string"
+                            and content2 ~= "" then
+                        found = content2
+                    end
+                    break
+                end
+            end
+        end)
+        pcall(function() arc2:close() end)
+        return found
+    end
+    local function entries_diag()
+        local shown = {}
+        for i = 1, math.min(#entry_names, 8) do
+            table.insert(shown, entry_names[i])
+        end
+        local diag = "エントリ " .. #entry_names .. " 件"
+        if #shown > 0 then
+            diag = diag .. ": " .. table.concat(shown, ", ")
+            if #entry_names > #shown then diag = diag .. ", …" end
+        end
+        if arc.err then
+            diag = diag .. "／" .. tostring(arc.err)
+        end
+        return diag
     end
     local container = extract("META-INF/container.xml")
     if not container then
-        return done(nil, "META-INF/container.xml が読めません")
+        -- container が無い/読めない場合は OPF を直接探す
+        for _, entry_path in ipairs(entry_names) do
+            if entry_path:lower():match("%.opf$") then
+                container = '<rootfile full-path="'
+                    .. entry_path:gsub('"', "") .. '"/>'
+                break
+            end
+        end
+    end
+    if not container then
+        return done(nil, "META-INF/container.xml が読めません（"
+            .. entries_diag() .. "）", "container")
     end
     local opf_path = container:match('full%-path%s*=%s*"([^"]+)"')
         or container:match("full%-path%s*=%s*'([^']+)'")
     if not opf_path then
-        return done(nil, "container.xml にOPFの場所がありません")
+        return done(nil, "container.xml にOPFの場所がありません",
+            "container")
     end
+    opf_path = decode_entities(opf_path)
     local opf = extract(opf_path)
     if not opf then
-        return done(nil, "OPF（" .. opf_path .. "）が読めません")
+        return done(nil, "OPF（" .. opf_path .. "）が読めません（"
+            .. entries_diag() .. "）", "opf")
     end
-    local opf_dir = opf_path:match("^(.*)/[^/]+$") or ""
+    -- href 解決の起点は実エントリ名側のフォルダにそろえる
+    local opf_entry = find_entry(opf_path) or opf_path
+    local opf_dir = normalize_entry_name(opf_entry)
+        :match("^(.*)/[^/]+$") or ""
     local manifest = {}
-    for tag in opf:gmatch("<item%s[^>]*>") do
+    for tag in opf:gmatch("<[%w_%.%-]*:?item%s[^>]*>") do
         local id = tag:match('id%s*=%s*"([^"]+)"')
             or tag:match("id%s*=%s*'([^']+)'")
         local href = tag:match('href%s*=%s*"([^"]+)"')
@@ -1315,27 +1442,35 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         local media = tag:match('media%-type%s*=%s*"([^"]+)"')
             or tag:match("media%-type%s*=%s*'([^']+)'")
         if id and href then
-            manifest[id] = { href = href, media = media }
+            manifest[decode_entities(id)] = {
+                href = decode_entities(href),
+                media = media and media:lower() or nil,
+            }
         end
     end
     local spine = {}
-    for tag in opf:gmatch("<itemref%s[^>]*>") do
+    for tag in opf:gmatch("<[%w_%.%-]*:?itemref%s[^>]*>") do
         local idref = tag:match('idref%s*=%s*"([^"]+)"')
             or tag:match("idref%s*=%s*'([^']+)'")
-        if idref and manifest[idref] then
-            table.insert(spine, manifest[idref])
+        if idref and manifest[decode_entities(idref)] then
+            table.insert(spine, manifest[decode_entities(idref)])
         elseif idref then
             -- 対応が無いspine項目も番号をずらさないよう空で残す
             table.insert(spine, { href = nil })
         end
     end
     if #spine == 0 then
-        return done(nil, "OPFにspine（章の並び）がありません")
+        return done(nil, "OPFにspine（章の並び）がありません",
+            "spine")
     end
-    if target_fragment < 1 or target_fragment > #spine then
-        return done(nil, string.format(
-            "読書位置の章番号（%d）が章数（%d）の範囲外です",
-            target_fragment, #spine))
+    local approx = false
+    if target_fragment < 1 then
+        target_fragment = 1
+        approx = true
+    elseif target_fragment > #spine then
+        -- EPUB更新で章が減った等。末尾章として概算し、失敗にしない
+        target_fragment = #spine
+        approx = true
     end
     local total, before, target_html, target_chars = 0, 0, nil, 0
     for i, item in ipairs(spine) do
@@ -1343,6 +1478,7 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         local is_text = item.href and (
             (item.media and (item.media:find("xhtml", 1, true)
                 or item.media:find("html", 1, true)))
+            or item.href:lower():match("%.x?html?[#?]")
             or item.href:lower():match("%.x?html?$")
             or item.href:lower():match("%.xml$"))
         if is_text then
@@ -1354,8 +1490,8 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
                     target_chars = chars
                 end
             elseif i == target_fragment then
-                return done(nil, "読書位置の章（" .. item.href
-                    .. "）が読めません")
+                -- 対象章だけ読めなくても章頭位置で概算する
+                approx = true
             end
         end
         if i < target_fragment then
@@ -1364,26 +1500,28 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         total = total + chars
     end
     if total <= 0 then
-        return done(nil, "EPUB本文の文字数が取得できませんでした")
+        return done(nil, "EPUB本文の文字数が取得できませんでした（"
+            .. entries_diag() .. "）", "empty")
     end
-    return done(total, before, target_html, target_chars)
+    return done(total, before, target_html, target_chars, approx)
 end
 
 -- 保存済みxpointerから進捗を再計算する。
 -- 戻り値: percent (0..1), approx (章単位概算ならtrue)
--- 失敗時: nil, エラー文字列
+-- 失敗時: nil, エラー文字列, 理由カテゴリ
 function FixEpubDates:estimateProgress(path, xpointer)
     local fragment, steps = parse_xpointer(xpointer)
     if not fragment then
-        return nil, "読書位置（xpointer）が読めません"
+        return nil, "読書位置（xpointer）が読めません", "xpointer"
     end
     self._progress_parses = (self._progress_parses or 0) + 1
-    local total, before, target_html, target_chars =
+    local total, before, target_html, target_chars, approx =
         self:epubSpineTextStats(path, fragment)
     if not total then
-        return nil, before -- エラー文字列
+        return nil, before, target_html -- エラー文字列とカテゴリ
     end
-    local within, approx = 0, false
+    local within = 0
+    approx = approx and true or false
     if target_html and steps and #steps > 0 then
         local ok, offset = pcall(xhtml_offset_for_steps,
             target_html, steps)
@@ -1392,6 +1530,8 @@ function FixEpubDates:estimateProgress(path, xpointer)
         else
             approx = true
         end
+    elseif steps and #steps > 0 and not target_html then
+        approx = true
     end
     local percent = (before + within) / total
     if percent < 0 then percent = 0 end
@@ -1399,20 +1539,46 @@ function FixEpubDates:estimateProgress(path, xpointer)
     return percent, approx
 end
 
+-- 調べられなかった・対象外の理由カテゴリ -> 表示名
+local PROGRESS_REASON_LABELS = {
+    open = "現在開いている本",
+    no_position = "読書位置が保存されていない",
+    sidecar = "書籍設定が開けない",
+    xpointer = "読書位置（xpointer）が読めない",
+    archiver = "EPUBを開く仕組みが使えない",
+    epub_open = "EPUB（zip）が開けない",
+    container = "META-INF/container.xml が読めない",
+    opf = "OPFが読めない",
+    spine = "spine（章の並び）が無い",
+    empty = "本文文字数が取得できない",
+}
+
+local function progress_reason(category, error)
+    return {
+        category = category,
+        label = PROGRESS_REASON_LABELS[category] or category,
+        error = error,
+    }
+end
+
 -- 1冊の進捗を調べる。
--- opts: force (全冊再計算), light (起動時: EPUBがsidecarより新しい本だけ)
--- 戻り値: kind, item/理由
+-- opts: force (全冊再計算),
+--       light (起動時: sidecar を読むだけの一次判定で、EPUB本文の
+--              再計算は「EPUBがsidecarより新しい本」と「sidecarの
+--              値だけでずれている疑いがある本」だけに限る)
+-- 戻り値: kind, item/理由テーブル
 --   "candidate" 直す候補 (item), "normal" 正常/対象外,
 --   "unopened" 未読, "skip" 位置情報なし・開いている本,
---   "failed" エラー (理由文字列)
+--   "failed" エラー (理由テーブル)
 function FixEpubDates:checkProgress(path, name, mtime, opts)
     opts = opts or {}
     if not DocSettings then
-        return "failed", "書籍設定（DocSettings）が使えません"
+        return "failed", progress_reason("sidecar",
+            "書籍設定（DocSettings）が使えません")
     end
     local current_file = self.ui.document and self.ui.document.file
     if current_file and canonical(path) == canonical(current_file) then
-        return "skip", "開いている本"
+        return "skip", progress_reason("open", "開いている本")
     end
     local ok_sidecar, sidecar_file = pcall(function()
         return DocSettings:findSidecarFile(path)
@@ -1420,48 +1586,84 @@ function FixEpubDates:checkProgress(path, name, mtime, opts)
     if not ok_sidecar or not sidecar_file then
         return "unopened"
     end
-    if opts.light and not opts.force and type(mtime) == "number" then
-        local sidecar_mtime = lfs.attributes(sidecar_file, "modification")
-        if type(sidecar_mtime) == "number"
-                and mtime <= sidecar_mtime + DATE_RECORD_TOLERANCE then
-            return "normal"
-        end
-    end
     local ok, doc_settings = pcall(function()
         return DocSettings:open(path)
     end)
     if not ok or not doc_settings then
-        return "failed", "書籍設定を開けません: " .. tostring(doc_settings)
+        return "failed", progress_reason("sidecar",
+            "書籍設定を開けません: " .. tostring(doc_settings))
     end
     local data = doc_settings.data or {}
     local percent = tonumber(data.percent_finished)
     local xpointer = data.last_xpointer
-    if percent == nil or type(xpointer) ~= "string" or xpointer == "" then
-        return "skip", "読書位置が保存されていません"
+    if type(xpointer) ~= "string" or xpointer == "" then
+        return "skip", progress_reason("no_position",
+            "読書位置が保存されていません")
     end
-    local stored_md5 = data.partial_md5_checksum
-    local current_md5 = self:partialHash(path)
-    local changed = stored_md5 and current_md5
-        and stored_md5 ~= current_md5
-    local unknown = not stored_md5 or not current_md5
-    if not opts.force and not changed and not unknown then
-        -- EPUBが変わっていない本の保存値はページ比で正確なので触らない
+    local doc_pages = tonumber(data.doc_pages)
+    local pagemap_doc_pages = tonumber(data.pagemap_doc_pages)
+    local pagemap_use = data.pagemap_use_page_labels and true or false
+    -- sidecar の値だけで分かる「ずれている疑い」(EPUB未変更でも拾う)
+    local suspicious, suspect_label
+    if percent == nil then
+        suspicious, suspect_label = true, "進捗が保存されていない"
+    elseif percent >= 0.995 then
+        suspicious, suspect_label = true, "100%なのに位置を確認"
+    elseif doc_pages and doc_pages <= 1 and percent > 0 then
+        suspicious, suspect_label = true, "総ページ数1"
+    elseif pagemap_use and pagemap_doc_pages
+            and pagemap_doc_pages <= 1 and percent > 0 then
+        suspicious, suspect_label = true, "stable pages総数1"
+    elseif percent <= 0.001 then
+        local fragment = tonumber(
+            xpointer:match("DocFragment%[(%d+)%]")) or 1
+        if fragment > 2 then
+            suspicious, suspect_label = true, "0%なのに位置が序盤でない"
+        end
+    end
+    local newer = false
+    if type(mtime) == "number" then
+        local sidecar_mtime = lfs.attributes(sidecar_file, "modification")
+        newer = type(sidecar_mtime) == "number"
+            and mtime > sidecar_mtime + DATE_RECORD_TOLERANCE
+    end
+    if opts.light and not opts.force and not newer and not suspicious then
+        -- 起動時はここまで (sidecar読みだけ)。本文は再計算しない
         return "normal"
     end
-    local estimate, approx_or_err = self:estimateProgress(path, xpointer)
+    local changed, unknown = false, false
+    if not (opts.light and suspicious and not newer and not opts.force) then
+        local stored_md5 = data.partial_md5_checksum
+        local current_md5 = self:partialHash(path)
+        changed = stored_md5 and current_md5
+            and stored_md5 ~= current_md5 or false
+        unknown = not stored_md5 or not current_md5
+    end
+    if not opts.force and not changed and not unknown
+            and not suspicious then
+        -- EPUBが変わっておらず疑いも無い本の保存値は触らない
+        return "normal"
+    end
+    local estimate, approx_or_err, category =
+        self:estimateProgress(path, xpointer)
     if not estimate then
-        return "failed", tostring(approx_or_err)
+        return "failed", progress_reason(category or "epub_open",
+            tostring(approx_or_err))
     end
     local summary = type(data.summary) == "table" and data.summary or {}
     local status_complete = summary.status == "complete"
+    local old_percent = percent or 0
     local display_differs =
-        math.floor(estimate * 100) ~= math.floor(percent * 100)
+        math.floor(estimate * 100) ~= math.floor(old_percent * 100)
     local candidate
     if changed or opts.force then
         candidate = display_differs
             or (status_complete and estimate < 0.995)
-    else -- unknown: 大きくずれている場合だけ
-        candidate = math.abs(estimate - percent) >= 0.05
+    else
+        -- 疑い・md5不明の本は、文字数比とページ比の通常のずれで
+        -- 誤って直さないよう、大きくずれている場合だけ直す
+        candidate = math.abs(estimate - old_percent) >= 0.03
+            or (status_complete and estimate <= 0.97)
     end
     if not candidate then
         return "normal"
@@ -1469,12 +1671,17 @@ function FixEpubDates:checkProgress(path, name, mtime, opts)
     return "candidate", {
         path = path,
         name = name,
-        old_percent = percent,
+        old_percent = old_percent,
+        percent_missing = percent == nil,
         new_percent = estimate,
         xpointer = xpointer,
-        old_doc_pages = tonumber(data.doc_pages),
+        old_doc_pages = doc_pages,
+        pagemap_doc_pages = pagemap_doc_pages,
+        pagemap_use_page_labels = pagemap_use,
         status_complete = status_complete,
         changed = changed and true or false,
+        reason_label = changed and "EPUB更新"
+            or suspect_label or "進捗のずれ",
         approx = approx_or_err and true or false,
     }
 end
@@ -1498,27 +1705,51 @@ function FixEpubDates:applyProgressFix(item)
     end
     local data = doc_settings.data or {}
     -- 走査後に読書位置や進捗が変わっていたら上書きしない
+    local current_percent = tonumber(data.percent_finished)
     if data.last_xpointer ~= item.xpointer
-            or math.abs((tonumber(data.percent_finished) or -1)
-                - item.old_percent) > 0.0001 then
+            or (item.percent_missing and current_percent ~= nil)
+            or (not item.percent_missing
+                and math.abs((current_percent or -1)
+                    - item.old_percent) > 0.0001) then
         return false, "走査後に読書位置が変わっていたため見送りました"
     end
     doc_settings:saveSetting("percent_finished", item.new_percent)
-    local new_pages
-    if item.old_doc_pages and item.old_doc_pages > 0
+    -- 総ページ数: EPUBが変わって章が増えた本だけ割合で追随させる。
+    -- EPUB未変更のずれでは画面ページ数は正しいはずなので触らない。
+    -- 1以下という明らかに壊れた値は、文字数推定で捏造せず消して
+    -- 次に開いた時に本体へ再計算させる (stable pages も同様)。
+    local new_pages, pages_deleted
+    if item.old_doc_pages and item.old_doc_pages <= 1 then
+        if doc_settings.delSetting then
+            pcall(function()
+                doc_settings:delSetting("doc_pages")
+            end)
+            pages_deleted = true
+        end
+    elseif item.changed and item.old_doc_pages
+            and item.old_doc_pages > 1
             and item.old_percent > 0.02 and item.new_percent > 0.02 then
         new_pages = math.floor(item.old_doc_pages * item.old_percent
             / item.new_percent + 0.5)
-        if new_pages >= 1 and new_pages <= item.old_doc_pages * 10 then
+        if new_pages >= 2
+                and new_pages <= item.old_doc_pages * 10 then
             doc_settings:saveSetting("doc_pages", new_pages)
         else
             new_pages = nil
         end
     end
+    if item.pagemap_use_page_labels and item.pagemap_doc_pages
+            and item.pagemap_doc_pages <= 1
+            and doc_settings.delSetting then
+        pcall(function()
+            doc_settings:delSetting("pagemap_doc_pages")
+        end)
+        pages_deleted = true
+    end
     local summary = type(data.summary) == "table" and data.summary or nil
     if summary and summary.status == "complete"
             and item.new_percent < 0.995 then
-        -- 章が増えて未読了に戻った本は「読了」表示も外す
+        -- 未読了に戻った本は「読了」表示も外す
         summary.status = "reading"
         summary.modified = os.date("%Y-%m-%d", os.time())
         doc_settings:saveSetting("summary", summary)
@@ -1532,7 +1763,11 @@ function FixEpubDates:applyProgressFix(item)
     -- ファイルブラウザのメモリ内キャッシュもそろえる
     if BookList then
         pcall(function()
-            if BookList.setBookInfoCacheProperty then
+            if pages_deleted and BookList.resetBookInfoCache then
+                -- 総ページ数を消した場合はキャッシュごと捨てて
+                -- sidecar から読み直させる (1ページ表示を残さない)
+                BookList.resetBookInfoCache(item.path)
+            elseif BookList.setBookInfoCacheProperty then
                 BookList.setBookInfoCacheProperty(item.path,
                     "percent_finished", item.new_percent)
                 if new_pages then
@@ -1685,7 +1920,8 @@ function FixEpubDates:confirmDateFix(fix_mode, opts)
         table.insert(lines, "記録していた日時へ戻します。")
     end
     if do_progress then
-        table.insert(lines, "進捗は、EPUBが更新されて章が増えた本について、")
+        table.insert(lines, "進捗は、EPUBが更新されて章が増えた本と、")
+        table.insert(lines, "100%や総ページ数1のまま残っている本について、")
         table.insert(lines, "読書位置から本文の割合で再計算します。")
         table.insert(lines, "読書位置そのものは動かしません。本は開きません。")
         if opts.progress_force then
@@ -1766,6 +2002,22 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     local recorded_candidates, now_candidates = 0, 0
     local progress_candidates, progress_failed = {}, {}
     local progress_normal, progress_unopened, progress_skipped = 0, 0, 0
+    -- 調べられなかった・対象外の理由別集計 (表示用)
+    local progress_reasons = {} -- category -> {label, count, example}
+    local function note_progress_reason(result, name, is_failed)
+        if type(result) ~= "table" or not result.category then return end
+        local entry = progress_reasons[result.category]
+        if not entry then
+            entry = { label = result.label or result.category,
+                count = 0, failed = is_failed }
+            progress_reasons[result.category] = entry
+        end
+        entry.count = entry.count + 1
+        if is_failed and not entry.example then
+            entry.example = name
+            entry.error = result.error
+        end
+    end
     local seen_files, seen_dirs = {}, {}
     local stack = {}
     for i = #roots, 1, -1 do
@@ -1806,10 +2058,11 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             for i = 1, pshown do
                 local item = progress_candidates[i]
                 table.insert(lines, string.format(
-                    "・%s（進捗 %d%% → %d%%%s）",
+                    "・%s（進捗 %d%% → %d%%・%s%s）",
                     item.name,
                     math.floor(item.old_percent * 100),
                     math.floor(item.new_percent * 100),
+                    item.reason_label or "進捗のずれ",
                     item.approx and "・章単位概算" or ""))
             end
             if #progress_candidates > pshown then
@@ -1823,9 +2076,24 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 table.insert(lines, string.format(
                     "進捗を調べられなかった本: %d 冊",
                     #progress_failed))
-                local f = progress_failed[1]
+            end
+            -- 理由別内訳 (多い順)。失敗は例と実際のエラーも出す
+            local reason_list = {}
+            for _, entry in pairs(progress_reasons) do
+                table.insert(reason_list, entry)
+            end
+            table.sort(reason_list, function(a, b)
+                return a.count > b.count
+            end)
+            for i = 1, math.min(#reason_list, 6) do
+                local entry = reason_list[i]
                 table.insert(lines, string.format(
-                    "・%s（%s）", f.name, f.error))
+                    "・%s: %d 冊", entry.label, entry.count))
+                if entry.failed and entry.example then
+                    table.insert(lines, string.format(
+                        "　例: %s（%s）", entry.example,
+                        tostring(entry.error)))
+                end
             end
         end
         if truncated then
@@ -2118,11 +2386,17 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                 elseif kind == "skip" then
                                     progress_skipped =
                                         progress_skipped + 1
+                                    note_progress_reason(
+                                        result, entry, false)
                                 elseif kind == "failed" then
                                     table.insert(progress_failed, {
                                         name = entry,
-                                        error = tostring(result),
+                                        error = type(result) == "table"
+                                            and tostring(result.error)
+                                            or tostring(result),
                                     })
+                                    note_progress_reason(
+                                        result, entry, true)
                                 else
                                     progress_normal =
                                         progress_normal + 1
@@ -2189,9 +2463,10 @@ function FixEpubDates:maybeStartupDateCheck()
             auto_fix = mode == "auto",
             do_dates = true,
             do_progress = true,
-            -- 起動時は重くならないよう、EPUBが書籍設定より
-            -- 新しい本だけ進捗を調べる。自動修正モードでは
-            -- 日時とあわせて進捗も自動で直す (対象はその本だけ)。
+            -- 起動時は重くならないよう、書籍設定を読む一次判定で
+            -- 絞り、EPUB本文の再計算は「EPUBが書籍設定より新しい
+            -- 本」と「100%・総ページ数1など疑いのある本」だけに
+            -- 限る。自動修正モードでは日時とあわせて進捗も直す。
             progress_light = true,
         })
     end)
