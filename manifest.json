@@ -1,6 +1,6 @@
 {
   "manifest_version": 1,
-  "generated_at": "2026-12-14",
+  "generated_at": "2026-12-15",
   "plugins": [
     {
       "name": "unifysettings",
@@ -29,10 +29,10 @@
     {
       "name": "booksearch",
       "fullname": "著者・題名で本を探す",
-      "version": "1.18.0",
+      "version": "1.19.0",
       "zip_url": "booksearch.koplugin.zip",
-      "sha256": "d5d0649b72ea43396bf13dcf6c7c3f916f29b7f708362e55fae3abc2ec1d0e59",
-      "notes": "同じAndroid描画スレッドのクラッシュ再発への対策。一覧は全画面Menuを重ねる方式をやめ、1枚の標準Menuの中身差し替えに変更し、Menuの追加指定と強制再描画を外し、一度に渡す件数も50件に減らした。実機未確認"
+      "sha256": "c5c396304581e3c16233b86ac3bc27ed29e8f0ff5aea03fd556bbec42a73415f",
+      "notes": "著者一覧から著書一覧が表示できなくなっていた問題を修正（本体Menuが項目タップ後に呼ぶclose_callbackで遅延表示前に一覧が閉じていたため、close_callbackを設定せず実際の閉じる操作だけを処理）。書籍の長押しから開く場合は著者一覧を描画せず、項目データだけを戻り先に用意して著書一覧を最初に表示し、戻るときに著者一覧を表示する。実機未確認"
     },
     {
       "name": "localbackup",
