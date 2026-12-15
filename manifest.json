@@ -13,10 +13,10 @@
     {
       "name": "readestbulksync",
       "fullname": "Readest進捗・履歴一括同期",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "zip_url": "readestbulksync.koplugin.zip",
-      "sha256": "206c0bd127ab374842683eca872add0daadfe33298f2df55b9a9d53b4d831b9c",
-      "notes": "初版。全書籍の進捗・履歴一括同期、ライブラリ履歴取り込み、重複整理、題名＋著者で読書位置を守る機能"
+      "sha256": "7d2273bf0850a5c591ea5a09c501bdf7292db72709cadce08d46fd104a1bc315",
+      "notes": "一括同期の対象をこの端末で前回成功以降に開いた本だけに絞り（前回時刻は端末ごと。初回・強制同期・リセット後は全書籍）、実行中ポップアップが終わるまで消えないようにした"
     },
     {
       "name": "fixepubdates",
