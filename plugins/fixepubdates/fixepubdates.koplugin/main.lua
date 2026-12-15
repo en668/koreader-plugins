@@ -11,7 +11,8 @@ Android端末で、再起動したタイミングでたまに気づく、とい�
 正常な日時のファイル自体には触らない。
 起動時チェックは既定で「通知のみ」(異常があるときだけ知らせ、
 正常なときは何も出さない)。自動修正・オフも選べる。
-実行中はモーダル表示で操作できず、進み具合を表示する。
+実行中は進捗を表示し、処理は短い時間スライスに分けてUIへ
+定期的に制御を戻すため画面は固まらない。画面タップで中止できる。
 
 あわせて、ファイルブラウザ表示の読書進捗 (percent_finished) の
 取得し直しも同じ走査で同時に行う。Web小説EPUBを更新して章が
@@ -23,7 +24,7 @@ EPUBが前回開いた時から変わっている本 (sidecar の
 partial_md5_checksum と現在の partialMD5 の不一致) と、sidecar の
 値だけで「ずれている疑い」が分かる本 (進捗100%・総ページ数1・
 進捗未保存など) について、保存済み読書位置 (last_xpointer) から
-本文文字数比で進捗を再計算し、大きくずれている場合だけ
+章のサイズ比 (対象章内は文字数比) で進捗を再計算し、大きくずれている場合だけ
 percent_finished を直す。読書位置そのものは動かさない。本を開く
 (レンダリングする) ことはしないため、開いた時に表示される
 ページ比とは数%ずれる場合がある。
@@ -60,6 +61,8 @@ local ok_archiver, Archiver = pcall(require, "ffi/archiver")
 if not ok_archiver then Archiver = nil end
 local ok_booklist, BookList = pcall(require, "ui/widget/booklist")
 if not ok_booklist then BookList = nil end
+local ok_socket, socket = pcall(require, "socket")
+if not ok_socket then socket = nil end
 
 local FixEpubDates = WidgetContainer:extend{
     name = "fixepubdates",
@@ -174,6 +177,32 @@ local function showInfo(text, timeout)
     UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
 end
 
+-- 長時間処理をUIへ定期的に戻すための時刻と再スケジュール。
+-- 本体の UIManager:scheduleIn / nextTick を使う (Trapper の
+-- サブプロセス方式は記録テーブル等の受け渡しが重いため使わない)。
+local function now_seconds()
+    if socket and socket.gettime then
+        local ok, t = pcall(socket.gettime)
+        if ok and type(t) == "number" then return t end
+    end
+    return os.clock()
+end
+
+local function schedule_next(fn)
+    -- nextTick 直後再開だと入力イベントが挟まりにくいため、
+    -- わずかに間を空けてUIへ制御を戻す。
+    if UIManager.scheduleIn then
+        local ok = pcall(UIManager.scheduleIn, UIManager, 0.02, fn)
+        if ok then return end
+    end
+    UIManager:nextTick(fn)
+end
+
+-- 1スライスの上限 (秒)。Androidの「応答していない」を避けるため
+-- 1回の処理は数十msで切り上げ、進捗表示を更新して次へ回す。
+local SLICE_SECONDS = 0.04
+local SLICE_SECONDS_QUIET = 0.02 -- 起動時チェック用
+
 local function is_file(path)
     return path and lfs.attributes(path, "mode") == "file"
 end
@@ -211,7 +240,29 @@ local InputShield
 if InputContainer then
     InputShield = InputContainer:extend{
         modal = true,
+        on_cancel = nil,
     }
+    function InputShield:init()
+        -- 全画面タップで中止を受け付ける (進捗表示の上に重ねる)。
+        if self.registerTouchZones then
+            pcall(function()
+                self:registerTouchZones({
+                    {
+                        id = "fixepubdates_cancel_tap",
+                        ges = "tap",
+                        screen_zone = {
+                            ratio_x = 0, ratio_y = 0,
+                            ratio_w = 1, ratio_h = 1,
+                        },
+                        handler = function()
+                            if self.on_cancel then self.on_cancel() end
+                            return true
+                        end,
+                    },
+                })
+            end)
+        end
+    end
     function InputShield:handleEvent(event)
         -- ユーザー入力だけを吸収する。Show/CloseWidget 等の
         -- ライフサイクルイベントは通常どおり処理させる。
@@ -223,15 +274,34 @@ if InputContainer then
     end
 end
 
-function FixEpubDates:showInputShield()
-    if self._input_shield or not InputShield then return end
-    local ok, shield = pcall(function() return InputShield:new{} end)
+function FixEpubDates:showInputShield(on_cancel)
+    if self._input_shield then
+        if on_cancel then self._input_shield.on_cancel = on_cancel end
+        return
+    end
+    if not InputShield then return end
+    local ok, shield = pcall(function()
+        return InputShield:new{ on_cancel = on_cancel }
+    end)
     if ok and shield then
         self._input_shield = shield
         UIManager:show(shield)
     else
         logger.warn("FixEpubDates: input shield unavailable", shield)
     end
+end
+
+-- 進捗ダイアログより上に置き直してタップ中止を受け付ける。
+function FixEpubDates:raiseInputShield()
+    if not self._input_shield then return end
+    local now = now_seconds()
+    if self._shield_raised_at and now - self._shield_raised_at < 0.5 then
+        return
+    end
+    self._shield_raised_at = now
+    local shield = self._input_shield
+    pcall(function() UIManager:close(shield) end)
+    pcall(function() UIManager:show(shield) end)
 end
 
 function FixEpubDates:hideInputShield()
@@ -260,6 +330,7 @@ function ProgressReporter:new(title, total, unit)
     local self = setmetatable({
         title = title, total = total, unit = unit or "冊",
         done = 0, label = nil, dialog = nil, last_shown = 0,
+        cancelable = false, on_render = nil,
     }, ProgressReporter)
     self:render(true)
     return self
@@ -281,15 +352,18 @@ function ProgressReporter:text()
     if self.label and self.label ~= "" then
         lines[#lines + 1] = self.label
     end
+    if self.cancelable then
+        lines[#lines + 1] = "画面をタップすると中止できます"
+    end
     return table.concat(lines, "\n")
 end
 
 function ProgressReporter:render(force)
-    local now = os.time()
-    -- e-ink の再描画を抑えるため、InfoMessage 方式は1秒に1回まで。
+    local now = now_seconds()
+    -- 再描画を抑えるため、InfoMessage 方式は0.5秒に1回まで。
     -- ただし最初と最後 (done == total) は必ず表示する。
     if not force and not ProgressbarDialog
-            and now == self.last_shown
+            and now - self.last_shown < 0.5
             and self.done ~= self.total then
         return
     end
@@ -299,7 +373,8 @@ function ProgressReporter:render(force)
             local ok, dialog = pcall(function()
                 return ProgressbarDialog:new{
                     title = self.title,
-                    subtitle = string.format("全 %d %s", self.total, self.unit),
+                    subtitle = string.format("全 %d %s%s", self.total, self.unit,
+                        self.cancelable and "・タップで中止" or ""),
                     progress_max = self.total,
                     refresh_time_seconds = 1,
                     modal = true, -- タップを下の画面へ通さない
@@ -313,6 +388,7 @@ function ProgressReporter:render(force)
         end
         if self.dialog then
             pcall(function() self.dialog:reportProgress(self.done) end)
+            if self.on_render then pcall(self.on_render) end
             return
         end
     end
@@ -327,6 +403,7 @@ function ProgressReporter:render(force)
         modal = true,
     }
     UIManager:show(self.dialog)
+    if self.on_render then pcall(self.on_render) end
 end
 
 -- done 件まで終わったことと、次に処理する対象の名前を伝える
@@ -1291,7 +1368,11 @@ local function normalize_entry_name(name)
     return name
 end
 
--- EPUBのspine順に本文文字数を数え、対象章までの文字数と全文を返す。
+-- EPUBのspine順に章の重みを合計し、対象章までの重みと全体を返す。
+-- 重みはzipエントリの圧縮前サイズ (entry.size) を使い、全章の本文を
+-- 抽出して文字数を数える重い処理はしない。抽出するのは対象章だけ
+-- (章内の位置割合を出すため)。サイズ比はマークアップ分を含むため
+-- 文字数比と数%ずれる場合がある。
 -- 戻り値: total_chars, before_chars, target_html, target_chars, approx
 -- 失敗時: nil, エラー文字列, 理由カテゴリ
 --
@@ -1320,7 +1401,7 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         return ...
     end
     -- エントリ一覧を先に取る (正規化名・小文字 -> 実エントリ名)
-    local entry_names, by_normalized = {}, {}
+    local entry_names, by_normalized, entry_sizes = {}, {}, {}
     local ok_iter, iter_err = pcall(function()
         for entry in arc:iterate() do
             if entry.path and entry.mode ~= "directory" then
@@ -1330,6 +1411,7 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
                     key = key:lower()
                     if not by_normalized[key] then
                         by_normalized[key] = entry.path
+                        entry_sizes[key] = tonumber(entry.size)
                     end
                 end
             end
@@ -1473,8 +1555,9 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         approx = true
     end
     local total, before, target_html, target_chars = 0, 0, nil, 0
+    local target_weight = 0
     for i, item in ipairs(spine) do
-        local chars = 0
+        local weight = 0
         local is_text = item.href and (
             (item.media and (item.media:find("xhtml", 1, true)
                 or item.media:find("html", 1, true)))
@@ -1482,28 +1565,47 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
             or item.href:lower():match("%.x?html?$")
             or item.href:lower():match("%.xml$"))
         if is_text then
-            local content = extract(resolve_href(opf_dir, item.href))
-            if content then
-                chars = utf8_len(xhtml_body_text(content))
-                if i == target_fragment then
+            local resolved = resolve_href(opf_dir, item.href)
+            local key = normalize_entry_name(resolved)
+            weight = key and entry_sizes[key:lower()] or nil
+            if i == target_fragment then
+                -- 本文を抽出するのは対象章だけ
+                local content = extract(resolved)
+                if content then
                     target_html = content
-                    target_chars = chars
+                    target_chars = utf8_len(xhtml_body_text(content))
+                    if not weight or weight <= 0 then
+                        weight = #content
+                    end
+                else
+                    -- 対象章だけ読めなくても章頭位置で概算する
+                    approx = true
                 end
-            elseif i == target_fragment then
-                -- 対象章だけ読めなくても章頭位置で概算する
-                approx = true
+            elseif not weight or weight <= 0 then
+                -- サイズが取れない章だけ従来どおり抽出して数える
+                local content = extract(resolved)
+                if content then
+                    weight = utf8_len(xhtml_body_text(content))
+                else
+                    weight = 0
+                end
+            end
+            weight = weight or 0
+            if i == target_fragment then
+                target_weight = weight
             end
         end
         if i < target_fragment then
-            before = before + chars
+            before = before + weight
         end
-        total = total + chars
+        total = total + weight
     end
     if total <= 0 then
         return done(nil, "EPUB本文の文字数が取得できませんでした（"
             .. entries_diag() .. "）", "empty")
     end
-    return done(total, before, target_html, target_chars, approx)
+    return done(total, before, target_html, target_chars, approx,
+        target_weight)
 end
 
 -- 保存済みxpointerから進捗を再計算する。
@@ -1515,8 +1617,8 @@ function FixEpubDates:estimateProgress(path, xpointer)
         return nil, "読書位置（xpointer）が読めません", "xpointer"
     end
     self._progress_parses = (self._progress_parses or 0) + 1
-    local total, before, target_html, target_chars, approx =
-        self:epubSpineTextStats(path, fragment)
+    local total, before, target_html, target_chars, approx,
+        target_weight = self:epubSpineTextStats(path, fragment)
     if not total then
         return nil, before, target_html -- エラー文字列とカテゴリ
     end
@@ -1533,7 +1635,12 @@ function FixEpubDates:estimateProgress(path, xpointer)
     elseif steps and #steps > 0 and not target_html then
         approx = true
     end
-    local percent = (before + within) / total
+    -- 章内は文字数比、章間はエントリサイズ比で換算する
+    local within_weight = 0
+    if target_chars > 0 and target_weight and target_weight > 0 then
+        within_weight = target_weight * within / target_chars
+    end
+    local percent = (before + within_weight) / total
     if percent < 0 then percent = 0 end
     if percent > 1 then percent = 1 end
     return percent, approx
@@ -1627,12 +1734,15 @@ function FixEpubDates:checkProgress(path, name, mtime, opts)
         newer = type(sidecar_mtime) == "number"
             and mtime > sidecar_mtime + DATE_RECORD_TOLERANCE
     end
-    if opts.light and not opts.force and not newer and not suspicious then
-        -- 起動時はここまで (sidecar読みだけ)。本文は再計算しない
+    if not opts.force and not newer and not suspicious then
+        -- EPUBが書籍設定より新しくなく、値にも疑いが無い本は、
+        -- ハッシュ計算もEPUBを開くこともせず正常とみなす
+        -- (一次判定。日時を保持したまま差し替えられた本は
+        --  「進捗だけ取得し直す（全冊再計算）」で拾える)。
         return "normal"
     end
     local changed, unknown = false, false
-    if not (opts.light and suspicious and not newer and not opts.force) then
+    if not (suspicious and not newer and not opts.force) then
         local stored_md5 = data.partial_md5_checksum
         local current_md5 = self:partialHash(path)
         changed = stored_md5 and current_md5
@@ -1950,7 +2060,7 @@ function FixEpubDates:confirmDateFix(fix_mode, opts)
     if do_dates then
         table.insert(lines, "正常な日時のファイル自体には触りません。")
     end
-    table.insert(lines, "実行中は画面を操作できません。")
+    table.insert(lines, "実行中は進捗が表示され、画面タップで中止できます。")
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
         ok_text = fix_mode and "検出する" or "検出のみ",
@@ -1968,7 +2078,11 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     -- 走査のたびに記録を読み直して古いキャッシュで上書きしない。
     self:loadDateRecords(true)
     self:buildDateRecordIndexes()
-    if not opts.quiet_scan then self:showInputShield() end
+    local cancelled = false
+    local function request_cancel() cancelled = true end
+    if not opts.quiet_scan then
+        self:showInputShield(request_cancel)
+    end
     local finished = false
     local record_save_failed = false
     local function finish(text)
@@ -1979,6 +2093,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             record_save_failed = true
         end
         self._running = false
+        if self._input_shield then
+            self._input_shield.on_cancel = nil
+        end
         self:hideInputShield()
         if text and record_save_failed then
             text = text .. "\n\n※ 日時の記録を保存できませんでした。"
@@ -2063,7 +2180,11 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     math.floor(item.old_percent * 100),
                     math.floor(item.new_percent * 100),
                     item.reason_label or "進捗のずれ",
-                    item.approx and "・章単位概算" or ""))
+                    item.approx and "・概算" or ""))
+            end
+            if #progress_candidates > 0 then
+                table.insert(lines,
+                    "※ 進捗は章サイズ比の概算です（数%ずれる場合あり）")
             end
             if #progress_candidates > pshown then
                 table.insert(lines, string.format(
@@ -2106,12 +2227,19 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local total_fix = #abnormal + #progress_candidates
         local progress = ProgressReporter:new(
             "日時と進捗を修正中…", total_fix, "冊")
+        progress.cancelable = true
+        progress.on_render = function() self:raiseInputShield() end
+        self:showInputShield(request_cancel)
+        self:raiseInputShield()
         local index = 1
         local fixed_recorded, fixed_now, failed = 0, 0, 0
         local progress_fixed, progress_fix_failed = 0, {}
         local function step()
-            local budget = 20
-            while index <= #abnormal and budget > 0 do
+            local slice_start = now_seconds()
+            local did = 0
+            while index <= #abnormal and not cancelled
+                    and (did == 0
+                        or now_seconds() - slice_start < SLICE_SECONDS) do
                 local item = abnormal[index]
                 progress:update(index - 1, item.name)
                 local ok, changed, source, actual_mtime =
@@ -2137,18 +2265,21 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     failed = failed + 1
                 end
                 index = index + 1
-                budget = budget - 1
+                did = did + 1
             end
             progress:update(index - 1,
                 abnormal[index] and abnormal[index].name)
-            if index <= #abnormal then
-                UIManager:nextTick(guard(step))
+            if index <= #abnormal and not cancelled then
+                schedule_next(guard(step))
                 return
             end
             -- 続けて進捗の書き換え (同じポップアップのまま)
             local pindex = progress_fixed + #progress_fix_failed + 1
-            local pbudget = 20
-            while pindex <= #progress_candidates and pbudget > 0 do
+            local pdid = 0
+            while pindex <= #progress_candidates and not cancelled
+                    and (pdid == 0
+                        or now_seconds() - slice_start
+                            < SLICE_SECONDS) do
                 local item = progress_candidates[pindex]
                 progress:update(#abnormal + pindex - 1, item.name)
                 local ok, err = self:applyProgressFix(item)
@@ -2159,13 +2290,13 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                         { name = item.name, error = tostring(err) })
                 end
                 pindex = pindex + 1
-                pbudget = pbudget - 1
+                pdid = pdid + 1
             end
             progress:update(#abnormal + pindex - 1,
                 progress_candidates[pindex]
                     and progress_candidates[pindex].name)
-            if pindex <= #progress_candidates then
-                UIManager:nextTick(guard(step))
+            if pindex <= #progress_candidates and not cancelled then
+                schedule_next(guard(step))
                 return
             end
             progress:close()
@@ -2192,6 +2323,15 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 local f = progress_fix_failed[1]
                 table.insert(lines, string.format(
                     "進捗を直せなかった例: %s（%s）", f.name, f.error))
+            end
+            if cancelled then
+                local remaining = total_fix
+                    - (fixed_recorded + fixed_now + failed
+                        + progress_fixed + #progress_fix_failed)
+                table.insert(lines, "")
+                table.insert(lines, string.format(
+                    "中止しました。未処理: %d 冊",
+                    math.max(remaining, 0)))
             end
             if failed > 0 then
                 table.insert(lines, string.format(
@@ -2231,8 +2371,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             return
         end
         if opts.auto_fix and fixable > 0 then
-            self:showInputShield()
-            fixPhase()
+            self:showInputShield(request_cancel)
+            schedule_next(guard(fixPhase))
             return
         end
         if not fix_mode then
@@ -2272,7 +2412,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 .. "本文や読書位置には影響しません。\n"
                 .. "※ 日時を変えると同期アプリが「更新された」と\n"
                 .. "　 判断して再同期する場合があります。\n"
-                .. "修正中は画面を操作できません。",
+                .. "修正中は画面タップで中止できます。",
             ok_text = "修正する",
             cancel_text = "中止",
             other_buttons = { {
@@ -2288,8 +2428,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 },
             } },
             ok_callback = guard(function()
-                self:showInputShield()
-                fixPhase()
+                self:showInputShield(request_cancel)
+                schedule_next(guard(fixPhase))
             end),
             cancel_callback = function()
                 finish("中止しました。修正はしていません。")
@@ -2304,16 +2444,27 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 and "EPUBの日時と進捗を調べています…"
                 or do_progress and "EPUBの進捗を調べています…"
                 or "EPUBの日時を調べています…", nil, "冊")
+        progress.cancelable = true
+        progress.on_render = function() self:raiseInputShield() end
+        self:raiseInputShield()
     end
+    local last_name = nil
     local function scanStep()
-        local budget = 200
-        -- 初回記録時の partial_md5 計算で画面が固まらないよう、
-        -- 1回の処理で計算する件数にも上限を設ける。
+        -- 時間スライスで区切り、UIへ定期的に制御を戻す。
+        -- 重い1冊 (ハッシュ計算・EPUB再計算) は1スライスに
+        -- 原則1件までとし、終わったらすぐ次へ回す。
+        local slice = opts.quiet_scan and SLICE_SECONDS_QUIET
+            or SLICE_SECONDS
+        local slice_start = now_seconds()
+        local entries_done = 0
         local hash_start = self._hash_computations or 0
         local parse_start = self._progress_parses or 0
-        while #stack > 0 and budget > 0
-                and (self._hash_computations or 0) - hash_start < 20
-                and (self._progress_parses or 0) - parse_start < 3 do
+        while #stack > 0 and not cancelled
+                and entries_done < 200
+                and (entries_done == 0
+                    or now_seconds() - slice_start < slice)
+                and (self._hash_computations or 0) - hash_start < 5
+                and (self._progress_parses or 0) - parse_start < 1 do
             local top = stack[#stack]
             if not top.iter then
                 local key = canonical(top.dir)
@@ -2330,7 +2481,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 end
             else
                 local entry = top.iter(top.dir_obj)
-                budget = budget - 1
+                entries_done = entries_done + 1
                 if entry == nil then
                     table.remove(stack)
                 elseif entry ~= "." and entry ~= ".." then
@@ -2355,11 +2506,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                 break
                             end
                             scanned = scanned + 1
-                            if do_progress then
-                                -- 書籍設定の読み込みで画面が固まらない
-                                -- よう、1回に調べる冊数を抑える
-                                budget = budget - 9
-                            end
+                            last_name = entry
                             if do_dates then
                                 local item = self:classifyAndRecordFile(
                                     full, entry, attr.modification,
@@ -2407,13 +2554,26 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 end
             end
         end
-        if progress then progress:update(scanned, nil) end
-        if #stack > 0 then
-            UIManager:nextTick(guard(scanStep))
+        if progress then progress:update(scanned, last_name) end
+        if #stack > 0 and not cancelled then
+            schedule_next(guard(scanStep))
             return
         end
         if progress then progress:close() end
-        afterScan()
+        if cancelled then
+            local lines = summary_lines()
+            table.insert(lines, "")
+            table.insert(lines,
+                "中止しました。修正はしていません。")
+            if do_dates then
+                table.insert(lines,
+                    "調べた分の正常な日時の記録は更新しました。")
+            end
+            finish(table.concat(lines, "\n"))
+            return
+        end
+        -- 集計・記録保存で画面が固まらないよう1回UIへ戻す
+        schedule_next(guard(afterScan))
     end
     local ok_dispatch, dispatch_err = pcall(guard(scanStep))
     if not ok_dispatch then
@@ -2451,7 +2611,7 @@ function FixEpubDates:maybeStartupDateCheck()
     if self:dateCheckMode() == "off" then return end
     -- 起動直後は画面が安定していないため少し待つ。読書画面と
     -- ファイルブラウザの両方で init されても1回だけ実行する。
-    UIManager:scheduleIn(5, function()
+    UIManager:scheduleIn(15, function()
         if self._running then return end
         local mode = self:dateCheckMode()
         if mode == "off" then return end
