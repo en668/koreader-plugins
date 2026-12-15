@@ -108,6 +108,13 @@ local BookSearch = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+-- ファイルブラウザ長押しの「同作者の著書一覧」は、本体側の
+-- Android描画スレッドのクラッシュ（プラグイン全部OFFでも再発）が
+-- 修正されるまで無効化する (v1.22.0)。処理本体は残してあるので、
+-- 本体の修正アップデートが来たら true に戻すだけで復活できる。
+-- ツール経由の著者一覧→著書一覧は従来どおり使える。
+local ENABLE_SAME_AUTHOR_LONG_PRESS = false
+
 -- 画面表示は、必要に応じて次の描画タイミングへ遅らせる。
 -- 一覧内部の遷移 (著者一覧→著書一覧、戻る) は、物理Menuを
 -- 1枚だけ使い、論理的な一覧スタックの中身を switchItemTable で
@@ -347,7 +354,8 @@ function BookSearch:init()
     -- ファイルブラウザ・履歴・コレクション・ファイル検索の
     -- 長押しダイアログ末尾へ追加される (公式filemanager.lua)。
     -- 読書画面 (ReaderUI) にはこのAPIが無いので何もしない。
-    if self.ui and type(self.ui.addFileDialogButtons) == "function" then
+    if ENABLE_SAME_AUTHOR_LONG_PRESS and self.ui
+            and type(self.ui.addFileDialogButtons) == "function" then
         local ok, err = pcall(function()
             -- 同じrow_idは再登録できないため、先に外して
             -- 最新のインスタンスを捕捉したrow_funcへ差し替える。
@@ -385,6 +393,11 @@ function BookSearch:init()
         if not ok then
             logger.warn("BookSearch: addFileDialogButtons failed", err)
         end
+    end
+    if not ENABLE_SAME_AUTHOR_LONG_PRESS and self.ui
+            and type(self.ui.removeFileDialogButtons) == "function" then
+        pcall(self.ui.removeFileDialogButtons, self.ui,
+            "booksearch_same_author")
     end
     if self.ui and self.ui.menu
             and type(self.ui.menu.registerToMainMenu) == "function" then
