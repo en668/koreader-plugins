@@ -116,9 +116,8 @@ local BookSearch = WidgetContainer:extend{
 -- 前に一覧が閉じてしまう (v1.18.0で著書一覧が出なかった原因)。
 -- そのため close_callback は設定せず、×・戻るキー・スワイプで
 -- 呼ばれる onCloseAllMenus とフッターの onReturn だけを差し替える。
--- 書籍から著書一覧を開く場合も、ツールから開く場合と同じく
--- 著者一覧をまず表示し、短い間を空けて対象著者の著書一覧へ
--- 自動で進む。
+-- 書籍から著書一覧を開く場合は、その作者だけを表示した
+-- 著者一覧をまず表示し、作者をタップして著書一覧へ進む。
 -- 本体の「起動時の画面」(start_with) に追加する選択肢の値。
 -- 本体は未知の値だとファイルブラウザで起動するため、プラグインが
 -- 無効化されても起動できなくなることはない。
@@ -1534,9 +1533,8 @@ end
 --     閉じたMenuへ switchItemTable して何も出なくなる。そのため
 --     close_callback は渡さず、実際の閉じる操作で呼ばれる
 --     onCloseAllMenus / onReturn だけを論理スタック用に差し替える。
---   - 書籍の長押しから開く場合は、著者一覧を描画しない。著者一覧の
---     項目データだけを戻り先entryとして下に置き、著書一覧を
---     最初に描画する。「← 戻る」で初めて著者一覧を描画する。
+--   - 書籍の長押しから開く場合は、その作者だけを表示した
+--     著者一覧を描画し、作者のタップで著書一覧へ進む。
 --   - Menuは本体標準に近い最小指定とし、長い文字列は中略する。
 --   - TouchMenuや長押しダイアログが閉じる処理と重なる表示は
 --     少し遅らせる。本を開くときは一覧を閉じてから開く。
@@ -2415,8 +2413,8 @@ end
 
 -- 論理的な一覧のスタック。一番上が現在表示中の一覧。
 -- 物理Menuは1枚だけ使い回し、各entryは題名・項目・戻り先関係を
--- 保持する。書籍から開く場合も著者一覧entryを先に表示し、その
--- 上へ著書一覧entryを積む。
+-- 保持する。書籍から開く場合はその作者だけの著者一覧entryを
+-- 先に表示し、タップ後にその上へ著書一覧entryを積む。
 function BookSearch:_menuStack()
     if type(self._menu_stack) ~= "table" then
         self._menu_stack = {}
@@ -2870,8 +2868,9 @@ end
 
 -- 著者一覧の題名と項目だけを作る。ここでは描画しない。
 -- opts.min_books を指定すると、その冊数以上の著者だけにする。
--- opts.focus_author_name を指定し offset が無い場合は、その著者が
--- 見えるページから始める (書籍から開いたとき用)。
+-- opts.only_author_name を指定すると、その作者だけを表示する
+-- (書籍から開いたとき用)。索引に居ない場合は
+-- opts.only_author_books を使ってその作者の項目だけを作る。
 -- 戻り値: title, items / nil, reason ("index" または "empty")
 function BookSearch:_buildAuthorsList(offset, opts)
     opts = opts or {}
@@ -2881,7 +2880,25 @@ function BookSearch:_buildAuthorsList(offset, opts)
         return nil, "index"
     end
     local groups = BookSearch.groupByAuthor(index.books)
-    if min_books and min_books > 1 then
+    if opts.only_author_name then
+        local only_key = BookSearch.normalize(opts.only_author_name)
+        local only_groups = {}
+        for _, group in ipairs(groups) do
+            if BookSearch.normalize(group.name) == only_key then
+                only_groups[#only_groups + 1] = group
+                break
+            end
+        end
+        if #only_groups == 0
+                and type(opts.only_author_books) == "table"
+                and #opts.only_author_books > 0 then
+            only_groups[1] = {
+                name = opts.only_author_name,
+                books = opts.only_author_books,
+            }
+        end
+        groups = only_groups
+    elseif min_books and min_books > 1 then
         groups = BookSearch.filterAuthorGroups(groups, min_books)
     end
     if #groups == 0 then
@@ -2894,23 +2911,14 @@ function BookSearch:_buildAuthorsList(offset, opts)
     groups = BookSearch.sortAuthorGroups(groups, author_sort_mode,
         self:loadAuthorHistory())
     local total = #groups
-    if offset == nil and opts.focus_author_name then
-        local focus_key = BookSearch.normalize(opts.focus_author_name)
-        offset = 1
-        for i, group in ipairs(groups) do
-            if BookSearch.normalize(group.name) == focus_key then
-                offset = math.floor((i - 1) / LIST_CHUNK)
-                    * LIST_CHUNK + 1
-                break
-            end
-        end
-    end
     offset = offset or 1
     if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
     if offset < 1 then offset = 1 end
     local last = math.min(total, offset + LIST_CHUNK - 1)
     local list_title
-    if min_books and min_books > 1 then
+    if opts.only_author_name then
+        list_title = "著者一覧（その作者のみ）"
+    elseif min_books and min_books > 1 then
         list_title = string.format("著者一覧（%d冊以上・%d 人）",
             min_books, total)
         if total > LIST_CHUNK then
@@ -3067,10 +3075,10 @@ function BookSearch:findInIndex(index, file)
     return nil
 end
 
--- 1人の著者の著書一覧を開く。ツールから著者一覧を開いて著者を
--- 選ぶ場合と同じ経路を通すため、まず対象著者が見えるページの
--- 著者一覧を表示し、描画の間を空けてから著書一覧へ自動で進む。
--- 索引にその著者が居なければ、長押しした本だけの一覧を出す。
+-- 書籍から開く場合は、その作者だけを表示した著者一覧を出す。
+-- ツールから開く場合と同じく作者をタップして著書一覧へ進むため、
+-- ここでは自動で著書一覧へ進まない。索引にその著者が居なければ、
+-- 長押しした本だけを持つその作者の項目を表示する。
 function BookSearch:openAuthorBookList(index, author_name, fallback_book,
         replace_authors)
     local groups = BookSearch.groupByAuthor(index and index.books)
@@ -3087,27 +3095,16 @@ function BookSearch:openAuthorBookList(index, author_name, fallback_book,
     end
     if not target_books then return false end
 
-    local authors_entry = self:showAuthors(nil, replace_authors,
-        { focus_author_name = target_name })
-    local function show_books()
+    local authors_entry = self:showAuthors(nil, replace_authors, {
+        only_author_name = target_name,
+        only_author_books = target_books,
+    })
+    if not authors_entry then
+        -- 著者一覧を出せない場合だけ、著書一覧を直接表示する。
         self:recordAuthorOpened(target_name)
         self:showBookList(target_name, target_books, true, 1, false,
             { author_name = target_name })
     end
-    if not authors_entry then
-        -- 著者一覧を出せない場合だけ、著書一覧を直接表示する。
-        show_books()
-        return true
-    end
-    defer_after(0.35, function()
-        safe_call(function()
-            local stack = self:_menuStack()
-            -- 待っている間に閉じたり別の著者へ進んだりしていたら、
-            -- 後から上書きしない。
-            if stack[#stack] ~= authors_entry then return end
-            show_books()
-        end, "著書一覧の表示")
-    end)
     return true
 end
 
@@ -3153,8 +3150,8 @@ function BookSearch:showSameAuthorBooks(file, book_props)
                 return
             end
             -- 共著: どの著者の一覧か選んでもらう。選択後はこの
-            -- 選択画面を戻り先に残さず、著者一覧を表示してから
-            -- 選んだ著者の著書一覧へ進む。
+            -- 選択画面を戻り先に残さず、選んだ作者だけの著者一覧を
+            -- 表示する。そこでもう一度作者をタップして著書一覧へ進む。
             local items = {}
             for _, name in ipairs(names) do
                 items[#items + 1] = {
@@ -3162,8 +3159,8 @@ function BookSearch:showSameAuthorBooks(file, book_props)
                     callback = function()
                         defer_after(0.2, function()
                             safe_call(function()
-                                -- 選択画面のentryを著者一覧へ
-                                -- 差し替えてから著書一覧へ進む。
+                                -- 選択画面のentryを、その作者だけの
+                                -- 著者一覧へ差し替える。
                                 self:openAuthorBookList(index, name,
                                     fallback_book, true)
                             end, "著書一覧の表示")
