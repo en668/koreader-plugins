@@ -5,9 +5,13 @@ Readest公式プラグイン (readest.koplugin) の手動進捗同期は
 「開いている本」だけが対象。本プラグインは、公式プラグインの
 モジュール (readest_syncauth / readest_syncconfig) を require して
 認証・APIクライアント・書籍識別 (meta_hash) をそのまま再利用し、
-開いたことのある全書籍の進捗 (configs) と読書履歴
+書籍の進捗 (configs) と読書履歴
 (読書統計: ページ単位の読書イベント) を一括で Push / Pull する。
-実行中は処理の進み具合 (何冊中何冊・パーセント) を表示する。
+通常の一括同期の対象は、前回の一括同期が成功した時刻以降に
+開いた書籍だけ (初回は開いたことのある全書籍)。全書籍を
+対象にしたい場合は「全書籍を強制同期」を使う。
+実行中は処理の進み具合 (何冊中何冊・パーセント) を、
+終わるまで消えないポップアップで表示する。
 
 - 認証情報は公式プラグインの設定 (settings.reader.lua の
   readest_sync) を公式モジュールに渡すだけで、本プラグインは
@@ -108,7 +112,7 @@ end
 
 function ReadestBulkSync:addToMainMenu(menu_items)
     menu_items.readest_bulk_sync = {
-        text = "Readest進捗・履歴を全書籍一括同期",
+        text = "Readest進捗・履歴を一括同期",
         sorting_hint = "tools",
         sub_item_table = {
             {
@@ -116,12 +120,20 @@ function ReadestBulkSync:addToMainMenu(menu_items)
                 callback = function() self:confirmAndRun("both") end,
             },
             {
-                text = "全書籍をPush（この端末 → Readest）",
+                text = "Push（この端末 → Readest）",
                 callback = function() self:confirmAndRun("push") end,
             },
             {
-                text = "全書籍をPull（Readest → この端末）",
+                text = "Pull（Readest → この端末）",
                 callback = function() self:confirmAndRun("pull") end,
+            },
+            {
+                text = "全書籍を強制同期（絞り込みなし・両方向）",
+                callback = function() self:confirmAndRun("both", true) end,
+            },
+            {
+                text = "前回同期時刻をリセット（次回は全書籍）",
+                callback = function() self:confirmResetLastBulkSync() end,
             },
             {
                 text = "Readestライブラリの重複を整理",
@@ -250,6 +262,146 @@ function ReadestBulkSync:getSettings()
     local settings = G_reader_settings:readSetting("readest_sync")
     if type(settings) == "table" then return settings end
     return nil
+end
+
+----------------------------------------------------------------------
+-- 一括同期の対象絞り込み (前回成功以降に開いた本だけ)
+--
+-- 前回の一括同期が最後まで成功した実行の「開始時刻」を、
+-- この端末の G_reader_settings にだけ保存する。次回は、
+-- KOReaderの履歴 (ReadHistory.hist の time = 最後に開いた/
+-- 閉じた時刻) がその時刻以降の本だけを対象にする。
+--
+-- 前回時刻は端末ごとに持つ (他端末へは引き継がない):
+-- 共有すると、別端末で開いたのにまだPushしていない本が、
+-- 他端末の同期時刻より前に開いたという理由で対象から外れ、
+-- 取りこぼすため。各端末は自分の前回成功時刻より後に
+-- 開いた本を対象にし、記録が無い初回は全書籍が対象になる。
+-- 設定ファイルごと別端末へ復元された場合に備え、記録には
+-- 端末識別のハッシュを付け、識別が合わない記録は無効として
+-- 初回扱い (全書籍対象) にする。Readest経由でも同期しない。
+--
+-- - 履歴に無く最終オープン日時が分からない本は、取りこぼし
+--   防止のため対象に含める (安全側)。
+-- - 現在開いている本は常に対象に含める。
+-- - 失敗・中断・一部失敗の場合は時刻を更新しないため、
+--   次回も同じ範囲が対象になり、取りこぼさない。
+-- - 履歴 (読書統計) は書籍で絞らず、従来どおり公式の
+--   カーソル方式で差分だけを同期する。
+-- - 「前回同期時刻をリセット」で記録を消せば、次回は
+--   全書籍が対象になる (取りこぼし回復用)。
+----------------------------------------------------------------------
+
+local LAST_SUCCESS_KEY = "readestbulksync_last_success"
+
+-- この端末を識別する文字列のハッシュ (生の識別子は保存しない)。
+-- 機種名・シリアル (取れる端末のみ)・ホーム/データフォルダから作る。
+local function device_fingerprint()
+    local parts = {}
+    local ok_device, Device = pcall(require, "device")
+    if ok_device and type(Device) == "table" then
+        if type(Device.model) == "string" then
+            table.insert(parts, Device.model)
+        end
+        if type(Device.serial) == "string" and Device.serial ~= "" then
+            table.insert(parts, Device.serial)
+        end
+    end
+    local ok_home, home_dir = pcall(function()
+        return G_reader_settings:readSetting("home_dir")
+    end)
+    if ok_home and type(home_dir) == "string" then
+        table.insert(parts, home_dir)
+    end
+    local ok_data, data_dir = pcall(function()
+        return DataStorage:getDataDir()
+    end)
+    if ok_data and type(data_dir) == "string" then
+        table.insert(parts, data_dir)
+    end
+    local text = table.concat(parts, "|")
+    local hash = 5381
+    for i = 1, #text do
+        hash = (hash * 33 + text:byte(i)) % 4294967296
+    end
+    return string.format("%08x", hash)
+end
+
+function ReadestBulkSync:lastBulkSyncAt()
+    local ok, value = pcall(function()
+        return G_reader_settings:readSetting(LAST_SUCCESS_KEY)
+    end)
+    if ok and type(value) == "table"
+            and type(value.at) == "number" and value.at > 0
+            and value.device == device_fingerprint() then
+        return value.at
+    end
+    -- 記録なし、または別端末の記録 (設定復元時) は初回扱い
+    return nil
+end
+
+function ReadestBulkSync:saveLastBulkSyncAt(timestamp)
+    local ok, err = pcall(function()
+        G_reader_settings:saveSetting(LAST_SUCCESS_KEY, {
+            at = timestamp,
+            device = device_fingerprint(),
+        })
+        if G_reader_settings.flush then
+            G_reader_settings:flush()
+        end
+    end)
+    if not ok then
+        logger.warn("ReadestBulkSync: save last success failed", err)
+    end
+    return ok
+end
+
+function ReadestBulkSync:confirmResetLastBulkSync()
+    if self._running then
+        showInfo("一括同期を実行中です。終わるまでお待ちください。", 3)
+        return
+    end
+    local last_success = self:lastBulkSyncAt()
+    if not last_success then
+        showInfo("この端末には前回同期時刻の記録がありません。\n"
+            .. "次回の一括同期は全書籍が対象です。", 5)
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = string.format(
+            "この端末の前回同期時刻（%s）の記録を消しますか？\n\n"
+            .. "次回の一括同期は全書籍が対象になります。\n"
+            .. "他の端末の記録には影響しません。",
+            os.date("%Y-%m-%d %H:%M", last_success)),
+        ok_text = "リセットする",
+        ok_callback = function()
+            local ok, err = pcall(function()
+                if G_reader_settings.delSetting then
+                    G_reader_settings:delSetting(LAST_SUCCESS_KEY)
+                else
+                    G_reader_settings:saveSetting(LAST_SUCCESS_KEY, nil)
+                end
+                if G_reader_settings.flush then
+                    G_reader_settings:flush()
+                end
+            end)
+            if ok then
+                showInfo("前回同期時刻をリセットしました。\n"
+                    .. "次回の一括同期は全書籍が対象です。", 5)
+            else
+                logger.warn("ReadestBulkSync: reset last success failed", err)
+                showInfo("リセットできませんでした。\n" .. tostring(err), 6)
+            end
+        end,
+    })
+end
+
+-- 一括同期が通信無応答で永久ロックにならないための判定。
+-- run() が実行中セッションを持ち、ウォッチドッグが中断したら
+-- 以後の非同期コールバックは処理を続けない。
+function ReadestBulkSync:_bulkAborted()
+    return self._active_bulk_sync
+        and self._active_bulk_sync.aborted or false
 end
 
 -- 公式設定から認証済みクライアントを得る。失敗時は nil, 理由
@@ -406,6 +558,27 @@ local function scan_dir(root, only_sdr_dirs, add, state)
             end
         end
     end
+end
+
+-- 履歴 (ReadHistory.hist) から「ファイル → 最後に開いた時刻」の
+-- 対応表を作る。hist の各項目は { file = ..., time = ... } で、
+-- time は本を開いたときと閉じたときに更新される。
+function ReadestBulkSync:historyLastOpenMap()
+    local map = {}
+    local ok_hist, ReadHistory = pcall(require, "readhistory")
+    if ok_hist and ReadHistory and type(ReadHistory.hist) == "table" then
+        for _, item in ipairs(ReadHistory.hist) do
+            if type(item) == "table"
+                    and type(item.file) == "string"
+                    and type(item.time) == "number" and item.time > 0 then
+                local key = canonical(item.file)
+                if not map[key] or item.time > map[key] then
+                    map[key] = item.time
+                end
+            end
+        end
+    end
+    return map
 end
 
 function ReadestBulkSync:collectTargets()
@@ -631,10 +804,23 @@ end
 -- 進捗表示
 --
 -- ProgressbarDialog があればバー＋パーセント表示、無ければ
--- InfoMessage を差し替えて「何冊中何冊・何%・書籍名」を表示する。
+-- InfoMessage で「何冊中何冊・何%・書籍名」を表示する。
+-- どちらもモーダルで、タップ/キーで消えず、timeout も付けない
+-- (InfoMessage の timeout は nil なら自動で消えない)。
+--
+-- ポップアップが途中で消えて見えないための作り:
+--  - 1回の実行では同じ ProgressReporter を使い回し、フェーズ
+--    切り替え (準備 → Pull → Push → 履歴) では setPhase で
+--    中身だけを替える。フェーズごとに閉じて開き直さない。
+--  - ダイアログを作り替える必要がある場合 (バー⇔メッセージ、
+--    総数・タイトルの変更) は、新しい方を先に表示してから
+--    古い方を閉じる。表示が無い瞬間を作らない。
+--  - 総数が後から分かる場合 (履歴Push) は setTotal で替える。
+--    以前は total を直接代入していたため、最初に出した
+--    InfoMessage が残ったままバーへ切り替わらなかった。
 -- 処理は1冊 (または1チャンク) ごとに UIManager:nextTick で
 -- 区切るので、表示が更新され画面が固まらない。
--- どちらもモーダルで、タップしても消えず下の画面も操作できない。
+-- last_activity はウォッチドッグ (通信無応答の中断判定) 用。
 ----------------------------------------------------------------------
 
 local ProgressReporter = {}
@@ -645,6 +831,7 @@ function ProgressReporter:new(title, total, unit)
     local self = setmetatable({
         title = title, total = total, unit = unit or "冊",
         done = 0, label = nil, dialog = nil, last_shown = 0,
+        last_activity = os.time(), closed = false,
     }, ProgressReporter)
     self:render(true)
     return self
@@ -658,64 +845,117 @@ end
 function ProgressReporter:text()
     local lines = { self.title }
     if self.total then
+        local percent = self:percent() or 0
+        local filled = math.floor(percent / 10 + 0.5)
+        lines[#lines + 1] = string.rep("■", filled)
+            .. string.rep("□", 10 - filled)
         lines[#lines + 1] = string.format("%d / %d %s（%d%%）",
-            self.done, self.total, self.unit, self:percent() or 0)
+            self.done, self.total, self.unit, percent)
     else
         lines[#lines + 1] = string.format("%d %s 処理済み", self.done, self.unit)
     end
     if self.label and self.label ~= "" then
         lines[#lines + 1] = self.label
     end
+    lines[#lines + 1] = "終わるまでお待ちください"
     return table.concat(lines, "\n")
 end
 
+function ProgressReporter:_closeDialog(dialog, is_progressbar)
+    if not dialog then return end
+    if is_progressbar and dialog.close then
+        pcall(function() dialog:close() end)
+    else
+        pcall(function() UIManager:close(dialog) end)
+    end
+end
+
 function ProgressReporter:render(force)
+    if self.closed then return end
     local now = os.time()
-    -- e-ink の再描画を抑えるため、InfoMessage 方式は1秒に1回まで。
-    -- ただし最初と最後 (done == total) は必ず表示する。
-    if not force and not ProgressbarDialog
+    local want_bar = ProgressbarDialog and self.total and self.total > 0
+    if want_bar and self.dialog and self.is_progressbar
+            and self.dialog_title == self.title
+            and self.dialog_total == self.total
+            and self.dialog_unit == self.unit then
+        -- 同じバーを使い回す (閉じ直さない)
+        pcall(function() self.dialog:reportProgress(self.done) end)
+        self.last_shown = now
+        return
+    end
+    if not want_bar and not force and self.dialog
+            and not self.is_progressbar
             and now == self.last_shown
             and self.done ~= self.total then
+        -- e-ink の再描画を抑えるため、メッセージ方式は1秒に1回まで。
+        -- ただし最初と最後 (done == total) は必ず表示する。
         return
     end
     self.last_shown = now
-    if ProgressbarDialog and self.total and self.total > 0 then
-        if not self.dialog then
-            local ok, dialog = pcall(function()
-                return ProgressbarDialog:new{
-                    title = self.title,
-                    subtitle = string.format("全 %d %s", self.total, self.unit),
-                    progress_max = self.total,
-                    refresh_time_seconds = 1,
-                    modal = true, -- タップを下の画面へ通さない
-                }
-            end)
-            if ok and dialog then
-                self.dialog = dialog
-                self.is_progressbar = true
-                dialog:show()
-            end
-        end
-        if self.dialog then
-            pcall(function() self.dialog:reportProgress(self.done) end)
+    local old_dialog, old_is_bar = self.dialog, self.is_progressbar
+    if want_bar then
+        local ok, dialog = pcall(function()
+            return ProgressbarDialog:new{
+                title = self.title,
+                subtitle = string.format("全 %d %s・終わるまでお待ちください",
+                    self.total, self.unit),
+                progress_max = self.total,
+                refresh_time_seconds = 1,
+                modal = true, -- タップを下の画面へ通さない
+            }
+        end)
+        if ok and dialog then
+            self.dialog = dialog
+            self.is_progressbar = true
+            self.dialog_title = self.title
+            self.dialog_total = self.total
+            self.dialog_unit = self.unit
+            dialog:show()
+            -- 新しい表示が出てから古い方を閉じる (空白の瞬間を作らない)
+            self:_closeDialog(old_dialog, old_is_bar)
+            pcall(function() dialog:reportProgress(self.done) end)
             return
         end
+        -- バーが作れない場合はメッセージ方式へ落とす
     end
-    if self.dialog then
-        UIManager:close(self.dialog)
-        self.dialog = nil
-        self.is_progressbar = false
-    end
-    self.dialog = InfoMessage:new{
+    local dialog = InfoMessage:new{
         text = self:text(),
+        timeout = nil, -- 自動で消えない
         dismissable = false, -- タップ/キーで消えない
         modal = true,
     }
-    UIManager:show(self.dialog)
+    self.dialog = dialog
+    self.is_progressbar = false
+    self.dialog_title = nil
+    self.dialog_total = nil
+    self.dialog_unit = nil
+    UIManager:show(dialog)
+    self:_closeDialog(old_dialog, old_is_bar)
+end
+
+-- フェーズ切り替え。ダイアログは閉じずに中身だけ替える。
+function ProgressReporter:setPhase(title, total, unit)
+    self.title = title
+    self.total = total
+    self.unit = unit or "冊"
+    self.done = 0
+    self.label = nil
+    self.last_activity = os.time()
+    self:render(true)
+end
+
+-- 総数が後から分かった場合に替える (履歴Pushなど)
+function ProgressReporter:setTotal(total)
+    self.last_activity = os.time()
+    if total ~= self.total then
+        self.total = total
+        self:render(true)
+    end
 end
 
 -- done 件まで終わったことと、次に処理する対象の名前を伝える
 function ProgressReporter:update(done, label)
+    self.last_activity = os.time()
     if done == self.done and label == self.label then return end
     self.done = done
     self.label = label
@@ -723,12 +963,9 @@ function ProgressReporter:update(done, label)
 end
 
 function ProgressReporter:close()
+    self.closed = true
     if self.dialog then
-        if self.is_progressbar and self.dialog.close then
-            pcall(function() self.dialog:close() end)
-        else
-            UIManager:close(self.dialog)
-        end
+        self:_closeDialog(self.dialog, self.is_progressbar)
         self.dialog = nil
         self.is_progressbar = false
     end
@@ -1661,6 +1898,7 @@ function ReadestBulkSync:pushInfos(client, infos, done, progress)
     local counts = { success = 0, failed = 0 }
     local index = 1
     local function step()
+        if self:_bulkAborted() then return end
         if index > #infos then
             done(counts)
             return
@@ -1681,6 +1919,7 @@ function ReadestBulkSync:pushInfos(client, infos, done, progress)
             client:pushChanges(
                 { books = {}, notes = {}, configs = configs },
                 function(success, _response, _status)
+                    if self:_bulkAborted() then return end
                     if success then
                         counts.success = counts.success + #chunk
                         for _, info in ipairs(chunk) do
@@ -1770,6 +2009,7 @@ function ReadestBulkSync:pullInfos(client, infos, done, progress)
     local local_ahead_infos = {}
     local index = 1
     local function step()
+        if self:_bulkAborted() then return end
         if index > #infos then
             done(counts, local_ahead_infos)
             return
@@ -1778,6 +2018,7 @@ function ReadestBulkSync:pullInfos(client, infos, done, progress)
         if progress then progress:update(index - 1, info.title) end
         index = index + 1
         self:pullOne(client, info, function(result)
+            if self:_bulkAborted() then return end
             counts[result] = (counts[result] or 0) + 1
             if result == "local_ahead" or result == "no_remote" then
                 table.insert(local_ahead_infos, info)
@@ -1832,10 +2073,11 @@ function ReadestBulkSync:pushStats(client, progress, done)
     end
     local book_by_hash = {}
     for _, b in ipairs(books or {}) do book_by_hash[b.book_hash] = b end
-    if progress then progress.total = #pages end
+    if progress then progress:setTotal(#pages) end
 
     local pushed = 0
     local function pushFrom(i)
+        if self:_bulkAborted() then return end
         if i > #pages then
             done({ status = "ok", pushed = pushed })
             return
@@ -1864,6 +2106,7 @@ function ReadestBulkSync:pushStats(client, progress, done)
                 { books = {}, notes = {}, configs = {},
                   statBooks = chunk_books, statPages = chunk_pages },
                 function(success, _body, _status)
+                    if self:_bulkAborted() then return end
                     if not success then
                         done({ status = "failed", pushed = pushed })
                         return
@@ -1895,11 +2138,13 @@ function ReadestBulkSync:pullStats(client, progress, done, since_override)
     end
     local pulled = 0
     local function pullFrom(since)
+        if self:_bulkAborted() then return end
         local ok_pull, err = pcall(function()
             client:pullChanges(
                 { since = since, type = "stats", book = "",
                   meta_hash = "", limit = STATS_PULL_PAGE },
                 function(success, response, _status)
+                    if self:_bulkAborted() then return end
                     if not success then
                         done({ status = "failed", pulled = pulled })
                         return
@@ -1945,27 +2190,30 @@ function ReadestBulkSync:pullStats(client, progress, done, since_override)
     pullFrom(since_override or settings.stats_pull_cursor or 0)
 end
 
--- 方向に応じて履歴を同期する。both は Pull → Push (和集合になる)
-function ReadestBulkSync:syncStats(client, mode, done)
+-- 方向に応じて履歴を同期する。both は Pull → Push (和集合になる)。
+-- progress を渡された場合はそのポップアップを使い回し、閉じない
+-- (一括同期全体で1つのポップアップを出し続けるため)。
+function ReadestBulkSync:syncStats(client, mode, done, progress)
     local result = { pushed = 0, pulled = 0, status = "ok" }
+    local own_progress = not progress
+    progress = progress or ProgressReporter:new("履歴（読書統計）を同期中…", nil, "件")
     local function finish()
+        if own_progress then progress:close() end
         done(result)
     end
     local function doPush()
-        local progress = ProgressReporter:new(
-            "履歴（読書統計）をPush中…", nil, "件")
+        progress:setPhase("履歴（読書統計）をPush中…", nil, "件")
         self:pushStats(client, progress, function(r)
-            progress:close()
+            if self:_bulkAborted() then return end
             result.pushed = r.pushed or 0
             if r.status ~= "ok" then result.status = r.status end
             finish()
         end)
     end
     local function doPull(next_step)
-        local progress = ProgressReporter:new(
-            "履歴（読書統計）をPull中…", nil, "件")
+        progress:setPhase("履歴（読書統計）をPull中…", nil, "件")
         self:pullStats(client, progress, function(r)
-            progress:close()
+            if self:_bulkAborted() then return end
             result.pulled = r.pulled or 0
             if r.status ~= "ok" then result.status = r.status end
             if next_step then next_step() else finish() end
@@ -2005,9 +2253,19 @@ end
 
 ----------------------------------------------------------------------
 -- 実行
+--
+-- 通常モード (両方向/Push/Pull) の対象は、前回の一括同期が
+-- 成功した時刻以降に開いた本だけ。初回は全書籍。
+-- force_all (全書籍を強制同期) は絞り込みなしで全書籍。
+-- どちらも成功したら前回成功時刻を更新する。
+--
+-- ポップアップは対象確認の間も、同期の準備・進捗・履歴の
+-- 全フェーズを通して1つを出し続け、終わるまで消えない。
+-- 確認ダイアログを出すときだけ進捗ポップアップを閉じる
+-- (ユーザーの判断待ちのため)。
 ----------------------------------------------------------------------
 
-function ReadestBulkSync:confirmAndRun(mode)
+function ReadestBulkSync:confirmAndRun(mode, force_all)
     if self._running then
         showInfo("一括同期を実行中です。終わるまでお待ちください。", 3)
         return
@@ -2023,9 +2281,57 @@ function ReadestBulkSync:confirmAndRun(mode)
         return
     end
 
+    -- 対象確認の間もポップアップを出す。走査は同期処理で
+    -- 画面が固まるため、表示が描画されてから nextTick で行う。
+    self._running = true
+    self:showInputShield()
+    local progress = ProgressReporter:new("対象の書籍を確認中…", nil, "冊")
+    UIManager:nextTick(function()
+        local ok, scan_err = pcall(function()
+            self:_confirmAndRunScan(mode, force_all, SyncConfig, progress)
+        end)
+        if not ok then
+            logger.warn("ReadestBulkSync: target scan error", scan_err)
+            progress:close()
+            self._running = false
+            self:hideInputShield()
+            showInfo("対象の書籍の確認中にエラーが発生しました。\n"
+                .. tostring(scan_err), 6)
+        end
+    end)
+end
+
+function ReadestBulkSync:_confirmAndRunScan(mode, force_all, SyncConfig, progress)
     local targets, missing, no_sidecar, truncated = self:collectTargets()
-    local infos, skipped = {}, 0
+    local last_success = not force_all and self:lastBulkSyncAt() or nil
+    local last_open_map = last_success and self:historyLastOpenMap() or {}
+    local current_file = self.ui.document and self.ui.document.file
+    local current_key = current_file and canonical(current_file)
+
+    -- 前回成功以降に開いた本だけに絞る (判定できない本と
+    -- 現在開いている本は安全側で含める)
+    local included, filtered_out, unknown_included = {}, 0, 0
     for _, file in ipairs(targets) do
+        if not last_success then
+            table.insert(included, file)
+        else
+            local key = canonical(file)
+            local last_open = last_open_map[key]
+            if key == current_key then
+                table.insert(included, file)
+            elseif last_open and last_open >= last_success then
+                table.insert(included, file)
+            elseif not last_open then
+                unknown_included = unknown_included + 1
+                table.insert(included, file)
+            else
+                filtered_out = filtered_out + 1
+            end
+        end
+    end
+
+    local infos, skipped = {}, 0
+    for _, file in ipairs(included) do
         local info = self:bookInfo(file, SyncConfig)
         if info then
             table.insert(infos, info)
@@ -2033,9 +2339,26 @@ function ReadestBulkSync:confirmAndRun(mode)
             skipped = skipped + 1
         end
     end
+
+    -- ここから先はユーザーの判断待ち / 結果表示なので、
+    -- 進捗ポップアップと入力ロックを解除する
+    progress:close()
+    self._running = false
+    self:hideInputShield()
+
     if #infos == 0 then
-        showInfo("対象の書籍が見つかりませんでした。\n"
-            .. "（開いたことのある書籍の進捗が見つかりません）", 5)
+        if last_success and filtered_out > 0 then
+            showInfo(string.format(
+                "この端末で前回の一括同期（%s）以降に開いた本がないため、\n"
+                .. "同期する対象がありません。\n\n"
+                .. "全書籍を同期したい場合は\n"
+                .. "「全書籍を強制同期（絞り込みなし・両方向）」\n"
+                .. "を使ってください。",
+                os.date("%Y-%m-%d %H:%M", last_success)), 6)
+        else
+            showInfo("対象の書籍が見つかりませんでした。\n"
+                .. "（開いたことのある書籍の進捗が見つかりません）", 5)
+        end
         return
     end
 
@@ -2047,15 +2370,34 @@ function ReadestBulkSync:confirmAndRun(mode)
         pull = "Readestの進捗をこの端末へ取り込みます。\n"
             .. "※ この端末の方が進んでいる書籍は上書きしません。",
     }
-    local lines = {
-        string.format("開いたことのある書籍 %d 冊の読書進捗と、", #infos),
-        "読書履歴（読書統計）を",
-        mode_text[mode],
-        "",
-        "開いている本はPull対象外です（公式プラグインの",
-        "Pull reading progress now を使ってください）。",
-        "同期が終わるまで画面は操作できません。",
-    }
+    local lines = {}
+    if force_all then
+        lines[#lines + 1] = string.format(
+            "開いたことのある書籍 %d 冊すべて（絞り込みなし）の", #infos)
+    elseif last_success then
+        lines[#lines + 1] = string.format(
+            "この端末で前回の一括同期（%s）以降に開いた書籍 %d 冊の",
+            os.date("%Y-%m-%d %H:%M", last_success), #infos)
+    else
+        lines[#lines + 1] = string.format(
+            "初回のため、開いたことのある書籍 %d 冊すべての", #infos)
+    end
+    lines[#lines + 1] = "読書進捗と、読書履歴（読書統計）を"
+    lines[#lines + 1] = mode_text[mode]
+    lines[#lines + 1] = ""
+    if filtered_out > 0 then
+        lines[#lines + 1] = string.format(
+            "前回以前に開いた %d 冊は対象外です。", filtered_out)
+    end
+    if unknown_included > 0 then
+        lines[#lines + 1] = string.format(
+            "最後に開いた日時が分からない %d 冊は対象に含めています。",
+            unknown_included)
+    end
+    lines[#lines + 1] = "開いている本はPull対象外です（公式プラグインの"
+    lines[#lines + 1] = "Pull reading progress now を使ってください）。"
+    lines[#lines + 1] = "同期が終わるまで進捗ポップアップは消えず、"
+    lines[#lines + 1] = "画面は操作できません。"
     if skipped > 0 then
         table.insert(lines, string.format("識別できない等の理由で除外: %d 冊", skipped))
     end
@@ -2070,13 +2412,20 @@ function ReadestBulkSync:confirmAndRun(mode)
         text = table.concat(lines, "\n"),
         ok_text = "同期する",
         ok_callback = function()
-            self:run(mode, infos)
+            self:run(mode, infos, { force_all = force_all })
         end,
     })
 end
 
-function ReadestBulkSync:run(mode, infos)
-    if NetworkMgr:willRerunWhenOnline(function() self:run(mode, infos) end) then
+-- 通信がこの秒数まったく進まなかったら中断する
+-- (公式クライアントのコールバックが返らない場合の永久ロック防止)
+local BULK_SYNC_STALL_TIMEOUT = 180
+
+function ReadestBulkSync:run(mode, infos, opts)
+    opts = opts or {}
+    if NetworkMgr:willRerunWhenOnline(function()
+            self:run(mode, infos, opts)
+        end) then
         return
     end
     local client, err = self:getClient()
@@ -2087,123 +2436,189 @@ function ReadestBulkSync:run(mode, infos)
     self._running = true
     -- 終わるまで操作できないよう入力をロックする
     self:showInputShield()
+    -- 準備・進捗・履歴の全フェーズで同じポップアップを使い回す
+    local progress = ProgressReporter:new(
+        "同期の準備中…（位置の控え）", #infos, "冊")
+    local session = {
+        aborted = false,
+        started_at = os.time(),
+        progress = progress,
+    }
+    self._active_bulk_sync = session
+
+    local finished = false
+    local watchdog
+    local function finish(text, success)
+        if finished then return end
+        finished = true
+        if watchdog then
+            pcall(function() UIManager:unschedule(watchdog) end)
+            watchdog = nil
+        end
+        if success then
+            -- 次回は今回の開始時刻以降に開いた本だけが対象になる。
+            -- 開始時刻を使うことで、同期中に開いた本を取りこぼさない。
+            self:saveLastBulkSyncAt(session.started_at)
+            text = text
+                .. "\n次回は今回以降に開いた本だけが対象になります。"
+        else
+            -- 失敗・中断・一部失敗では前回成功時刻を更新しない
+            text = text
+                .. "\n前回同期時刻は更新していないため、"
+                .. "次回も同じ範囲が対象になります。"
+        end
+        -- Pullで進んだ位置も控えに残す (ポップアップ表示中に処理)
+        pcall(function()
+            local files = {}
+            for _, info in ipairs(infos) do table.insert(files, info.file) end
+            self:backupAllPositions(files)
+        end)
+        progress:close()
+        self._running = false
+        if self._active_bulk_sync == session then
+            self._active_bulk_sync = nil
+        end
+        self:hideInputShield()
+        showInfo(text)
+    end
+
+    -- 進捗が止まったまま通信が返らない場合は中断してロックを解く。
+    -- 中断後に遅れて返ってきたコールバックは _bulkAborted() で
+    -- 弾かれるため、裏で同期が続いたりポップアップが戻ったりしない。
+    watchdog = function()
+        if finished then return end
+        if os.time() - progress.last_activity > BULK_SYNC_STALL_TIMEOUT then
+            session.aborted = true
+            logger.warn("ReadestBulkSync: bulk sync stalled, aborting")
+            finish(string.format(
+                "通信が %d 秒以上返らないため、一括同期を中断しました。\n"
+                .. "ネットワークを確認して、もう一度実行してください。",
+                BULK_SYNC_STALL_TIMEOUT), false)
+            return
+        end
+        UIManager:scheduleIn(15, watchdog)
+    end
+    UIManager:scheduleIn(15, watchdog)
+
+    -- 非同期コールバック内の例外でもロックが残らないよう包む
+    local function guard(fn)
+        return function(...)
+            if finished or session.aborted then return end
+            local ok, guard_err = pcall(fn, ...)
+            if not ok then
+                logger.warn("ReadestBulkSync: sync error", guard_err)
+                finish("同期中にエラーが発生しました。\n"
+                    .. tostring(guard_err), false)
+            end
+        end
+    end
+
+    -- 進捗 (configs) の後に履歴 (読書統計) を同期して、まとめて報告する。
+    -- config_failed が 0 で履歴も失敗していなければ成功として
+    -- 前回成功時刻を更新する (履歴が公式プラグインの古さで
+    -- 未同期の場合は、進捗が済んでいるため成功扱い)。
+    local function withStats(config_text, config_failed)
+        local ok, stats_err = pcall(function()
+            self:syncStats(client, mode, guard(function(stats_result)
+                local success = (config_failed or 0) == 0
+                    and stats_result.status ~= "failed"
+                finish(config_text .. statsSummary(stats_result), success)
+            end), progress)
+        end)
+        if not ok then
+            logger.warn("ReadestBulkSync: stats sync error", stats_err)
+            finish(config_text
+                .. "\n履歴: 同期中にエラーが発生しました", false)
+        end
+    end
+
+    local function dispatch()
+        if mode == "push" then
+            progress:setPhase("読書進捗をPush中…", #infos, "冊")
+            self:pushInfos(client, infos, guard(function(counts)
+                withStats(string.format(
+                    "Push完了\n成功: %d 冊\n失敗: %d 冊",
+                    counts.success, counts.failed), counts.failed)
+            end), progress)
+        elseif mode == "pull" then
+            progress:setPhase("読書進捗をPull中…", #infos, "冊")
+            self:pullInfos(client, infos, guard(function(counts)
+                withStats(string.format(
+                    "Pull完了\n反映: %d 冊\nこの端末の方が進んでいる: %d 冊\n"
+                    .. "サーバーに進捗なし: %d 冊\n開いている本のため除外: %d 冊\n失敗: %d 冊",
+                    counts.applied, counts.local_ahead, counts.no_remote,
+                    counts.skipped_current, counts.failed), counts.failed)
+            end), progress)
+        else -- both
+            progress:setPhase("読書進捗をPull中…（両方向 1/2）", #infos, "冊")
+            self:pullInfos(client, infos, guard(function(counts, local_ahead_infos)
+                local function report(push_counts)
+                    local failed = counts.failed
+                        + (push_counts and push_counts.failed or 0)
+                    withStats(string.format(
+                        "両方向同期完了\nPull反映: %d 冊\nPush成功: %d 冊\n"
+                        .. "開いている本のためPull除外: %d 冊\n失敗: %d 冊",
+                        counts.applied,
+                        push_counts and push_counts.success or 0,
+                        counts.skipped_current,
+                        failed), failed)
+                end
+                if #local_ahead_infos > 0 then
+                    progress:setPhase("読書進捗をPush中…（両方向 2/2）",
+                        #local_ahead_infos, "冊")
+                    self:pushInfos(client, local_ahead_infos,
+                        guard(function(push_counts)
+                            report(push_counts)
+                        end), progress)
+                else
+                    report(nil)
+                end
+            end), progress)
+        end
+    end
+
     -- 同期前に位置の控えを取り、初期化された書籍は控えから
-    -- 戻してから同期する (新しいhashへも進んだ位置がPushされる)
-    pcall(function()
-        local files = {}
-        for _, info in ipairs(infos) do table.insert(files, info.file) end
-        self:backupAllPositions(files)
-        self:restoreClosedPositions(files)
-        -- 復元した位置を同期対象にも反映する
-        for _, info in ipairs(infos) do
+    -- 戻してから同期する (新しいhashへも進んだ位置がPushされる)。
+    -- ポップアップが出たまま1冊ずつ進める。
+    local prep_index = 1
+    local function prepare()
+        if finished or session.aborted then return end
+        if prep_index > #infos then
+            local ok_dispatch, dispatch_err = pcall(dispatch)
+            if not ok_dispatch then
+                logger.warn("ReadestBulkSync: dispatch error", dispatch_err)
+                finish("同期を開始できませんでした。\n"
+                    .. tostring(dispatch_err), false)
+            end
+            return
+        end
+        local info = infos[prep_index]
+        progress:update(prep_index - 1, info.title)
+        local ok_prep, prep_err = pcall(function()
+            self:backupAllPositions({ info.file })
+            self:restoreClosedPositions({ info.file })
+            -- 復元した位置を同期対象にも反映する
             if not info.is_current then
-                local ok, ds = pcall(function()
+                local ok_ds, ds = pcall(function()
                     return DocSettings:open(info.file)
                 end)
-                if ok and ds and ds.data then
+                if ok_ds and ds and ds.data then
                     info.doc_settings = ds
                     info.percent = ds.data.percent_finished or info.percent
                     info.page = ds.data.last_page or info.page
                     info.xpointer = ds.data.last_xpointer or info.xpointer
                 end
             end
-        end
-    end)
-
-    local finished = false
-    local function finish(text)
-        if finished then return end
-        finished = true
-        -- Pullで進んだ位置も控えに残す
-        pcall(function()
-            local files = {}
-            for _, info in ipairs(infos) do table.insert(files, info.file) end
-            self:backupAllPositions(files)
         end)
-        self._running = false
-        self:hideInputShield()
-        showInfo(text)
-    end
-
-    -- 非同期コールバック内の例外でもロックが残らないよう包む
-    local function guard(fn)
-        return function(...)
-            local ok, err = pcall(fn, ...)
-            if not ok then
-                logger.warn("ReadestBulkSync: sync error", err)
-                finish("同期中にエラーが発生しました。\n"
-                    .. "もう一度実行してください。")
-            end
+        if not ok_prep then
+            logger.warn("ReadestBulkSync: prepare error", info.file, prep_err)
         end
+        prep_index = prep_index + 1
+        progress:update(prep_index - 1,
+            infos[prep_index] and infos[prep_index].title)
+        UIManager:nextTick(prepare)
     end
-
-    -- 進捗 (configs) の後に履歴 (読書統計) を同期して、まとめて報告する
-    local function withStats(config_text)
-        local ok, err = pcall(function()
-            self:syncStats(client, mode, guard(function(stats_result)
-                finish(config_text .. statsSummary(stats_result))
-            end))
-        end)
-        if not ok then
-            logger.warn("ReadestBulkSync: stats sync error", err)
-            finish(config_text
-                .. "\n履歴: 同期中にエラーが発生しました")
-        end
-    end
-
-    local ok_dispatch, dispatch_err = pcall(function()
-    if mode == "push" then
-        local progress = ProgressReporter:new(
-            "読書進捗をPush中…", #infos, "冊")
-        self:pushInfos(client, infos, guard(function(counts)
-            progress:close()
-            withStats(string.format(
-                "Push完了\n成功: %d 冊\n失敗: %d 冊",
-                counts.success, counts.failed))
-        end), progress)
-    elseif mode == "pull" then
-        local progress = ProgressReporter:new(
-            "読書進捗をPull中…", #infos, "冊")
-        self:pullInfos(client, infos, guard(function(counts)
-            progress:close()
-            withStats(string.format(
-                "Pull完了\n反映: %d 冊\nこの端末の方が進んでいる: %d 冊\n"
-                .. "サーバーに進捗なし: %d 冊\n開いている本のため除外: %d 冊\n失敗: %d 冊",
-                counts.applied, counts.local_ahead, counts.no_remote,
-                counts.skipped_current, counts.failed))
-        end), progress)
-    else -- both
-        local progress = ProgressReporter:new(
-            "読書進捗をPull中…（両方向 1/2）", #infos, "冊")
-        self:pullInfos(client, infos, guard(function(counts, local_ahead_infos)
-            progress:close()
-            local function report(push_counts)
-                withStats(string.format(
-                    "両方向同期完了\nPull反映: %d 冊\nPush成功: %d 冊\n"
-                    .. "開いている本のためPull除外: %d 冊\n失敗: %d 冊",
-                    counts.applied,
-                    push_counts and push_counts.success or 0,
-                    counts.skipped_current,
-                    counts.failed + (push_counts and push_counts.failed or 0)))
-            end
-            if #local_ahead_infos > 0 then
-                local push_progress = ProgressReporter:new(
-                    "読書進捗をPush中…（両方向 2/2）",
-                    #local_ahead_infos, "冊")
-                self:pushInfos(client, local_ahead_infos, guard(function(push_counts)
-                    push_progress:close()
-                    report(push_counts)
-                end), push_progress)
-            else
-                report(nil)
-            end
-        end), progress)
-    end
-    end)
-    if not ok_dispatch then
-        logger.warn("ReadestBulkSync: dispatch error", dispatch_err)
-        finish("同期を開始できませんでした。\nもう一度実行してください。")
-    end
+    prepare()
 end
 
 
