@@ -21,10 +21,10 @@
     {
       "name": "fixepubdates",
       "fullname": "EPUBの異常な日時を修正",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "zip_url": "fixepubdates.koplugin.zip",
-      "sha256": "2322e5851e10057fdc09b58dba0bf620da910549ab2e97ac36670788c0a381ac",
-      "notes": "日時異常の検出と進捗の取得し直しを1回の走査で同時実行。EPUB更新で章が増えて古くなったブラウザ表示の進捗を、読書位置から再計算して修正（位置は不変・本は開かない）。起動時チェックでも両方検出"
+      "sha256": "2b809a301ef2f9ca1241e7de6ec7082a33651b97b74eb84ec2593d23f201028c",
+      "notes": "進捗取得し直しの対象を拡大（EPUB未変更でも100%・総ページ数1など疑いのある本を検出）。EPUB読み取りをエントリ一覧経由に修正しcontainer.xmlが読めない問題を解消。調べられなかった理由を内訳表示"
     },
     {
       "name": "booksearch",
