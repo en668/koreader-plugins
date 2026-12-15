@@ -109,16 +109,15 @@ local BookSearch = WidgetContainer:extend{
 }
 
 -- 画面表示は、必要に応じて次の描画タイミングへ遅らせる。
--- 一覧内部の遷移 (著者一覧→著書一覧、戻る) はレイヤー方式:
--- 新しいMenuを UIManager:show で上に重ね、戻るときは下の一覧を
--- 先に表示してから上のMenuを閉じる (v1.8.0)。タップ処理の
--- 中で同期的に重ねても、公式Menuのタップ後処理 (反転解除の
--- 再描画＋forceRePaint) は一番上のMenuを描くため、差し替え方式
--- (switchItemTable) で起きた「著書一覧が表示されない」経路や、
--- 次ティック差し替えによる点滅を避けられる見込み。
--- ページ切替だけは重なりを深くしないため同一Menu内の差し替えとし、
--- 従来どおり defer する (その分、ページ切替時のみ点滅しうる)。
--- TouchMenuや検索ダイアログが閉じる処理と重なる表示も defer する。
+-- 一覧内部の遷移 (著者一覧→著書一覧、戻る) は、物理Menuを
+-- 1枚だけ使い、論理的な一覧スタックの中身を switchItemTable で
+-- 差し替える。公式Menu:onMenuSelect は項目コールバックの直後に
+-- close_callback も呼ぶため、close_callback を設定すると遅延表示の
+-- 前に一覧が閉じてしまう (v1.18.0で著書一覧が出なかった原因)。
+-- そのため close_callback は設定せず、×・戻るキー・スワイプで
+-- 呼ばれる onCloseAllMenus とフッターの onReturn だけを差し替える。
+-- 書籍から著書一覧を開く場合は、著者一覧の項目データだけを
+-- 戻り先として用意し、描画せずに著書一覧を最初に表示する。
 -- 本体の「起動時の画面」(start_with) に追加する選択肢の値。
 -- 本体は未知の値だとファイルブラウザで起動するため、プラグインが
 -- 無効化されても起動できなくなることはない。
@@ -1525,32 +1524,21 @@ end
 ----------------------------------------------------------------------
 -- 一覧表示と検索
 --
--- 画面遷移の作法 (レイヤー方式):
---   - 著者一覧→著書一覧のような階層遷移は、新しいMenuを
---     UIManager:show で上に重ねて表示する。戻るときは、下の一覧を
---     新しいMenuとして先に表示してから、上のMenuと下の古いMenuを
---     閉じる (v1.8.0)。タップ処理の中で同期的に行うことで、
---     公式Menuのタップ後処理 (反転解除の再描画＋forceRePaint) が
---     最終的に一番上にある下の一覧を1回描くだけになり、
---     「閉じてから表示」でファイルブラウザが一瞬描かれる点滅や、
---     下の一覧まで閉じてしまう問題を避けられる。
---   - close_callback / onReturn / 「← 戻る」は自分の entry を
---     捕捉し、entry が既に外れていたら何もしない。Menuの閉じ処理
---     が連鎖しても下の一覧まで閉じないための冪等化。
---   - 初期版も重ね方式だったが著書一覧を開くときに落ちていた。
---     その後、Menuフィールド不足・長い文字列の無害化・画面サイズ
---     取得 (ui/device のrequire間違い) 等を修正済みであり、それら
---     の対策は維持したまま重ね方式へ戻す。クラッシュの真因は
---     未確定 (本体既知問題と同署名) のため、実機確認が必要。
---   - Menuには ui / covers_fullscreen / is_borderless / is_popout=false /
---     width / height / single_line を指定し、全画面の1行表示にする。
---     長い題名・著者・ファイル名は中略してから渡す。
---   - ページ切替 (200件ごとの「次へ/前へ」) は重なりを深くしない
---     ため同一Menu内の switchItemTable 差し替えとし、defer する。
---   - TouchMenuや検索ダイアログが閉じる処理と重なる表示も
---     defer する (閉じる処理と重ねないため)。
---   - 本を開くときは重ねたMenuをすべて閉じてから、
---     次の描画タイミングで開く。
+-- 画面遷移の作法:
+--   - 物理Menuは1枚だけ作り、著者一覧→著書一覧、戻る、ページ切替は
+--     同じMenuの中身差し替えで行う。全画面Menuの生成・破棄を
+--     階層遷移のたびに繰り返さない (クラッシュ対策)。
+--   - 公式Menu:onMenuSelect は項目コールバック後に close_callback を
+--     必ず呼ぶ。遅延遷移と組み合わせると、表示前に一覧が閉じ、
+--     閉じたMenuへ switchItemTable して何も出なくなる。そのため
+--     close_callback は渡さず、実際の閉じる操作で呼ばれる
+--     onCloseAllMenus / onReturn だけを論理スタック用に差し替える。
+--   - 書籍の長押しから開く場合は、著者一覧を描画しない。著者一覧の
+--     項目データだけを戻り先entryとして下に置き、著書一覧を
+--     最初に描画する。「← 戻る」で初めて著者一覧を描画する。
+--   - Menuは本体標準に近い最小指定とし、長い文字列は中略する。
+--   - TouchMenuや長押しダイアログが閉じる処理と重なる表示は
+--     少し遅らせる。本を開くときは一覧を閉じてから開く。
 ----------------------------------------------------------------------
 
 local LIST_CHUNK = 50 -- 一度にMenuへ渡す上限 (描画・進捗取得の負荷を抑える)
@@ -2424,16 +2412,10 @@ local function screen_size()
     return nil, nil
 end
 
--- 重ねた一覧のスタック。一番上が現在表示中の一覧。
--- 各要素は entry = { menu=, title=, items=, has_back=, closed= }。
--- Menuそのものではなく entry で管理するのは、戻る処理で
--- 「下の一覧を先に表示してから上の一覧を閉じる」ために、
--- 下の一覧の題名・項目を保持しておく必要があるため。
--- また close_callback / onReturn / 「← 戻る」はすべて自分の entry
--- を捕捉し、entry が既にスタックから外れていたら何もしない。
--- これにより、閉じたMenuの close_callback が遅れて呼ばれても
--- 下の一覧まで連鎖して閉じることがない (v1.7.0で「戻るを押すと
--- 全部閉じてファイルブラウザまで戻される」問題があった)。
+-- 論理的な一覧のスタック。一番上が現在表示中の一覧。
+-- 物理Menuは1枚だけ使い回し、各entryは題名・項目・戻り先関係を
+-- 保持する。書籍から直接開いた著書一覧の下には、まだ描画して
+-- いない著者一覧entryを置ける。戻るときに初めてその中身を描く。
 function BookSearch:_menuStack()
     if type(self._menu_stack) ~= "table" then
         self._menu_stack = {}
@@ -2455,33 +2437,54 @@ function BookSearch:_entryIndex(entry)
     return nil
 end
 
--- entry のMenuを1回だけ閉じる。既に閉じていたら何もしない
--- (二重に UIManager:close すると下の画面まで閉じる経路があるため)。
-function BookSearch:_closeEntryMenu(entry)
-    if not entry or entry.closed then return end
-    entry.closed = true
-    local menu = entry.menu
+-- 物理Menuが実際に表示中か。外部で閉じられた参照を再利用して
+-- switchItemTable だけしても画面には出ないため、表示前に確認する。
+function BookSearch:_isListMenuShown(menu)
+    if not menu or self._list_menu ~= menu or self._list_menu_closed then
+        return false
+    end
+    local window_stack = UIManager._window_stack
+    if type(window_stack) ~= "table" then
+        return true
+    end
+    for _, shown in ipairs(window_stack) do
+        if shown == menu or shown.widget == menu then
+            return true
+        end
+    end
+    return false
+end
+
+-- 物理Menuを1回だけ閉じ、参照を必ず消す。論理スタックは呼び出し側で
+-- 先に空にするか、closeList でまとめて空にする。
+function BookSearch:_closePhysicalListMenu()
+    local menu = self._list_menu
+    self._list_menu = nil
+    self._list_menu_closed = true
+    self._menu = nil
     if menu then
         pcall(function() UIManager:close(menu) end)
     end
 end
 
--- 一覧Menuを1枚作る (まだ表示しない)。entry と結び付ける。
--- close_callback (タイトルバーの×、戻るキー) は、その一覧が
--- 一番上なら「1つ戻る」として扱い、下の一覧が無ければ閉じる。
--- フッターの戻るボタン (onReturn) も同じ。
+-- 一覧Menuを1枚作る (まだ表示しない)。
+-- 重要: close_callback は設定しない。公式Menu:onMenuSelect は
+-- 項目コールバックの直後に close_callback を無条件で呼ぶため、
+-- 遅延して著書一覧へ進む処理より先に一覧が閉じてしまう。
+-- ×・戻るキー・スワイプは onClose → onCloseAllMenus、フッターの
+-- 戻るボタンは onReturn を通るので、その2つだけを差し替える。
 function BookSearch:_createListMenu(entry)
     local menu
-    -- 物理Menuは1枚だけ使い回す。close_callback / onReturn は
-    -- その時点で一番上にある論理entryに対して働く。
-    local function close_callback()
+    local function close_top()
         if menu and self._list_menu == menu then
             local stack = self:_menuStack()
             local top = stack[#stack]
             if top then
-                safe_call(function() self:_onListClose(top) end, "一覧を閉じる")
+                safe_call(function() self:_onListClose(top) end,
+                    "一覧を閉じる")
             end
         end
+        return true
     end
     -- 本体標準に最も近い最小構成にする。covers_fullscreen /
     -- is_borderless / single_line / align_baselines / width / height /
@@ -2491,7 +2494,6 @@ function BookSearch:_createListMenu(entry)
         title = entry.title,
         item_table = entry.items,
         is_popout = false,
-        close_callback = close_callback,
         onMenuHold = function(_, item)
             local stack = self:_menuStack()
             local top = stack[#stack]
@@ -2506,26 +2508,16 @@ function BookSearch:_createListMenu(entry)
         error("一覧画面を作れませんでした: " .. tostring(result))
     end
     menu = result
-    menu.onReturn = function()
-        if self._list_menu == menu then
-            local stack = self:_menuStack()
-            local top = stack[#stack]
-            if top then
-                safe_call(function() self:_onListClose(top) end, "前の一覧へ戻る")
-            end
-        end
-    end
+    menu.onCloseAllMenus = close_top
+    menu.onReturn = close_top
     return menu
 end
 
--- entry の一覧を新しく作って表示する (まだ古いMenuは閉じない)。
--- 戻り値: 新しいMenu。失敗したら error。
+-- entry の一覧を表示する。既に物理Menuが表示中なら中身だけを
+-- 差し替え、閉じられている参照なら作り直して表示する。
 function BookSearch:_showEntryMenu(entry)
-    -- 既に物理Menuが表示中なら、新しい全画面Menuを重ねず
-    -- 中身だけ差し替える。全画面Menuの生成・破棄を繰り返す
-    -- 経路そのものを無くす (v1.18.0)。
     local menu = self._list_menu
-    if menu and not self._list_menu_closed then
+    if menu and self:_isListMenuShown(menu) then
         local ok, err = pcall(function()
             menu:switchItemTable(entry.title, entry.items, 1)
         end)
@@ -2536,10 +2528,12 @@ function BookSearch:_showEntryMenu(entry)
             return menu
         end
         logger.warn("BookSearch: switchItemTable failed", err)
-        -- 差し替え失敗時は古いMenuを閉じてから作り直す
+        self:_closePhysicalListMenu()
+    elseif menu then
+        -- 既に閉じられたMenu参照。閉じ直さず捨てて作り直す。
         self._list_menu = nil
         self._list_menu_closed = true
-        pcall(function() UIManager:close(menu) end)
+        self._menu = nil
     end
     menu = self:_createListMenu(entry)
     local ok_show, show_err = pcall(function() UIManager:show(menu) end)
@@ -2553,16 +2547,9 @@ function BookSearch:_showEntryMenu(entry)
     return menu
 end
 
--- 一番上の一覧から1つ戻る。
---
--- 順序が重要: 先に下の一覧を新しいMenuとして表示してから、
--- 上の一覧 (と下の古いMenu) を閉じる。すべてタップ処理の中で
--- 同期的に行うため、再描画はタップ後処理の forceRePaint で
--- 1回だけ行われ、最終的に一番上にある下の一覧だけが描かれる。
--- 「上を閉じてから下を表示」だと、閉じた直後の再描画で
--- ファイルブラウザ等が一瞬描かれて点滅したり、下の一覧が
--- 既に閉じられていた場合にそのままファイルブラウザへ戻って
--- しまう。下を先に表示すればどちらも起きない。
+-- 一番上の一覧から1つ戻る。同じ物理Menuの中身を前の一覧へ
+-- 差し替えるだけなので、Menuの生成・破棄は行わない。書籍から
+-- 直接開いた場合は、ここで初めて著者一覧が描画される。
 function BookSearch:_popEntry(entry)
     local stack = self:_menuStack()
     if stack[#stack] ~= entry then return end
@@ -2572,8 +2559,6 @@ function BookSearch:_popEntry(entry)
         self:closeList()
         return
     end
-    -- 同じ物理Menuの中身を前の一覧へ差し替えるだけ。
-    -- Menuの生成・破棄は行わない。
     self:_showEntryMenu(prev)
     self:_syncMenuRef()
 end
@@ -2588,43 +2573,75 @@ function BookSearch:_onListClose(entry)
     if #stack > 1 then
         self:_popEntry(entry)
     else
-        table.remove(stack)
-        self:_closeEntryMenu(entry)
-        self:_syncMenuRef()
+        self:closeList()
     end
 end
 
+-- 論理entryを作る。ここではまだ描画しない。
+function BookSearch:_makeListEntry(title, items, has_back, on_hold)
+    local entry = {
+        title = truncate_middle(title, 64),
+        has_back = has_back and true or false,
+        on_hold = on_hold,
+    }
+    entry.items = self:_displayItems(entry, items, entry.has_back)
+    return entry
+end
+
 -- 一覧Menuを表示する。
---   replace=false (既定): 新しいMenuを上に重ねる (階層遷移)。
---     下に一覧がある場合、または back_state が渡された場合は
---     先頭に「← 戻る」を付け、タップで1つ戻る。
---   replace=true: 一番上のMenuの中身だけ差し替える (ページ切替用。
---     呼び出し側で defer 済みであること)。一番上が無ければ重ねる。
+--   replace=false: 論理スタックへ新しい一覧を積み、物理Menuの
+--     中身をその一覧へ差し替える。opts.hidden_back_entry がある
+--     場合は、そのentryを描画せずに戻り先として下へ置く。
+--   replace=true: 一番上の論理entryの中身だけ差し替える
+--     (並び順・ページ切替用)。
 function BookSearch:showList(title, items, back_state, replace, opts)
-    title = truncate_middle(title, 64)
     if type(items) ~= "table" then items = {} end
+    opts = opts or {}
     local stack = self:_menuStack()
-    local has_back = back_state ~= nil or (not replace and #stack > 0)
+    local hidden = not replace and opts.hidden_back_entry or nil
+    local has_back = back_state ~= nil or hidden ~= nil
+        or (not replace and #stack > 0)
     if replace and stack[#stack] then
         local entry = stack[#stack]
-        entry.title = title
+        entry.title = truncate_middle(title, 64)
         entry.has_back = has_back
-        entry.on_hold = opts and opts.on_hold or nil
+        entry.on_hold = opts.on_hold
         entry.items = self:_displayItems(entry, items, has_back)
         self:_showEntryMenu(entry)
         self:_syncMenuRef()
-        return
+        return entry
     end
-    local entry = { title = title, has_back = has_back,
-        on_hold = opts and opts.on_hold or nil }
-    entry.items = self:_displayItems(entry, items, has_back)
+
+    local inserted = 0
+    if type(hidden) == "table" and type(hidden.items) == "table" then
+        local hidden_entry = self:_makeListEntry(hidden.title,
+            hidden.items, hidden.has_back, hidden.on_hold)
+        hidden_entry.hidden_until_back = true
+        stack[#stack + 1] = hidden_entry
+        inserted = inserted + 1
+    end
+    local entry = self:_makeListEntry(title, items, has_back,
+        opts.on_hold)
     stack[#stack + 1] = entry
+    inserted = inserted + 1
     local ok, err = pcall(function() self:_showEntryMenu(entry) end)
     if not ok then
-        table.remove(stack)
+        for _ = 1, inserted do table.remove(stack) end
         error(err)
     end
     self:_syncMenuRef()
+    return entry
+end
+
+-- 一番上の論理entryだけを、物理Menuを閉じずに取り除く。
+-- 共著選択から著書一覧へ進むとき、選択画面を戻り先に残さず、
+-- 未描画の著者一覧を戻り先へ差し替えるために使う。
+function BookSearch:_removeTopEntryWithoutClosing(entry)
+    local stack = self:_menuStack()
+    if stack[#stack] ~= entry then return false end
+    table.remove(stack)
+    self:_syncMenuRef()
+    return true
 end
 
 -- 表示用項目を作る。「← 戻る」は自分の entry を捕捉し、
@@ -2648,18 +2665,12 @@ function BookSearch:_displayItems(entry, items, has_back)
     return display_items
 end
 
--- 重ねた一覧Menuをすべて閉じる (本を開くとき・入口から開き直すとき)。
+-- 論理スタックと物理Menuを閉じる (本を開くとき・入口から開き直すとき)。
 function BookSearch:closeList()
     local stack = self:_menuStack()
     for i = #stack, 1, -1 do stack[i] = nil end
-    local menu = self._list_menu
-    self._list_menu = nil
-    self._list_menu_closed = true
-    self._menu = nil
     self._list_back_state = nil
-    if menu then
-        pcall(function() UIManager:close(menu) end)
-    end
+    self:_closePhysicalListMenu()
 end
 
 -- 本一覧を出す。多い場合は LIST_CHUNK 冊ごとに切り替える。
@@ -2876,27 +2887,142 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
         end
     end
     self:showList(list_title, items, back_state, replace,
-        { on_hold = on_hold })
+        { on_hold = on_hold,
+          hidden_back_entry = opts.hidden_back_entry })
 end
 
--- opts.min_books を指定すると、その冊数以上の著者だけ表示する
--- (起動時の著者一覧用)。指定が無ければ従来どおり全著者を表示する。
-function BookSearch:showAuthors(offset, replace, opts)
+-- 著者一覧の題名と項目だけを作る。ここでは描画しない。
+-- opts.min_books を指定すると、その冊数以上の著者だけにする。
+-- opts.focus_author_name を指定し offset が無い場合は、その著者が
+-- 見えるページから始める (書籍から直接開いたときの戻り先用)。
+-- 戻り値: title, items / nil, reason ("index" または "empty")
+function BookSearch:_buildAuthorsList(offset, opts)
+    opts = opts or {}
+    local min_books = tonumber(opts.min_books)
+    local index = self:loadIndex()
+    if not index then
+        return nil, "index"
+    end
+    local groups = BookSearch.groupByAuthor(index.books)
+    if min_books and min_books > 1 then
+        groups = BookSearch.filterAuthorGroups(groups, min_books)
+    end
+    if #groups == 0 then
+        return nil, "empty"
+    end
+    -- 並び順 (名前順 / 履歴順 / 冊数順) を切り替えボタンで選べる。
+    -- 履歴順は最後に著書一覧を開いた著者が先頭に来る。
+    -- 切り替え状態は記憶され、次回表示時も同じ並び順になる。
+    local author_sort_mode = self:authorListSortMode()
+    groups = BookSearch.sortAuthorGroups(groups, author_sort_mode,
+        self:loadAuthorHistory())
+    local total = #groups
+    if offset == nil and opts.focus_author_name then
+        local focus_key = BookSearch.normalize(opts.focus_author_name)
+        offset = 1
+        for i, group in ipairs(groups) do
+            if BookSearch.normalize(group.name) == focus_key then
+                offset = math.floor((i - 1) / LIST_CHUNK)
+                    * LIST_CHUNK + 1
+                break
+            end
+        end
+    end
     offset = offset or 1
+    if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
+    if offset < 1 then offset = 1 end
+    local last = math.min(total, offset + LIST_CHUNK - 1)
+    local list_title
+    if min_books and min_books > 1 then
+        list_title = string.format("著者一覧（%d冊以上・%d 人）",
+            min_books, total)
+        if total > LIST_CHUNK then
+            list_title = string.format(
+                "著者一覧（%d冊以上・%d〜%d / %d 人）",
+                min_books, offset, last, total)
+        end
+    else
+        list_title = string.format("著者一覧（%d 人）", total)
+        if total > LIST_CHUNK then
+            list_title = string.format("著者一覧（%d〜%d / %d 人）",
+                offset, last, total)
+        end
+    end
+    local items = {}
+    if total > 1 then
+        -- 並び順切り替えボタン。タップで次の並び順へ循環する
+        -- (著書一覧の切り替えボタンと同じ操作感)。
+        local next_mode = BookSearch.nextAuthorSortMode(author_sort_mode)
+        items[#items + 1] = {
+            text = string.format("並び順: %s ▸",
+                BookSearch.AUTHOR_SORT_LABELS[author_sort_mode]),
+            mandatory = string.format("次は%s",
+                BookSearch.AUTHOR_SORT_LABELS[next_mode]),
+            callback = function()
+                defer(function()
+                    safe_call(function()
+                        self:setAuthorListSortMode(next_mode)
+                        self:showAuthors(1, true, opts)
+                    end, "著者一覧の並び順の切り替え")
+                end)
+            end,
+        }
+    end
+    if offset > 1 then
+        items[#items + 1] = {
+            text = string.format("← 前の %d 人", LIST_CHUNK),
+            callback = function()
+                defer(function()
+                    self:showAuthors(math.max(1, offset - LIST_CHUNK),
+                        true, opts)
+                end)
+            end,
+        }
+    end
+    for i = offset, last do
+        local group = groups[i]
+        items[#items + 1] = {
+            text = truncate_middle(group.name, 48),
+            mandatory = string.format("%d 冊", #group.books),
+            callback = function()
+                -- タップ反転の再描画が終わってから、同じ物理Menuの
+                -- 中身を著書一覧へ差し替える。close_callback を
+                -- 設定していないため、この遅延の間に一覧は閉じない。
+                defer_after(0.2, function()
+                    safe_call(function()
+                        self:recordAuthorOpened(group.name)
+                        self:showBookList(group.name, group.books,
+                            true, 1, false,
+                            { author_name = group.name })
+                    end, "著書一覧の表示")
+                end)
+            end,
+        }
+    end
+    if last < total then
+        items[#items + 1] = {
+            text = string.format("次の %d 人 →（残り %d 人）",
+                LIST_CHUNK, total - last),
+            callback = function()
+                defer(function()
+                    self:showAuthors(last + 1, true, opts)
+                end)
+            end,
+        }
+    end
+    return list_title, items
+end
+
+function BookSearch:showAuthors(offset, replace, opts)
     local min_books = opts and tonumber(opts.min_books) or nil
     safe_call(function()
-        local index = self:loadIndex()
-        if not index then
-            showInfo("索引が読み込めませんでした。\n"
-                .. "「索引を削除して作り直す」を試してください。", 6)
-            return
-        end
-        local groups = BookSearch.groupByAuthor(index.books)
-        if min_books and min_books > 1 then
-            groups = BookSearch.filterAuthorGroups(groups, min_books)
-        end
-        if #groups == 0 then
-            if min_books and min_books > 1 then
+        local list_title, items_or_reason =
+            self:_buildAuthorsList(offset or 1, opts)
+        if not list_title then
+            if items_or_reason == "index" then
+                showInfo("索引が読み込めませんでした。\n"
+                    .. "「索引を削除して作り直す」を試してください。", 6)
+            elseif min_books and min_books > 1 then
                 showInfo(string.format(
                     "著書が%d冊以上ある著者はいません。", min_books), 5)
             else
@@ -2904,100 +3030,29 @@ function BookSearch:showAuthors(offset, replace, opts)
             end
             return
         end
-        -- 並び順 (名前順 / 履歴順 / 冊数順) を切り替えボタンで選べる。
-        -- 履歴順は最後に著書一覧を開いた著者が先頭に来る。
-        -- 切り替え状態は記憶され、次回表示時も同じ並び順になる。
-        local author_sort_mode = self:authorListSortMode()
-        groups = BookSearch.sortAuthorGroups(groups, author_sort_mode,
-            self:loadAuthorHistory())
-        -- 著者が多い場合もMenuへ一度に渡しすぎないよう分割する
-        local total = #groups
-        if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
-        local last = math.min(total, offset + LIST_CHUNK - 1)
-        local list_title
-        if min_books and min_books > 1 then
-            list_title = string.format("著者一覧（%d冊以上・%d 人）",
-                min_books, total)
-            if total > LIST_CHUNK then
-                list_title = string.format(
-                    "著者一覧（%d冊以上・%d〜%d / %d 人）",
-                    min_books, offset, last, total)
-            end
-        else
-            list_title = string.format("著者一覧（%d 人）", total)
-            if total > LIST_CHUNK then
-                list_title = string.format("著者一覧（%d〜%d / %d 人）",
-                    offset, last, total)
-            end
-        end
-        local items = {}
-        if total > 1 then
-            -- 並び順切り替えボタン。タップで次の並び順へ循環する
-            -- (著書一覧の切り替えボタンと同じ操作感)。
-            local next_mode = BookSearch.nextAuthorSortMode(author_sort_mode)
-            items[#items + 1] = {
-                text = string.format("並び順: %s ▸",
-                    BookSearch.AUTHOR_SORT_LABELS[author_sort_mode]),
-                mandatory = string.format("次は%s",
-                    BookSearch.AUTHOR_SORT_LABELS[next_mode]),
-                callback = function()
-                    defer(function()
-                        safe_call(function()
-                            self:setAuthorListSortMode(next_mode)
-                            self:showAuthors(1, true, opts)
-                        end, "著者一覧の並び順の切り替え")
-                    end)
-                end,
-            }
-        end
-        if offset > 1 then
-            items[#items + 1] = {
-                text = string.format("← 前の %d 人", LIST_CHUNK),
-                callback = function()
-                    defer(function()
-                        self:showAuthors(math.max(1, offset - LIST_CHUNK),
-                            true, opts)
-                    end)
-                end,
-            }
-        end
-        for i = offset, last do
-            local group = groups[i]
-            items[#items + 1] = {
-                text = truncate_middle(group.name, 48),
-                mandatory = string.format("%d 冊", #group.books),
-                callback = function()
-                    -- タップ反転の再描画が終わってから著書一覧を
-                    -- 重ねる。タップ処理の中で全画面Menuを生成すると
-                    -- Android描画スレッドと重なって落ちることがある。
-                    defer_after(0.2, function()
-                        safe_call(function()
-                            self:recordAuthorOpened(group.name)
-                            self:showBookList(group.name, group.books,
-                                true, 1, false,
-                                { author_name = group.name })
-                        end, "著書一覧の表示")
-                    end)
-                end,
-            }
-        end
-        if last < total then
-            items[#items + 1] = {
-                text = string.format("次の %d 人 →（残り %d 人）",
-                    LIST_CHUNK, total - last),
-                callback = function()
-                    defer(function()
-                        self:showAuthors(last + 1, true, opts)
-                    end)
-                end,
-            }
-        end
         if not replace then
-            -- 入口から開く場合は、重なっていた古い一覧を片付ける
+            -- 入口から開く場合は、残っていた古い一覧を片付ける
             self:closeList()
         end
-        self:showList(list_title, items, nil, replace)
+        self:showList(list_title, items_or_reason, nil, replace)
     end, "著者一覧の表示")
+end
+
+-- 書籍から著書一覧を直接開くときの、未描画の戻り先を作る。
+-- 著者一覧の処理 (索引の集計・並び替え・項目作成) だけを行い、
+-- Menuへは渡さない。戻るときに初めて描画される。
+function BookSearch:_hiddenAuthorsBackEntry(author_name)
+    local ok, title, items = pcall(function()
+        return self:_buildAuthorsList(nil,
+            { focus_author_name = author_name })
+    end)
+    if not ok or not title or type(items) ~= "table" then
+        if not ok then
+            logger.warn("BookSearch: hidden authors list failed", title)
+        end
+        return nil
+    end
+    return { title = title, items = items, has_back = false }
 end
 
 -- 長押しダイアログを閉じる。表示元 (ファイルブラウザ / 履歴 /
@@ -3049,8 +3104,9 @@ function BookSearch:findInIndex(index, file)
     return nil
 end
 
--- 1人の著者の著書一覧を開く (既存の著書一覧画面をそのまま使う)。
--- 索引にその著者が居なければ、長押しした本だけの一覧を出す。
+-- 1人の著者の著書一覧を開く。著者一覧は描画せず、項目データだけを
+-- 戻り先として下に置く。索引にその著者が居なければ、長押しした
+-- 本だけの一覧を出す (戻り先の著者一覧は通常どおり用意する)。
 function BookSearch:openAuthorBookList(index, author_name, fallback_book)
     local groups = BookSearch.groupByAuthor(index and index.books)
     local key = BookSearch.normalize(author_name)
@@ -3058,14 +3114,18 @@ function BookSearch:openAuthorBookList(index, author_name, fallback_book)
         if BookSearch.normalize(group.name) == key then
             self:recordAuthorOpened(group.name)
             self:showBookList(group.name, group.books, true, 1, false,
-                { author_name = group.name })
+                { author_name = group.name,
+                  hidden_back_entry =
+                      self:_hiddenAuthorsBackEntry(group.name) })
             return true
         end
     end
     if fallback_book then
         self:recordAuthorOpened(author_name)
         self:showBookList(author_name, { fallback_book }, true, 1, false,
-            { author_name = author_name })
+            { author_name = author_name,
+              hidden_back_entry =
+                  self:_hiddenAuthorsBackEntry(author_name) })
         return true
     end
     return false
@@ -3112,7 +3172,10 @@ function BookSearch:showSameAuthorBooks(file, book_props)
                 self:openAuthorBookList(index, names[1], fallback_book)
                 return
             end
-            -- 共著: どの著者の一覧か選んでもらう
+            -- 共著: どの著者の一覧か選んでもらう。選択後はこの
+            -- 選択画面を戻り先に残さず、未描画の著者一覧を
+            -- 戻り先にして著書一覧だけを描画する。
+            local selection_entry
             local items = {}
             for _, name in ipairs(names) do
                 items[#items + 1] = {
@@ -3120,6 +3183,10 @@ function BookSearch:showSameAuthorBooks(file, book_props)
                     callback = function()
                         defer_after(0.2, function()
                             safe_call(function()
+                                if selection_entry then
+                                    self:_removeTopEntryWithoutClosing(
+                                        selection_entry)
+                                end
                                 self:openAuthorBookList(index, name,
                                     fallback_book)
                             end, "著書一覧の表示")
@@ -3127,7 +3194,7 @@ function BookSearch:showSameAuthorBooks(file, book_props)
                     end,
                 }
             end
-            self:showList("著者を選んでください", items)
+            selection_entry = self:showList("著者を選んでください", items)
             end
             if had_list then
                 defer_after(0.2, function()
