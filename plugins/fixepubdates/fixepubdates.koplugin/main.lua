@@ -424,7 +424,7 @@ end
 -- 進捗表示
 --
 -- ProgressbarDialog があればバー＋パーセント表示、無ければ
--- InfoMessage を差し替えて「何冊中何冊・何%・書籍名」を表示する。
+-- InfoMessage を差し替えて「何冊中何冊・何%」を表示する。
 -- 処理は1冊 (または1チャンク) ごとに UIManager:nextTick で
 -- 区切るので、表示が更新され画面が固まらない。
 -- どちらもモーダルで、タップしても消えず下の画面も操作できない。
@@ -437,7 +437,7 @@ ProgressReporter.__index = ProgressReporter
 function ProgressReporter:new(title, total, unit)
     local self = setmetatable({
         title = title, total = total, unit = unit or "冊",
-        done = 0, label = nil, dialog = nil, last_shown = 0,
+        done = 0, dialog = nil, last_shown = 0,
         cancelable = false, on_render = nil,
     }, ProgressReporter)
     self:render(true)
@@ -456,9 +456,6 @@ function ProgressReporter:text()
             self.done, self.total, self.unit, self:percent() or 0)
     else
         lines[#lines + 1] = string.format("%d %s 処理済み", self.done, self.unit)
-    end
-    if self.label and self.label ~= "" then
-        lines[#lines + 1] = self.label
     end
     if self.cancelable then
         lines[#lines + 1] = "画面をタップすると中止できます"
@@ -514,11 +511,10 @@ function ProgressReporter:render(force)
     if self.on_render then pcall(self.on_render) end
 end
 
--- done 件まで終わったことと、次に処理する対象の名前を伝える
-function ProgressReporter:update(done, label)
-    if done == self.done and label == self.label then return end
+-- done 件まで終わったことだけを伝える (題名は表示しない)
+function ProgressReporter:update(done)
+    if done == self.done then return end
     self.done = done
-    self.label = label
     self:render(false)
 end
 
@@ -590,13 +586,6 @@ function FixEpubDates:abnormalMtime(mtime, now)
     return false
 end
 
-local function format_mtime(mtime)
-    if type(mtime) ~= "number" or mtime <= 0 or mtime > 4102444800 then
-        return "不明 (" .. tostring(mtime) .. ")"
-    end
-    local ok, text = pcall(os.date, "%Y-%m-%d %H:%M", mtime)
-    return (ok and text) or tostring(mtime)
-end
 
 ----------------------------------------------------------------------
 -- 正常な日時の記録
@@ -3114,9 +3103,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     local recorded_candidates, now_candidates = 0, 0
     local progress_candidates, progress_failed = {}, {}
     local progress_normal, progress_unopened, progress_skipped = 0, 0, 0
-    -- 調べられなかった・対象外の理由別集計 (表示用)
-    local progress_reasons = {} -- category -> {label, count, example}
-    local function note_progress_reason(result, name, is_failed)
+    -- 調べられなかった・対象外の理由別集計 (表示用。題名は出さない)
+    local progress_reasons = {} -- category -> {label, count, error}
+    local function note_progress_reason(result, is_failed)
         if type(result) ~= "table" or not result.category then return end
         local entry = progress_reasons[result.category]
         if not entry then
@@ -3125,8 +3114,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             progress_reasons[result.category] = entry
         end
         entry.count = entry.count + 1
-        if is_failed and not entry.example then
-            entry.example = name
+        if is_failed and not entry.error then
             entry.error = result.error
         end
     end
@@ -3147,44 +3135,57 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 "記録した日時で修正: %d 冊／記録なし（現在時刻）: %d 冊",
                 recorded_candidates, now_candidates))
         end
-        local shown = math.min(#abnormal, 5)
-        for i = 1, shown do
-            local item = abnormal[i]
-            if item.fix_source == "record" and item.recorded_mtime then
-                table.insert(lines, string.format(
-                    "・%s（%s、%s → 記録 %s）",
-                    item.name, format_mtime(item.mtime), item.reason,
-                    format_mtime(item.recorded_mtime)))
-            else
-                table.insert(lines, string.format(
-                    "・%s（%s、%s → 記録なし）",
-                    item.name, format_mtime(item.mtime), item.reason))
-            end
+        -- 題名は列挙せず、異常の理由ごとの件数だけ出す
+        local abnormal_reasons = {}
+        for _, item in ipairs(abnormal) do
+            local reason = item.reason or "異常な日時"
+            abnormal_reasons[reason] =
+                (abnormal_reasons[reason] or 0) + 1
         end
-        if #abnormal > shown then
-            table.insert(lines, string.format("…ほか %d 冊", #abnormal - shown))
+        local abnormal_reason_list = {}
+        for reason, count in pairs(abnormal_reasons) do
+            table.insert(abnormal_reason_list,
+                { reason = reason, count = count })
+        end
+        table.sort(abnormal_reason_list, function(a, b)
+            return a.count > b.count
+        end)
+        for _, entry in ipairs(abnormal_reason_list) do
+            table.insert(lines, string.format(
+                "・%s: %d 冊", entry.reason, entry.count))
         end
         if do_progress then
             table.insert(lines, string.format(
                 "進捗がずれている本: %d 冊", #progress_candidates))
-            local pshown = math.min(#progress_candidates, 5)
-            for i = 1, pshown do
-                local item = progress_candidates[i]
+            -- 題名は列挙せず、理由ごとの件数だけ出す
+            local candidate_reasons, approx_count = {}, 0
+            for _, item in ipairs(progress_candidates) do
+                local reason = item.reason_label or "進捗のずれ"
+                candidate_reasons[reason] =
+                    (candidate_reasons[reason] or 0) + 1
+                if item.approx then
+                    approx_count = approx_count + 1
+                end
+            end
+            local candidate_reason_list = {}
+            for reason, count in pairs(candidate_reasons) do
+                table.insert(candidate_reason_list,
+                    { reason = reason, count = count })
+            end
+            table.sort(candidate_reason_list, function(a, b)
+                return a.count > b.count
+            end)
+            for _, entry in ipairs(candidate_reason_list) do
                 table.insert(lines, string.format(
-                    "・%s（進捗 %d%% → %d%%・%s%s）",
-                    item.name,
-                    math.floor(item.old_percent * 100),
-                    math.floor(item.new_percent * 100),
-                    item.reason_label or "進捗のずれ",
-                    item.approx and "・概算" or ""))
+                    "・%s: %d 冊", entry.reason, entry.count))
+            end
+            if approx_count > 0 then
+                table.insert(lines, string.format(
+                    "　うち概算: %d 冊", approx_count))
             end
             if #progress_candidates > 0 then
                 table.insert(lines,
                     "※ 進捗は章サイズ比の概算です（数%ずれる場合あり）")
-            end
-            if #progress_candidates > pshown then
-                table.insert(lines, string.format(
-                    "…ほか %d 冊", #progress_candidates - pshown))
             end
             table.insert(lines, string.format(
                 "進捗が正常な本: %d 冊／未読: %d 冊／対象外: %d 冊",
@@ -3194,7 +3195,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     "進捗を調べられなかった本: %d 冊",
                     #progress_failed))
             end
-            -- 理由別内訳 (多い順)。失敗は例と実際のエラーも出す
+            -- 理由別内訳 (多い順)。失敗は実際のエラー例も出す (題名は出さない)
             local reason_list = {}
             for _, entry in pairs(progress_reasons) do
                 table.insert(reason_list, entry)
@@ -3206,10 +3207,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 local entry = reason_list[i]
                 table.insert(lines, string.format(
                     "・%s: %d 冊", entry.label, entry.count))
-                if entry.failed and entry.example then
+                if entry.failed and entry.error then
                     table.insert(lines, string.format(
-                        "　例: %s（%s）", entry.example,
-                        tostring(entry.error)))
+                        "　エラー例: %s", tostring(entry.error)))
                 end
             end
         end
@@ -3222,8 +3222,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             local ex = episode_stats.example
             if ex then
                 table.insert(lines, string.format(
-                    "　例: %s（全%d話・前付け%d件・%s）",
-                    ex.name, ex.total, ex.offset,
+                    "　例: 全%d話・前付け%d件・%s",
+                    ex.total, ex.offset,
                     ex.method == "spine" and "spine基準"
                         or "目次基準"))
             end
@@ -3266,7 +3266,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     and (did == 0
                         or now_seconds() - slice_start < SLICE_SECONDS) do
                 local item = abnormal[index]
-                progress:update(index - 1, item.name)
+                progress:update(index - 1)
                 local ok, changed, source, actual_mtime =
                     self:fixAbnormalMtime(
                         item.path, os.time(), item.recorded_mtime)
@@ -3295,8 +3295,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 index = index + 1
                 did = did + 1
             end
-            progress:update(index - 1,
-                abnormal[index] and abnormal[index].name)
+            progress:update(index - 1)
             if index <= #abnormal and not cancelled then
                 schedule_next(guard(step))
                 return
@@ -3309,20 +3308,18 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                         or now_seconds() - slice_start
                             < SLICE_SECONDS) do
                 local item = progress_candidates[pindex]
-                progress:update(#abnormal + pindex - 1, item.name)
+                progress:update(#abnormal + pindex - 1)
                 local ok, err = self:applyProgressFix(item)
                 if ok then
                     progress_fixed = progress_fixed + 1
                 else
                     table.insert(progress_fix_failed,
-                        { name = item.name, error = tostring(err) })
+                        { error = tostring(err) })
                 end
                 pindex = pindex + 1
                 pdid = pdid + 1
             end
-            progress:update(#abnormal + pindex - 1,
-                progress_candidates[pindex]
-                    and progress_candidates[pindex].name)
+            progress:update(#abnormal + pindex - 1)
             if pindex <= #progress_candidates and not cancelled then
                 schedule_next(guard(step))
                 return
@@ -3350,7 +3347,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             if #progress_fix_failed > 0 then
                 local f = progress_fix_failed[1]
                 table.insert(lines, string.format(
-                    "進捗を直せなかった例: %s（%s）", f.name, f.error))
+                    "進捗を直せなかったエラー例: %s", f.error))
             end
             if cancelled then
                 local remaining = total_fix
@@ -3476,7 +3473,6 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         progress.on_render = function() self:raiseInputShield() end
         self:raiseInputShield()
     end
-    local last_name = nil
     local function scanStep()
         -- 時間スライスで区切り、UIへ定期的に制御を戻す。
         -- 重い1冊 (ハッシュ計算・EPUB再計算) は1スライスに
@@ -3534,7 +3530,6 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                 break
                             end
                             scanned = scanned + 1
-                            last_name = entry
                             if do_dates then
                                 local item = self:classifyAndRecordFile(
                                     full, entry, attr.modification,
@@ -3562,8 +3557,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                 elseif kind == "skip" then
                                     progress_skipped =
                                         progress_skipped + 1
-                                    note_progress_reason(
-                                        result, entry, false)
+                                    note_progress_reason(result, false)
                                 elseif kind == "failed" then
                                     table.insert(progress_failed, {
                                         name = entry,
@@ -3571,8 +3565,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                             and tostring(result.error)
                                             or tostring(result),
                                     })
-                                    note_progress_reason(
-                                        result, entry, true)
+                                    note_progress_reason(result, true)
                                 else
                                     progress_normal =
                                         progress_normal + 1
@@ -3591,7 +3584,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 end
             end
         end
-        if progress then progress:update(scanned, last_name) end
+        if progress then progress:update(scanned) end
         if #stack > 0 and not cancelled then
             schedule_next(guard(scanStep))
             return
@@ -3634,7 +3627,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                         or now_seconds() - slice_start < slice) do
                 local item = episode_pending[ep_index]
                 if ep_progress then
-                    ep_progress:update(ep_index - 1, item.name)
+                    ep_progress:update(ep_index - 1)
                 end
                 if not episode_cache_record(item.path, item.mtime,
                         item.size) then
@@ -3651,9 +3644,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 ep_index = ep_index + 1
             end
             if ep_progress then
-                ep_progress:update(ep_index - 1,
-                    episode_pending[ep_index]
-                        and episode_pending[ep_index].name)
+                ep_progress:update(ep_index - 1)
             end
             if ep_index <= #episode_pending and not cancelled then
                 schedule_next(guard(episodeStep))
