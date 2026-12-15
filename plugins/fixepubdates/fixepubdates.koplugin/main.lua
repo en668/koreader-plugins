@@ -113,6 +113,32 @@ function FixEpubDates:onReaderReady()
     self:installProgressDisplayPatch()
 end
 
+-- 本体に FileManagerReady イベントは無いため、実際に飛んでくる
+-- PathChanged 等でもパッチ適用を試みる (冪等なので何度でもよい)。
+function FixEpubDates:onPathChanged()
+    self:installProgressDisplayPatch()
+end
+
+function FixEpubDates:onBookMetadataChanged()
+    self:installProgressDisplayPatch()
+end
+
+-- ファイルブラウザの一覧を作り直させる。走査で話数キャッシュが
+-- 増えた直後や表示形式を変えた直後は、既に構築済みの一覧項目が
+-- 古い文字列のまま残るため、これを呼ばないと画面に反映されない。
+function FixEpubDates:refreshFileBrowser()
+    local chooser = self.ui and self.ui.file_chooser
+    if chooser and type(chooser.refreshPath) == "function"
+            and chooser.path then
+        local ok, err = pcall(function() chooser:refreshPath() end)
+        if not ok then
+            logger.warn("FixEpubDates: refreshPath failed", err)
+        end
+        return ok
+    end
+    return false
+end
+
 function FixEpubDates:addToMainMenu(menu_items)
     menu_items.fix_epub_dates = {
         text = "EPUBの異常な日時を修正",
@@ -228,6 +254,12 @@ function FixEpubDates:addToMainMenu(menu_items)
                         end,
                     },
                 },
+            },
+            {
+                text = "話数表示の診断",
+                callback = function()
+                    self:showEpisodeDisplayDiagnostics()
+                end,
             },
             {
                 text = "記録した日時をリセット",
@@ -1463,6 +1495,7 @@ local episode_cache_settings = nil
 local episode_cache_dirty = false
 local episode_cache_load_failed = false
 local episode_cache_file_mtime = nil
+local episode_cache_by_basename = nil -- basename -> {record,...}
 -- 走査ごとの集計 (結果表示用)
 local episode_stats = nil
 
@@ -1486,6 +1519,7 @@ local function load_episode_cache(force)
     end
     local records = {}
     episode_cache = records
+    episode_cache_by_basename = nil
     episode_cache_settings = nil
     episode_cache_dirty = false
     episode_cache_load_failed = false
@@ -1584,17 +1618,75 @@ local function save_episode_cache()
     return true
 end
 
+local function episode_cache_count()
+    local n = 0
+    for _ in pairs(load_episode_cache()) do n = n + 1 end
+    return n
+end
+
+local function episode_record_matches(rec, mtime, size)
+    if not rec then return false end
+    if rec.size ~= size then return false end
+    -- FAT32/exFAT は日時の粒度が粗く、走査時と表示時で
+    -- 数秒ずれることがあるため少しだけ許容する
+    if type(rec.mtime) ~= "number" or type(mtime) ~= "number" then
+        return rec.mtime == mtime
+    end
+    return math.abs(rec.mtime - mtime) <= 2
+end
+
 local function episode_cache_record(path, mtime, size)
     if type(path) ~= "string" then return nil end
-    local rec = load_episode_cache()[canonical(path)]
-    if not rec then return nil end
     if mtime == nil or size == nil then
         local attr = lfs.attributes(path)
         if not attr then return nil end
         mtime, size = attr.modification, attr.size
     end
-    if rec.mtime ~= mtime or rec.size ~= size then return nil end
-    return rec
+    local records = load_episode_cache()
+    local rec = records[canonical(path)] or records[path]
+    if episode_record_matches(rec, mtime, size) then return rec end
+    -- パス表記が走査時と表示時で違う場合 (SDカードのマウント表記、
+    -- シンボリックリンク等) は、ファイル名＋サイズ＋日時が一致する
+    -- 記録が1件だけならそれを使う
+    if not episode_cache_by_basename then
+        episode_cache_by_basename = {}
+        for key, r in pairs(records) do
+            local name = basename(key)
+            if name then
+                local list = episode_cache_by_basename[name]
+                if not list then
+                    list = {}
+                    episode_cache_by_basename[name] = list
+                end
+                table.insert(list, r)
+            end
+        end
+    end
+    local candidates = episode_cache_by_basename[basename(path) or ""]
+    if candidates then
+        local found, found_count = nil, 0
+        for _, r in ipairs(candidates) do
+            if episode_record_matches(r, mtime, size) then
+                found, found_count = r, found_count + 1
+            end
+        end
+        if found_count == 1 then return found end
+    end
+    return nil
+end
+
+-- 日時修正でファイルのmtimeが変わっても話数キャッシュが
+-- 無効にならないよう、記録側のmtimeを追随させる
+local function touch_episode_cache_mtime(path, mtime)
+    if type(path) ~= "string" or type(mtime) ~= "number" then
+        return
+    end
+    local records = load_episode_cache()
+    local rec = records[canonical(path)] or records[path]
+    if rec and rec.mtime ~= mtime then
+        rec.mtime = mtime
+        episode_cache_dirty = true
+    end
 end
 
 -- キャッシュへ1冊分を入れる。変わった場合だけ集計にも数える。
@@ -1627,6 +1719,7 @@ local function update_episode_cache(path, name, mtime, size, info)
         updated_at = os.time(),
     }
     episode_cache_dirty = true
+    episode_cache_by_basename = nil
     if episode_stats then
         episode_stats.cached = episode_stats.cached + 1
         if info.method == "spine" then
@@ -2404,8 +2497,29 @@ function FixEpubDates:progressDisplayMode()
     return progress_display_mode()
 end
 
+-- 表示パッチの診断 (実機で切り分けるため、失敗理由と直近の
+-- 差し替え試行を覚えてメニューから見えるようにする)
+local display_diag = {
+    list = "未試行", classic = "未試行",
+    attempts = 0, replaced = 0, unmatched = {},
+    last_name = nil, last_result = nil, last_reason = nil,
+    reasons = {},
+}
+local function note_display_attempt(path, result, reason)
+    display_diag.attempts = display_diag.attempts + 1
+    display_diag.last_name = basename(path) or path
+    display_diag.last_result = result
+    display_diag.last_reason = reason
+    if reason then
+        display_diag.reasons[reason] =
+            (display_diag.reasons[reason] or 0) + 1
+    end
+end
+
 function FixEpubDates:setProgressDisplayMode(mode)
     G_reader_settings:saveSetting("fixepubdates_progress_display", mode)
+    self:installProgressDisplayPatch()
+    self:refreshFileBrowser()
     local labels = {
         episode = "話数のみ（123話/456話）",
         percent = "%のみ",
@@ -2414,7 +2528,6 @@ function FixEpubDates:setProgressDisplayMode(mode)
     }
     showInfo("ファイルブラウザの進捗表示を「"
         .. (labels[mode] or mode) .. "」にしました。\n"
-        .. "フォルダを開き直すと反映されます。\n"
         .. "話数がまだ出ない本は、一度「異常な日時と進捗を\n"
         .. "検出して修正する」を実行して情報を集めてください。", 6)
 end
@@ -2448,25 +2561,33 @@ local function sidecar_display_info(path)
 end
 
 -- 差し替え文字列。nil なら本体表示のまま。
+-- 戻り値: 文字列 or nil, 理由コード (診断用)
 local function episode_display_string(path)
     local mode = progress_display_mode()
-    if mode == "original" then return nil end
+    if mode == "original" then return nil, "本体通り設定" end
     if type(path) ~= "string"
             or not path:lower():match("%.epub$") then
-        return nil
+        return nil, "EPUB以外"
     end
     local info = sidecar_display_info(path)
-    if not info or not info.xpointer then
-        return nil -- 未読・位置なしは本体表示のまま
+    if not info or (not info.xpointer and not info.percent) then
+        return nil, "未読・位置情報なし"
     end
     local percent_str = info.percent
         and string.format("%d%%", math.floor(info.percent * 100))
         or nil
-    if mode == "percent" then return percent_str end
-    local episode_str
+    if mode == "percent" then
+        return percent_str, percent_str and "差し替え(%のみ)"
+            or "進捗が保存されていない"
+    end
+    local episode_str, episode_reason
     local rec = episode_cache_record(path)
-    if rec then
-        local fragment = parse_xpointer(info.xpointer)
+    if not rec then
+        episode_reason = "話数キャッシュなし"
+    else
+        local fragment = info.xpointer
+            and tonumber(info.xpointer:match("DocFragment%[(%d+)%]"))
+            or nil
         if fragment then
             local current = 0
             for _, index in ipairs(rec.indices) do
@@ -2478,16 +2599,30 @@ local function episode_display_string(path)
             end
             episode_str = string.format("%d話/%d話",
                 current, rec.total)
+            episode_reason = "差し替え(話数)"
+        elseif info.percent then
+            -- 位置の形式が想定と違う場合は進捗%から現在の話を概算
+            local current = math.floor(info.percent * rec.total + 0.5)
+            if current < 0 then current = 0 end
+            if current > rec.total then current = rec.total end
+            episode_str = string.format("%d話/%d話",
+                current, rec.total)
+            episode_reason = "差し替え(話数・%から概算)"
+        else
+            episode_reason = "現在位置が分からない"
         end
     end
     if mode == "both" then
         if percent_str and episode_str then
-            return percent_str .. "・" .. episode_str
+            return percent_str .. "・" .. episode_str, episode_reason
         end
-        return episode_str or percent_str
+        return episode_str or percent_str,
+            episode_str and episode_reason
+                or (episode_reason or "進捗が保存されていない")
     end
     -- 話数のみ: キャッシュが無ければ%表示にフォールバック
-    return episode_str or percent_str
+    if episode_str then return episode_str, episode_reason end
+    return percent_str, episode_reason
 end
 
 local function get_upvalue(func, wanted)
@@ -2505,13 +2640,23 @@ local function get_upvalue(func, wanted)
 end
 
 -- 詳細リストの進捗文字列らしいか (題名等を誤って差し替えない)
+-- 本体の組み立ては "%1 % of 1 page" 等で、日本語訳では
+-- 「1ページの 71 %」「71 %」のように空白が入る形になるため、
+-- 空白の有無・全角%・読了/保留中・残りページ数付きも許容する。
 local function is_progress_text(text)
     if type(text) ~= "string" then return false end
-    if text:match("^%d+%%%s*$") then return true end
-    if text:match("^%d+ページの%d+%%") then return true end
-    if text:match("^%d+ページ中%d+ページ") then return true end
-    if text:match("^%d+%s*%%%s*of%s+%d+%s+pages?") then return true end
-    if text:match("^Page%s+%d+%s+of%s+%d+") then return true end
+    local t = text:gsub("％", "%%"):gsub("　", " ")
+        :gsub("\u{00a0}", " "):gsub("\u{202f}", " ")
+    t = t:gsub("^%s+", ""):gsub("%s+$", "")
+    if t:match("^%d+%s*%%%s*$") then return true end
+    if t:match("^%d+%s*ページの%s*%d+%s*%%") then return true end
+    if t:match("^%d+%s*ページ中%s*%d+%s*ページ") then return true end
+    if t:match("^%d+%s*/%s*%d+%s*ページ") then return true end
+    if t:match("^%d+%s*ページ%s*$") then return true end
+    if t:match("^%d+%s*%%%s*of%s+%d+%s+pages?") then return true end
+    if t:match("^Page%s+%d+%s+of%s+%d+") then return true end
+    if t:match("^読了") or t:match("^保留中") then return true end
+    if t:match("^Finished") or t:match("^On hold") then return true end
     return false
 end
 
@@ -2520,20 +2665,30 @@ local display_patch_done = {}
 function FixEpubDates:installProgressDisplayPatch()
     -- CoverBrowser 詳細リスト (履歴の詳細リストも同じ部品)
     if not display_patch_done.list then
-        local ok = pcall(function()
-            local ListMenu = require("listmenu")
+        local ok, err = pcall(function()
+            local ok_req, ListMenu = pcall(require, "listmenu")
+            if not ok_req then
+                display_diag.list = "未適用: listmenuを読めない ("
+                    .. tostring(ListMenu) .. ")"
+                return
+            end
             if type(ListMenu) ~= "table"
                     or type(ListMenu._updateItemsBuildUI) ~= "function" then
+                display_diag.list =
+                    "未適用: ListMenu._updateItemsBuildUIが無い"
                 return
             end
             local ListMenuItem = get_upvalue(
                 ListMenu._updateItemsBuildUI, "ListMenuItem")
             if type(ListMenuItem) ~= "table"
                     or type(ListMenuItem.update) ~= "function" then
+                display_diag.list =
+                    "未適用: ListMenuItemを取得できない"
                 return
             end
             if ListMenuItem._fixepubdates_episode_patched then
                 display_patch_done.list = true
+                display_diag.list = "適用済み"
                 return
             end
             local orig_update = ListMenuItem.update
@@ -2541,55 +2696,94 @@ function FixEpubDates:installProgressDisplayPatch()
                 get_upvalue(orig_update, "TextWidget")
             if not text_widget or not tw_index
                     or not debug.setupvalue then
+                display_diag.list =
+                    "未適用: TextWidgetのupvalueが無い"
                 return
             end
             ListMenuItem.update = function(item, ...)
-                local replacement
-                local ok_rep, rep = pcall(episode_display_string,
-                    item.filepath)
-                if ok_rep then replacement = rep end
+                local replacement, reason
+                local ok_rep, rep, rep_reason = pcall(
+                    episode_display_string, item.filepath)
+                if ok_rep then
+                    replacement, reason = rep, rep_reason
+                else
+                    reason = "エラー: " .. tostring(rep)
+                end
+                if item.filepath then
+                    note_display_attempt(item.filepath,
+                        replacement, reason)
+                end
                 if not replacement then
                     return orig_update(item, ...)
                 end
                 -- 進捗文字列の TextWidget だけを差し替えるため、
                 -- update の間だけ TextWidget の参照を包む
                 local replaced = false
+                local seen_texts = {}
                 local wrapper = {
                     new = function(_, args)
                         if type(args) == "table"
-                                and not replaced
-                                and is_progress_text(args.text) then
-                            args.text = replacement
-                            replaced = true
+                                and type(args.text) == "string" then
+                            if not replaced
+                                    and is_progress_text(args.text) then
+                                args.text = replacement
+                                replaced = true
+                            elseif #seen_texts < 4 then
+                                table.insert(seen_texts, args.text)
+                            end
                         end
                         return text_widget:new(args)
                     end,
                 }
                 setmetatable(wrapper, { __index = text_widget })
                 debug.setupvalue(orig_update, tw_index, wrapper)
-                local ok_call, err = pcall(orig_update, item, ...)
+                local ok_call, call_err = pcall(orig_update, item, ...)
                 debug.setupvalue(orig_update, tw_index, text_widget)
-                if not ok_call then error(err) end
+                if replaced then
+                    display_diag.replaced =
+                        display_diag.replaced + 1
+                else
+                    -- 差し替え文字列はあるのに進捗文字列に
+                    -- 当たらなかった: 実際の文字列を診断に残す
+                    display_diag.unmatched = seen_texts
+                    display_diag.last_reason =
+                        "進捗文字列に一致しなかった"
+                end
+                if not ok_call then error(call_err) end
             end
             ListMenuItem._fixepubdates_episode_patched = true
             display_patch_done.list = true
+            display_diag.list = "適用済み"
+            -- 既に構築済みの一覧にも反映させる
+            self:refreshFileBrowser()
         end)
         if not ok then
-            logger.warn("FixEpubDates: list display patch failed")
+            display_diag.list = "未適用: " .. tostring(err)
+            logger.warn("FixEpubDates: list display patch failed", err)
         end
     end
     -- クラシック表示 (進捗%が右端に出る並び順のときだけ差し替える。
     -- サイズ・日付表示のときは本体のまま)
     if not display_patch_done.classic then
-        local ok = pcall(function()
-            local FileChooser = require("ui/widget/filechooser")
+        local ok, err = pcall(function()
+            local ok_req, FileChooser =
+                pcall(require, "ui/widget/filechooser")
+            if not ok_req then
+                display_diag.classic =
+                    "未適用: filechooserを読めない ("
+                    .. tostring(FileChooser) .. ")"
+                return
+            end
             if type(FileChooser) ~= "table"
                     or type(FileChooser.getMenuItemMandatory)
                         ~= "function" then
+                display_diag.classic =
+                    "未適用: getMenuItemMandatoryが無い"
                 return
             end
             if FileChooser._fixepubdates_episode_patched then
                 display_patch_done.classic = true
+                display_diag.classic = "適用済み"
                 return
             end
             local orig_mandatory = FileChooser.getMenuItemMandatory
@@ -2600,22 +2794,87 @@ function FixEpubDates:installProgressDisplayPatch()
                         or type(item.path) ~= "string" then
                     return text
                 end
-                local _, suffix = text:match("^(%s*%d+%s*%%)(.*)$")
+                local _, suffix = text:match(
+                    "^(%s*%d+%s*%%)(.*)$")
                 if not suffix then return text end
-                local ok_rep, replacement = pcall(
+                local ok_rep, replacement, reason = pcall(
                     episode_display_string, item.path)
+                note_display_attempt(item.path,
+                    ok_rep and replacement or nil,
+                    ok_rep and reason
+                        or ("エラー: " .. tostring(replacement)))
                 if ok_rep and replacement then
+                    display_diag.replaced =
+                        display_diag.replaced + 1
                     return replacement .. suffix
                 end
                 return text
             end
             FileChooser._fixepubdates_episode_patched = true
             display_patch_done.classic = true
+            display_diag.classic = "適用済み"
         end)
         if not ok then
-            logger.warn("FixEpubDates: classic display patch failed")
+            display_diag.classic = "未適用: " .. tostring(err)
+            logger.warn("FixEpubDates: classic display patch failed",
+                err)
         end
     end
+end
+
+function FixEpubDates:showEpisodeDisplayDiagnostics()
+    self:installProgressDisplayPatch()
+    local labels = {
+        episode = "話数のみ", percent = "%のみ",
+        both = "%と話数", original = "本体通り",
+    }
+    local lines = {
+        "話数表示の診断",
+        "",
+        "表示形式: " .. (labels[self:progressDisplayMode()]
+            or self:progressDisplayMode()),
+        "詳細リストのパッチ: " .. tostring(display_diag.list),
+        "クラシック表示のパッチ: "
+            .. tostring(display_diag.classic),
+        string.format("話数キャッシュ: %d 冊",
+            episode_cache_count()),
+        string.format("差し替え試行: %d 回／成功: %d 回",
+            display_diag.attempts, display_diag.replaced),
+    }
+    if display_diag.last_name then
+        table.insert(lines, "最後に調べた本: "
+            .. tostring(display_diag.last_name))
+        table.insert(lines, "　結果: "
+            .. tostring(display_diag.last_result or "本体表示のまま")
+            .. "（" .. tostring(display_diag.last_reason or "-")
+            .. "）")
+    end
+    local reason_list = {}
+    for reason, count in pairs(display_diag.reasons) do
+        table.insert(reason_list,
+            { reason = reason, count = count })
+    end
+    table.sort(reason_list, function(a, b)
+        return a.count > b.count
+    end)
+    for i = 1, math.min(#reason_list, 6) do
+        table.insert(lines, string.format("・%s: %d 回",
+            reason_list[i].reason, reason_list[i].count))
+    end
+    if #display_diag.unmatched > 0 then
+        table.insert(lines, "")
+        table.insert(lines,
+            "進捗文字列に一致しなかった表示の例:")
+        for _, text in ipairs(display_diag.unmatched) do
+            table.insert(lines, "・「" .. text .. "」")
+        end
+    end
+    table.insert(lines, "")
+    table.insert(lines,
+        "話数キャッシュが0冊の場合は「異常な日時と進捗を")
+    table.insert(lines,
+        "検出して修正する」を実行してください。")
+    showInfo(table.concat(lines, "\n"))
 end
 
 -- 走査対象フォルダ: ホームフォルダ、追加で指定したフォルダ、
@@ -2823,6 +3082,11 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             record_save_failed = true
         end
         self._running = false
+        if not opts.quiet_scan then
+            -- 走査で増えた話数キャッシュを既存の一覧へ反映する
+            self:installProgressDisplayPatch()
+            self:refreshFileBrowser()
+        end
         if self._input_shield then
             self._input_shield.on_cancel = nil
         end
@@ -2970,6 +3234,14 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     episode_stats.failed))
             end
         end
+        local patch_status = tostring(display_diag.list)
+            :match("^[^\n]*") or ""
+        if #patch_status > 60 then
+            patch_status = patch_status:sub(1, 60) .. "…"
+        end
+        table.insert(lines, string.format(
+            "話数表示: 詳細リストのパッチ%s／キャッシュ %d 冊",
+            patch_status, episode_cache_count()))
         if truncated then
             table.insert(lines, "※ 件数が多いため途中で打ち切りました。")
         end
@@ -2999,6 +3271,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     self:fixAbnormalMtime(
                         item.path, os.time(), item.recorded_mtime)
                 if ok and changed then
+                    touch_episode_cache_mtime(item.path, actual_mtime)
                     if source == "record" then
                         fixed_recorded = fixed_recorded + 1
                     else
@@ -3010,6 +3283,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     -- 走査後に正常へ戻っていた場合は記録だけそろえる。
                     local attr = lfs.attributes(item.path)
                     if attr then
+                        touch_episode_cache_mtime(item.path,
+                            attr.modification)
                         self:recordNormalDate(item.path, item.name,
                             attr.modification, attr.size, item.hash,
                             os.time())
