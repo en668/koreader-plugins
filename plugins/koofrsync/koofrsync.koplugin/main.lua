@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.5.0
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.0
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -22,6 +22,15 @@ v0.5.0 の変更:
     (走査中/ダウンロード中と件数) が出て、タップで状況画面が開く。
     ≡タブ先頭の入口は重複のため廃止し、ツールタブ先頭の
     「Koofrから書籍を更新」(設定・実行) はそのまま。
+
+v0.6.0 の変更:
+  - 更新系プラグインを更新マークのタブにまとめた。タブの中身は
+    「Koofr更新の状況」「今すぐ更新する」に加えて、
+    「自作プラグインの更新」と「Readest進捗・履歴を一括同期」
+    (凍結中) のメニューそのものが入る。各項目から実行・設定へ
+    そのまま進める。相手プラグイン自体のコードは変更せず、
+    メニュー順序の入れ替えだけでまとめているため、未導入でも
+    問題なく、このプラグインを止めれば従来どおりツールタブへ戻る。
 
 動作:
   1. PROPFIND (Depth: 1) で対象フォルダ直下の一覧を取得する。
@@ -1529,7 +1538,12 @@ end
 -- 1番目に置くと、置き場の無い他プラグインの項目がMenuSorterの
 -- 孤児処理でこのタブへ流れ込むため (Bookshelfプラグインの型)。
 -- タブの中身は「Koofr更新の状況」(先頭、件数表示、タップで
--- 状況画面) と「今すぐ更新する」。ツールタブでは従来どおり
+-- 状況画面) と「今すぐ更新する」、そして更新系プラグイン
+-- 「自作プラグインの更新」(plugin_updater) と
+-- 「Readest進捗・履歴を一括同期」(readest_bulk_sync、凍結中) の
+-- メニューそのもの。相手のコードは変更せず、メニュー順序で
+-- このタブへ移すだけなので、未導入なら出ず、相手を止めても
+-- 影響しない。ツールタブでは従来どおり
 -- 「Koofrから書籍を更新」(設定・実行) が先頭に来る。
 -- ユーザー設定のメニュー順序で既定リストが置き換えられても
 -- タブが消えないよう、MenuSorter:sort の直前に入れ直す
@@ -1539,6 +1553,8 @@ local STATUS_MENU_KEY = "koofr_sync_status"
 local SYNC_NOW_KEY = "koofr_sync_now"
 local TAB_KEY = "koofr_sync_tab"
 local TAB_ICON = "cre.render.reload"
+-- 更新タブにまとめる相手プラグインのメニューキー
+local GROUPED_KEYS = { "plugin_updater", "readest_bulk_sync" }
 
 local function remove_from_list(list, key)
     for i = #list, 1, -1 do
@@ -1578,12 +1594,17 @@ local function ensure_tab(order)
     if type(order[TAB_KEY]) ~= "table" then
         order[TAB_KEY] = {}
     end
-    remove_from_other_tabs(order, TAB_KEY, STATUS_MENU_KEY)
-    remove_from_other_tabs(order, TAB_KEY, SYNC_NOW_KEY)
-    remove_from_list(order[TAB_KEY], STATUS_MENU_KEY)
-    remove_from_list(order[TAB_KEY], SYNC_NOW_KEY)
-    table.insert(order[TAB_KEY], 1, SYNC_NOW_KEY)
-    table.insert(order[TAB_KEY], 1, STATUS_MENU_KEY)
+    local keys = { STATUS_MENU_KEY, SYNC_NOW_KEY }
+    for _, key in ipairs(GROUPED_KEYS) do
+        keys[#keys + 1] = key
+    end
+    for _, key in ipairs(keys) do
+        remove_from_other_tabs(order, TAB_KEY, key)
+        remove_from_list(order[TAB_KEY], key)
+    end
+    for i = #keys, 1, -1 do
+        table.insert(order[TAB_KEY], 1, keys[i])
+    end
     return true
 end
 
