@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.0
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.1
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -1533,8 +1533,7 @@ end
 ----------------------------------------------------------------------
 -- メニュー配置: 更新マークの新しいタブを先頭側へ
 ----------------------------------------------------------------------
--- 上部メニューに更新マーク (本体同梱の再読み込みアイコン
--- cre.render.reload) のタブを新しく作る。配置は先頭側の2番目:
+-- 上部メニューに更新マーク「⟲」のタブを新しく作る。配置は先頭側の2番目:
 -- 1番目に置くと、置き場の無い他プラグインの項目がMenuSorterの
 -- 孤児処理でこのタブへ流れ込むため (Bookshelfプラグインの型)。
 -- タブの中身は「Koofr更新の状況」(先頭、件数表示、タップで
@@ -1552,7 +1551,43 @@ local MENU_KEY = "koofr_sync"
 local STATUS_MENU_KEY = "koofr_sync_status"
 local SYNC_NOW_KEY = "koofr_sync_now"
 local TAB_KEY = "koofr_sync_tab"
-local TAB_ICON = "cre.render.reload"
+-- タブのマークは「⟲」。タブバーは文字ではなくアイコン画像で
+-- 表示されるため、⟲を描いたSVGを端末の icons フォルダへ
+-- 書き出して使う (フォントに⟲が無くても表示できる)。
+local TAB_ICON = "koofr.update"
+local TAB_ICON_FALLBACK = "cre.render.reload"
+local TAB_ICON_SVG = [[<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">]]
+    .. [[<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6.1" fill="none" ]]
+    .. [[stroke="black" stroke-width="2.4" stroke-linecap="round"/>]]
+    .. [[<path d="M21 2.8v5h-5" fill="none" stroke="black" ]]
+    .. [[stroke-width="2.4" stroke-linecap="round" ]]
+    .. [[stroke-linejoin="round"/></svg>]]
+
+-- ⟲アイコンを用意し、今回使えるアイコン名を返す。
+-- アイコン探索先は本体起動時に決まるため、書き出した直後の
+-- 起動では拾えないことがある。その回は本体同梱の再読み込み
+-- アイコンで代用し、次回起動から⟲になる。
+local function install_tab_icon()
+    local ok, DataStorage = pcall(require, "datastorage")
+    if not ok or not DataStorage or not DataStorage.getDataDir then
+        return TAB_ICON_FALLBACK
+    end
+    local dir = DataStorage:getDataDir() .. "/icons"
+    local path = dir .. "/" .. TAB_ICON .. ".svg"
+    local existed = lfs.attributes(path, "mode") == "file"
+    pcall(function()
+        if lfs.attributes(dir, "mode") ~= "directory" then
+            lfs.mkdir(dir)
+        end
+        local f = io.open(path, "wb")
+        if f then
+            f:write(TAB_ICON_SVG)
+            f:close()
+        end
+    end)
+    if existed then return TAB_ICON end
+    return TAB_ICON_FALLBACK
+end
 -- 更新タブにまとめる相手プラグインのメニューキー
 local GROUPED_KEYS = { "plugin_updater", "readest_bulk_sync" }
 
@@ -1655,11 +1690,11 @@ function KoofrSync:addToMainMenu(menu_items)
     if type(menu_items) ~= "table" then return end
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
-    -- 更新マークの新しいタブ (先頭側)。アイコンは本体同梱の
-    -- 再読み込みマーク。タブを開くと状況と実行が出る。
+    -- 更新マーク「⟲」の新しいタブ (先頭側)。
+    -- タブを開くと状況と実行が出る。
     menu_items[TAB_KEY] = {
-        icon = TAB_ICON,
-        text = "Koofr更新",
+        icon = install_tab_icon(),
+        text = "⟲ Koofr更新",
     }
     menu_items[STATUS_MENU_KEY] = {
         text_func = function()
