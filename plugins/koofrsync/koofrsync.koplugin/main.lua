@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.4.0
+Koofrから書籍を更新するプラグイン (koofrsync) v0.4.1
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -460,6 +460,7 @@ local function async_http_request(req)
     end
 
     local function deliver_body(data)
+        if stage == "done" then return false end
         if #data == 0 then return true end
         last_progress = now_seconds()
         if req.on_bytes then req.on_bytes(#data) end
@@ -858,7 +859,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.4",
+        ["User-Agent"] = "KOReader-KoofrSync/0.4.1",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -958,6 +959,10 @@ function KoofrSync:_statusLines()
     if st.deferred and st.deferred > 0 then
         lines[#lines + 1] = string.format(
             "開いているため後回し: %d 冊", st.deferred)
+    end
+    if st.duplicates and st.duplicates > 0 then
+        lines[#lines + 1] = string.format(
+            "同名のため対象外: %d 冊", st.duplicates)
     end
     for reason, n in pairs(st.fail_reasons or {}) do
         lines[#lines + 1] = string.format("  %s: %d 件", reason, n)
@@ -1171,6 +1176,7 @@ end
 function KoofrSync:_filterStep(state, index)
     if self:_watchdog(state) then return end
     state.queue = state.queue or {}
+    state.seen_local = state.seen_local or {}
     local slice_start = now_seconds()
     local open_path = self.ui and self.ui.document
         and self.ui.document.file
@@ -1178,6 +1184,21 @@ function KoofrSync:_filterStep(state, index)
         local f = state.files[index]
         index = index + 1
         local local_path = state.local_root .. "/" .. f.rel_local
+        -- 前回途中で終わった時の .part 残留を掃除する
+        os.remove(local_path .. ".part")
+        -- クラウド側に同名ファイルが複数ある場合 (Google Driveは
+        -- 同名を許す) や、大文字小文字だけ違う名前がSDカード上で
+        -- 同じファイルになる場合は、1つだけを対象にして
+        -- 上書き合戦と重複を防ぐ。残りは次回も対象外になる。
+        local seen_key = f.rel_local:lower()
+        if state.seen_local[seen_key] then
+            state.checked = state.checked + 1
+            state.duplicates = (state.duplicates or 0) + 1
+            if now_seconds() - slice_start > SLICE_BUDGET then
+                break
+            end
+        else
+        state.seen_local[seen_key] = true
         local attr = lfs.attributes(local_path)
         local need = needs_update(f, attr, state.records[f.rel])
         state.checked = state.checked + 1
@@ -1195,6 +1216,7 @@ function KoofrSync:_filterStep(state, index)
                     mtime = f.mtime, etag = f.etag }
             end
         end
+        end -- seen_local
         if now_seconds() - slice_start > SLICE_BUDGET then
             break
         end
@@ -1249,6 +1271,11 @@ function KoofrSync:_downloadStep(state)
                 self:_completeDownload(state, f, part)
             end
             state.done = state.done + 1
+            -- 途中でアプリが落ちても、済んだ分を再ダウンロード
+            -- しないよう記録を時々保存する
+            if state.done % 10 == 0 then
+                self:saveRecords(state.records)
+            end
             self:_setStatus(state)
             defer(function() self:_downloadStep(state) end)
         end,
@@ -1265,7 +1292,9 @@ function KoofrSync:_completeDownload(state, f, part)
                 f.size, attr.size))
         return
     end
-    os.remove(f.local_path)
+    -- .partは保存先と同じフォルダにあるため、renameで原子的に
+    -- 置き換わる。先に元ファイルを消すと、rename失敗時に元の
+    -- ファイルまで失うので消さない。
     local renamed, rerr = os.rename(part, f.local_path)
     if renamed then
         state.downloaded = state.downloaded + 1
