@@ -207,6 +207,7 @@ local MAX_MANIFEST_PLUGINS = 512
 -- ファイルマネージャと読書画面の両方でinitが呼ばれても、
 -- 自動確認は1回の起動で1度だけにするための共有状態。
 local auto_check_state = { scheduled = false, done = false }
+local plugin_init_at = os.time()
 
 -- 未設定時の既定の更新元。ユーザーがURLを保存している場合は
 -- 保存済みURLを優先する。
@@ -1802,6 +1803,98 @@ function PluginUpdater:currentSource()
     return { kind = "url", manifest_url = self:manifestUrl() }
 end
 
+
+----------------------------------------------------------------------
+-- ローカルバックアップとの重なり回避 (相手は凍結中のため変更せず、
+-- こちら側で譲る)。自動バックアップは起動20秒後・1日1回で
+-- zip作成が同期処理のため、重なると画面が止まって見える。
+-- 判定: 設定キーと作成中一時ファイル localbackup-*.zip.tmp。
+-- 落ちて残った一時ファイルは、更新が止まっていれば残骸として
+-- 待たずに進む (次回も同じ所で止まらないため)。
+----------------------------------------------------------------------
+local function backup_state()
+    local ok_dir, data_dir = pcall(function()
+        return DataStorage:getDataDir() end)
+    if not ok_dir or type(data_dir) ~= "string" then return "unknown" end
+    if not lfs.attributes(data_dir
+            .. "/plugins/localbackup.koplugin/main.lua") then
+        return "absent"
+    end
+    local enabled = G_reader_settings:readSetting("localbackup_auto_daily")
+    if enabled == false then return "disabled" end
+    local today = os.date("%Y-%m-%d")
+    local last = tonumber(G_reader_settings:readSetting(
+        "localbackup_last_backup"))
+    if last and os.date("%Y-%m-%d", last) == today then return "done" end
+    local attempt = G_reader_settings:readSetting(
+        "localbackup_last_auto_attempt")
+    if attempt == today then return "attempted" end
+    return "pending"
+end
+local function backup_tmp_info()
+    local folder = G_reader_settings:readSetting("localbackup_folder")
+    if type(folder) ~= "string" or folder == "" then
+        local ok_dir, data_dir = pcall(function()
+            return DataStorage:getDataDir() end)
+        if not ok_dir or type(data_dir) ~= "string" then return nil end
+        folder = data_dir .. "/backups"
+    end
+    folder = folder:gsub("/+$", "")
+    local newest = nil
+    local ok = pcall(function()
+        for name in lfs.dir(folder) do
+            if type(name) == "string"
+                    and (name:match("^localbackup%-.*%.zip%.tmp$")
+                        or name:match("^snapshot%-.*%.zip%.tmp$")) then
+                local attr = lfs.attributes(folder .. "/" .. name)
+                if attr and (not newest
+                        or (attr.modification or 0) > newest.mtime) then
+                    newest = { size = attr.size or 0,
+                        mtime = attr.modification or 0 }
+                end
+            end
+        end
+    end)
+    if not ok then return nil end
+    return newest
+end
+-- バックアップが終わるまで段階的に待ってから next_fn を呼ぶ。
+-- progress があれば待機段階を表示する。最大 max_wait 秒。
+-- 戻り値: 中止用ハンドル
+local function wait_for_backup(progress, max_wait, next_fn)
+    local handle = { aborted = false }
+    local started = now_sec()
+    local last_sig, last_change = nil, now_sec()
+    local function poll()
+        if handle.aborted then return end
+        local state = backup_state()
+        local tmp = backup_tmp_info()
+        local now = now_sec()
+        local sig = tmp and (tmp.size .. ":" .. tmp.mtime) or nil
+        if sig ~= last_sig then last_sig = sig last_change = now end
+        local tmp_active = tmp ~= nil
+            and os.time() - tmp.mtime < 1800
+            and now - last_change < 30
+        local pending_soon = state == "pending"
+            and os.time() - plugin_init_at < 90
+        if not tmp_active and not pending_soon then
+            next_fn() return
+        end
+        if now - started > max_wait then
+            next_fn() return
+        end
+        if progress then
+            progress(string.format(
+                "バックアップ完了待ち…\n段階: 自動バックアップと重ならないよう待機中 / %d秒経過",
+                math.floor(now - started)))
+        end
+        if not schedule_in(2, poll) then next_fn() end
+    end
+    if not schedule_in(0.01, poll) then next_fn() end
+    handle.abort = function() handle.aborted = true end
+    return handle
+end
+
 -- 更新元からマニフェスト本文を非同期・段階実行で取得する。
 -- on_done(text, err)。戻り値は中止用ハンドル。
 function PluginUpdater:fetchManifestAsync(source, progress, fetch_opts, on_done)
@@ -2048,7 +2141,14 @@ function PluginUpdater:checkForUpdates()
     if not source then showInfo(source_err, 6) return end
     local ctx = self:beginStaged("更新情報を取得中…")
     if not ctx then return end
-    local handle = self:fetchManifestAsync(source, ctx.progress, nil,
+    local handle
+    local wait_handle = wait_for_backup(ctx.progress, 600, function()
+    if ctx.cancelled then
+        ctx.finish()
+        showInfo("更新確認を中止しました。もう一度実行できます。", 4)
+        return
+    end
+    handle = self:fetchManifestAsync(source, ctx.progress, nil,
         function(text, fetch_err)
             ctx.cancel_fn = nil
             if ctx.cancelled then
@@ -2084,6 +2184,13 @@ function PluginUpdater:checkForUpdates()
             end
         end)
     ctx.cancel_fn = function() if handle then handle.abort() end end
+    end)
+    ctx.cancel_fn = function()
+        if wait_handle then wait_handle.abort() end
+        if handle then handle.abort() end
+        ctx.finish()
+        showInfo("更新確認を中止しました。もう一度実行できます。", 4)
+    end
 end
 
 ----------------------------------------------------------------------
@@ -2218,7 +2325,14 @@ function PluginUpdater:runAutoCheck()
     end
     auto_check_state.done = true
     -- 進捗表示は出さず、非同期・段階実行で静かに確認する。
-    -- 画面は止まらず、全体デッドラインで必ず抜ける。
+    -- 自動バックアップ (起動20秒後) と重ならないよう、
+    -- 未実施なら完了を待ってから確認する。
+    wait_for_backup(nil, 1800, function()
+    if run_state.running then
+        self:recordAutoCheck(auto_check_retry_timestamp(
+            self:autoCheckInterval(), now))
+        return
+    end
     self:fetchManifestAsync(source, nil, {
         inactivity_seconds = AUTO_CHECK_BLOCK_TIMEOUT_SECONDS,
         deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
@@ -2295,6 +2409,7 @@ function PluginUpdater:runAutoCheck()
             self:runInstall(to_install, source)
         end,
     })
+    end)
     end)
 end
 
@@ -2405,6 +2520,22 @@ end
 function PluginUpdater:runInstall(entries, source)
     local ctx = self:beginStaged("更新中…")
     if not ctx then return end
+    -- バックアップと重ならないよう、開始前に完了を待つ
+    local started_install = false
+    local wait_handle = wait_for_backup(ctx.progress, 600, function()
+        if started_install then return end
+        started_install = true
+        if ctx.cancelled then ctx.finish() return end
+        if not schedule_in(0.05, function() end) then end
+        -- 本体は下の next_plugin 開始へ進む
+        ctx._backup_wait_done = true
+        if ctx._start_install then ctx._start_install() end
+    end)
+    ctx.cancel_fn = function()
+        if wait_handle then wait_handle.abort() end
+        ctx.finish()
+        showInfo("更新を中止しました。もう一度実行できます。", 4)
+    end
     local done_list, failed = {}, {}
     local index = 0
     local function finish_all()
@@ -2478,10 +2609,13 @@ function PluginUpdater:runInstall(entries, source)
             if handle and handle.abort then handle.abort() end
         end
     end
-    if not schedule_in(0.05, next_plugin) then
-        ctx.finish()
-        showInfo("処理の予約に失敗しました。もう一度お試しください。", 6)
+    ctx._start_install = function()
+        if not schedule_in(0.05, next_plugin) then
+            ctx.finish()
+            showInfo("処理の予約に失敗しました。もう一度お試しください。", 6)
+        end
     end
+    if ctx._backup_wait_done then ctx._start_install() end
 end
 
 function PluginUpdater:promptRestore()
@@ -2602,6 +2736,8 @@ PluginUpdater._test = {
     max_extract_bytes = MAX_EXTRACT_BYTES,
     fetch_url = fetch_url,
     async_http_get = async_http_get,
+    backup_state = backup_state,
+    wait_for_backup = wait_for_backup,
     extract_zip = extract_zip,
     defer = defer,
     insert_into_tools = insert_into_tools,
