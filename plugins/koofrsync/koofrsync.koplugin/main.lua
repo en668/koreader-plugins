@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.2
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.3
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -15,6 +15,15 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 進捗ポップアップを廃止し、「更新の状況」画面を作った。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
+
+v0.6.3 の変更:
+  - Wi-FiがOFFの時 (Wi-Fi未接続、モバイルデータのみ等) は取得
+    しない。Androidでは接続種別まで見てWi-Fi接続時のみ実行し、
+    それ以外の端末ではNetworkMgrのWi-Fi状態で判定する。判定
+    できない環境では従来どおり試みて失敗時に実際のエラーを出す。
+    手動実行時は理由を表示し、自動実行時は静かに見送る。
+    実行途中でWi-Fiが切れた場合も安全に中断し、済んだ分は
+    記録を保存して残りは次回に回す。
 
 v0.6.2 の変更:
   - 書籍を更新すると「最後に読んだ日付」が更新日に変わってしまう
@@ -952,6 +961,7 @@ function KoofrSync:_statusLines()
         downloading = "ダウンロード中",
         done = "完了",
         failed = "失敗・中断",
+        skipped_wifi = "Wi-FiがOFFのため取得しませんでした",
     }
     lines[#lines + 1] = "状態: "
         .. (phase_label[st.phase] or tostring(st.phase))
@@ -996,6 +1006,9 @@ function KoofrSync:_statusLines()
     end
     if st.first_error then
         lines[#lines + 1] = "最初のエラー: " .. st.first_error
+    end
+    if st.wifi_note then
+        lines[#lines + 1] = st.wifi_note
     end
     if st.finished_at then
         lines[#lines + 1] = "終了: "
@@ -1075,6 +1088,50 @@ end
 -- 同期本体
 ----------------------------------------------------------------------
 
+-- Wi-Fi接続中かどうか。戻り値: true=Wi-Fi接続中、
+-- false=Wi-Fiではない (OFF/未接続/モバイルデータのみ等)、
+-- nil=判定できない (この場合は従来どおり試みる)。
+-- AndroidのNetworkMgr:isWifiOn()はisConnected()と同じで
+-- モバイルデータでも真になるため、接続種別を直接見る
+-- (android.getNetworkInfo() の2つ目の値: 0=なし、1=Wi-Fi、
+-- 2=モバイル、3=Ethernet。KOReader本体の
+-- device/android/device.lua の retrieveNetworkInfo と同じ)。
+local function wifi_state()
+    local ok_android, android = pcall(require, "android")
+    if ok_android and type(android) == "table"
+            and type(android.getNetworkInfo) == "function" then
+        local ok, connected, conn_type = pcall(android.getNetworkInfo)
+        if ok then
+            connected = tonumber(connected)
+            conn_type = tonumber(conn_type)
+            if connected ~= nil and conn_type ~= nil then
+                if connected == 1 and conn_type == 1 then
+                    return true
+                end
+                return false
+            end
+        end
+        return nil
+    end
+    local ok_mgr, NetworkMgr = pcall(require, "ui/network/manager")
+    if ok_mgr and type(NetworkMgr) == "table"
+            and type(NetworkMgr.isWifiOn) == "function" then
+        local ok, on = pcall(NetworkMgr.isWifiOn, NetworkMgr)
+        if ok and type(on) == "boolean" then
+            if not on then return false end
+            if type(NetworkMgr.isConnected) == "function" then
+                local ok2, connected = pcall(
+                    NetworkMgr.isConnected, NetworkMgr)
+                if ok2 and type(connected) == "boolean" then
+                    return connected
+                end
+            end
+            return true
+        end
+    end
+    return nil
+end
+
 function KoofrSync:showMessage(text, timeout)
     UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
 end
@@ -1083,6 +1140,24 @@ function KoofrSync:sync(opts)
     opts = opts or {}
     if self._syncing then
         if not opts.quiet then self:showStatusTab() end
+        return
+    end
+    if wifi_state() == false then
+        -- Wi-Fi OFF時は取得しない。状況画面には残し、手動実行
+        -- 時だけ理由を出す。自動実行時は静かに見送る。
+        self:_setStatus({
+            phase = "skipped_wifi",
+            checked = 0, downloaded = 0, skipped = 0, failed = 0,
+            fail_reasons = {},
+            wifi_note = "Wi-FiがOFFのため取得しませんでした。"
+                .. "Wi-Fiに接続してからもう一度実行してください。",
+            finished_at = os.time(),
+        })
+        if not opts.quiet then
+            self:showMessage("Koofrから書籍を更新:\n"
+                .. "Wi-FiがOFFのため取得しません。\n"
+                .. "Wi-Fiに接続してからもう一度実行してください。")
+        end
         return
     end
     if not self:isConfigured() then
@@ -1155,9 +1230,26 @@ function KoofrSync:_watchdog(state)
     return false
 end
 
+-- 実行途中でWi-Fiが切れたら安全に中断する。済んだ分の記録は
+-- _finish で保存され、残りは次回同期で再試行される。
+function KoofrSync:_wifiLost(state)
+    if wifi_state() ~= false then return false end
+    if state.current_req and state.current_req.abort then
+        pcall(state.current_req.abort)
+        state.current_req = nil
+    end
+    state.wifi_note = "途中でWi-Fiが切れたため中断しました。"
+        .. "済んだ分は保存済みで、残りは次回に取得します。"
+    self:_fail(state, "Wi-Fiが切れたため中断",
+        "Wi-Fi接続が切れたため中断しました")
+    self:_finish(state, true)
+    return true
+end
+
 -- フォルダを1つずつ走査してEPUB一覧を作る (非同期+ディレイ)
 function KoofrSync:_scanStep(state)
     if self:_watchdog(state) then return end
+    if self:_wifiLost(state) then return end
     local folder = table.remove(state.folders, 1)
     if not folder then
         return self:_filterStep(state, 1)
@@ -1266,6 +1358,7 @@ end
 -- ディレイで進むため、大きな本でも画面は止まらない。
 function KoofrSync:_downloadStep(state)
     if self:_watchdog(state) then return end
+    if self:_wifiLost(state) then return end
     local f = table.remove(state.queue, 1)
     if not f then return self:_finish(state, false) end
     local dir = f.local_path:match("^(.*)/[^/]+$")
@@ -1408,7 +1501,9 @@ function KoofrSync:_finish(state, timed_out)
         return
     end
     local lines = { "Koofrから書籍を更新" }
-    if timed_out then
+    if state.wifi_note then
+        lines[#lines + 1] = state.wifi_note
+    elseif timed_out then
         lines[#lines + 1] = "通信が進まないため中断しました。"
     end
     lines[#lines + 1] = string.format(
@@ -1438,6 +1533,12 @@ end
 ----------------------------------------------------------------------
 
 function KoofrSync:browseRemote(rel)
+    if wifi_state() == false then
+        self:showMessage("Koofrから書籍を更新:\n"
+            .. "Wi-FiがOFFのため取得しません。\n"
+            .. "Wi-Fiに接続してからもう一度実行してください。")
+        return
+    end
     rel = (rel or ""):gsub("^/+", ""):gsub("/+$", "")
     self:showMessage("フォルダ一覧を取得しています…", 2)
     self:listFolderAsync(rel, function(entries, err)
@@ -1569,6 +1670,12 @@ function KoofrSync:chooseLocalFolder()
 end
 
 function KoofrSync:diagnose()
+    if wifi_state() == false then
+        self:showMessage("Koofrから書籍を更新: 診断\n"
+            .. "Wi-FiがOFFのため取得しません。\n"
+            .. "Wi-Fiに接続してからもう一度実行してください。")
+        return
+    end
     self:showMessage("接続を確認しています…", 2)
     self:listFolderAsync("", function(entries, err)
         if not entries then
@@ -1931,6 +2038,7 @@ KoofrSync._internals = {
     new_chunked_decoder = new_chunked_decoder,
     async_http_request = async_http_request,
     ensure_menu_order = ensure_menu_order,
+    wifi_state = wifi_state,
 }
 
 return KoofrSync
