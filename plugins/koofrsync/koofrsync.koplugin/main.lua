@@ -1,12 +1,22 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.3.0
+Koofrから書籍を更新するプラグイン (koofrsync) v0.4.0
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
 Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
 (https://app.koofr.net/dav/) 配下に見える場合は、そのフォルダを
-対象に選ぶことでGoogle Drive上のEPUBを直接取り込める
-(連携フォルダがWebDAVに見えるかは実機確認待ち)。
+対象に選ぶことでGoogle Drive上のEPUBを直接取り込める。
+
+v0.4.0 の変更 (実機で「応答していません」が出たため):
+  - 通信を同期HTTPからノンブロッキングsocketの非同期処理に変えた。
+    接続・TLSハンドシェイク・送信・受信を細かく区切り
+    (1スライス最大約30ms)、合間に50msのディレイを入れてUIへ
+    制御を戻すため、通信待ちで画面が止まらない。
+  - 進捗ポップアップを廃止し、「更新の状況」画面 (タブ) を作った。
+    ツール →「Koofrから書籍を更新」→「更新の状況」でいつでも
+    開け、走査中/ダウンロード中/完了/失敗と件数が分かる。
+    画面を閉じても更新は続く。手動実行時はこの画面が開く。
+    中止手段は無い (カイの指示)。
 
 動作:
   1. PROPFIND (Depth: 1) で対象フォルダ直下の一覧を取得する。
@@ -18,19 +28,12 @@ Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
      失敗しても元のファイルは壊れない。
   4. 端末側のファイルは削除しない (クラウド側で消えても残る)。
   5. 本を読んでいる間 (読書画面から実行、または起動時自動更新) は
-    バックグラウンドで動作する。走査はフォルダごと、ダウンロードは
-    Rangeリクエストで256KBごとに区切り、合間にUIへ制御を戻すため
-    ページ送りや操作を妨げない。進捗ポップアップは出さず、完了時
-    だけ結果を通知する。現在開いている本が更新対象の場合は、
-    読書位置を壊さないため置き換えを後回しにし、次回同期
-    (本を閉じた後) で取り込む。
-  6. ファイルブラウザから手動実行した場合は、進捗ポップアップを
-    走査開始から完了まで1つ出し続け、タップ・キー・タイムアウト
-    では消えない (中止手段なし)。表示は件数のみで題名は列挙しない。
-    通信が長時間進まない場合はソケットのタイムアウトと
+    バックグラウンドで動作し、状況画面は開かず完了時だけ短く
+    通知する。現在開いている本が更新対象の場合は、読書位置を
+    壊さないため置き換えを後回しにし、次回同期 (本を閉じた後)
+    で取り込む。
+  6. 通信が長時間進まない場合は無応答タイムアウトと
     ウォッチドッグで中断し、ロックを必ず解除する。
-    サーバーがRangeリクエストに対応していない場合は、その1冊だけ
-    一括ダウンロードになり、その間は画面が止まることがある。
 
 設定 (ツール →「Koofrから書籍を更新」):
   - メールアドレスとアプリパスワード (Koofrの
@@ -47,6 +50,8 @@ Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
     そのアプリパスワードを削除すれば無効化できる。
   - パスワードはログやエラー表示には出さない。
   - EPUB以外のファイルは対象にしない。
+  - HTTPプロキシ経由の接続には対応していない (従来のssl.httpsも同様)。
+  - 名前解決 (DNS) だけは接続開始時に短く止まることがある。
 
 @module koplugin.KoofrSync
 --]]
@@ -83,10 +88,8 @@ if type(logger.warn) ~= "function" then
     logger = { warn = function() end, info = function() end,
         dbg = function() end, err = function() end }
 end
-local ConfirmBox = safe_require("ui/widget/confirmbox")
 local InfoMessage = safe_require("ui/widget/infomessage")
 local InputDialog = safe_require("ui/widget/inputdialog")
-local InputContainer = safe_require("ui/widget/container/inputcontainer")
 local Menu = safe_require("ui/widget/menu")
 local UIManager = safe_require("ui/uimanager")
 local WidgetContainer = safe_require("ui/widget/container/widgetcontainer")
@@ -99,7 +102,15 @@ end
 local DEFAULT_BASE_URL = "https://app.koofr.net/dav/"
 local MAX_DEPTH = 6
 local MAX_FILES = 5000
-local CHUNK_SIZE = 256 * 1024 -- バックグラウンド分割ダウンロードの単位
+-- 非同期通信の刻み: 1スライスでUIを止める上限と、スライス間の
+-- ディレイ。Androidの「応答していません」は数秒UIが止まると出る
+-- ため、スライスは30ms程度に抑え、合間に必ず制御を戻す。
+local SLICE_BUDGET = 0.03 -- 秒
+local POLL_DELAY = 0.05 -- 秒
+local RECV_SIZE = 16384
+local SLICE_MAX_BYTES = 256 * 1024
+local INACTIVITY_TIMEOUT = 45 -- 秒 (通信が全く進まない場合)
+local MAX_BODY = 32 * 1024 * 1024 -- PROPFIND応答等の上限
 
 local KoofrSync = WidgetContainer:extend{
     name = "koofrsync",
@@ -112,6 +123,14 @@ local KoofrSync = WidgetContainer:extend{
 
 local function trim(s)
     return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function now_seconds()
+    local ok, socket = pcall(require, "socket")
+    if ok and socket and socket.gettime then
+        return socket.gettime()
+    end
+    return os.time()
 end
 
 -- URLのパス部分だけをパーセントエンコードする (既に %XX のものは残す)
@@ -145,7 +164,6 @@ local function parse_http_date(s)
     local d, mon, y, hh, mm, ss =
         s:match("(%d+)%s+(%a+)%s+(%d+)%s+(%d+):(%d+):(%d+)")
     if d and MONTHS[mon] then
-        -- os.time はローカル時刻として解釈するため、UTCとの差を補正する
         local t = os.time{ year = tonumber(y), month = MONTHS[mon],
             day = tonumber(d), hour = tonumber(hh),
             min = tonumber(mm), sec = tonumber(ss), isdst = false }
@@ -201,7 +219,6 @@ local function base64(data)
     if ok and mime and mime.b64 then
         return (mime.b64(data):gsub("%s", ""))
     end
-    -- mime が無い環境向けの素朴な実装
     local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         .. "abcdefghijklmnopqrstuvwxyz0123456789+/"
     local out = {}
@@ -239,7 +256,6 @@ local function needs_update(remote, local_attr, record)
     if not local_attr then return true, "new" end
     if record and remote.etag and record.etag then
         if remote.etag ~= record.etag then return true, "etag" end
-        -- ETagが同じでも端末側サイズが違えば取り直す
         if remote.size and local_attr.size ~= remote.size then
             return true, "size"
         end
@@ -250,9 +266,6 @@ local function needs_update(remote, local_attr, record)
     end
     if remote.mtime and local_attr.modification
             and remote.mtime > local_attr.modification + 2 then
-        -- 端末側の日時が異常 (未来) な場合はこの判定では拾えないが、
-        -- ETag記録があればそちらで拾える。記録が無い初回は
-        -- サイズ一致なら同じものとみなす。
         return true, "mtime"
     end
     if not remote.size and not remote.mtime and not remote.etag then
@@ -272,12 +285,501 @@ local function ensure_dir(path)
         or lfs.attributes(path, "mode") == "directory"
 end
 
-local function defer(fn)
+local function schedule(delay, fn)
     if UIManager.scheduleIn then
-        local ok = pcall(UIManager.scheduleIn, UIManager, 0.02, fn)
-        if ok then return end
+        local ok = pcall(UIManager.scheduleIn, UIManager, delay, fn)
+        if ok then return true end
     end
     fn()
+    return false
+end
+
+local function defer(fn)
+    return schedule(POLL_DELAY, fn)
+end
+
+----------------------------------------------------------------------
+-- 非同期HTTPクライアント (ノンブロッキングsocket + 時間スライス)
+--
+-- 同期HTTP (ssl.https.request) は受信が終わるまでUIスレッドを
+-- 塞ぐため、回線が遅いと「応答していません」になる。ここでは
+-- 接続・TLSハンドシェイク・送信・受信をすべて settimeout(0) で
+-- 行い、UIManager:scheduleIn のディレイを挟んで少しずつ進める。
+----------------------------------------------------------------------
+
+local function parse_url(url)
+    local scheme, host, port, path =
+        url:match("^(https?)://([^/:]+):?(%d*)(/.*)$")
+    if not scheme then
+        scheme, host, port = url:match("^(https?)://([^/:]+):?(%d*)$")
+        path = "/"
+    end
+    if not scheme then return nil end
+    port = tonumber(port) or (scheme == "https" and 443 or 80)
+    return { scheme = scheme, host = host, port = port, path = path }
+end
+
+-- レスポンスヘッダ部を解析する。戻り値: code, headers(小文字キー)
+local function parse_response_head(head)
+    local code = tonumber(head:match("^HTTP/%d%.%d%s+(%d+)"))
+    local headers = {}
+    for line in head:gmatch("[^\r\n]+") do
+        local k, v = line:match("^([^:]+):%s*(.*)$")
+        if k then headers[k:lower()] = trim(v) end
+    end
+    return code, headers
+end
+
+-- chunked transfer-encoding の逐次デコーダ。
+-- feed(data) -> done(bool), err。on_data(chunk) で本文を渡す。
+local function new_chunked_decoder(on_data)
+    local buf = ""
+    local state = "size" -- size / data / crlf / trailer / done
+    local remaining = 0
+    local decoder = {}
+    function decoder:feed(data)
+        if state == "done" then return true end
+        buf = buf .. data
+        while true do
+            if state == "size" then
+                local line_end = buf:find("\r\n", 1, true)
+                if not line_end then return false end
+                local line = buf:sub(1, line_end - 1)
+                buf = buf:sub(line_end + 2)
+                local size = tonumber(line:match("^%s*(%x+)"), 16)
+                if not size then
+                    return false, "chunked応答の解析に失敗しました: "
+                        .. line:sub(1, 80)
+                end
+                if size == 0 then
+                    state = "trailer"
+                else
+                    remaining = size
+                    state = "data"
+                end
+            elseif state == "data" then
+                if #buf == 0 then return false end
+                local take = math.min(#buf, remaining)
+                on_data(buf:sub(1, take))
+                buf = buf:sub(take + 1)
+                remaining = remaining - take
+                if remaining == 0 then state = "crlf" end
+            elseif state == "crlf" then
+                if #buf < 2 then return false end
+                buf = buf:sub(3)
+                state = "size"
+            elseif state == "trailer" then
+                local line_end = buf:find("\r\n", 1, true)
+                if not line_end then return false end
+                local line = buf:sub(1, line_end - 1)
+                buf = buf:sub(line_end + 2)
+                if line == "" then
+                    state = "done"
+                    return true
+                end
+            else
+                return true
+            end
+        end
+    end
+    function decoder:is_done() return state == "done" end
+    return decoder
+end
+
+-- req: { method, url, body, headers(table), dest_path,
+--        on_bytes(n), on_done(body_or_true, code, err) }
+-- 戻り値: 中断用ハンドル { abort = function() end }
+local function async_http_request(req)
+    local handle = { aborted = false }
+    local parsed = parse_url(req.url)
+    if not parsed then
+        schedule(0.01, function()
+            req.on_done(nil, nil, "URLを解釈できません: " .. req.url)
+        end)
+        return handle
+    end
+    local ok_socket, socket = pcall(require, "socket")
+    if not ok_socket or not socket or not socket.tcp then
+        schedule(0.01, function()
+            req.on_done(nil, nil, "通信用モジュール (socket) が読み込めません")
+        end)
+        return handle
+    end
+
+    local conn, file
+    local stage = "connect" -- connect/handshake/send/recv/done
+    local send_data, send_pos = nil, 1
+    local recv_buf = ""
+    local head_done = false
+    local code, headers
+    local body_chunks, body_len = {}, 0
+    local content_remaining = nil
+    local chunked = nil
+    local last_progress = now_seconds()
+    local redirects = req.redirects or 0
+
+    local function cleanup()
+        if file then pcall(function() file:close() end) file = nil end
+        if conn then pcall(function() conn:close() end) conn = nil end
+    end
+    handle.abort = function()
+        handle.aborted = true
+        cleanup()
+        if req.dest_path then os.remove(req.dest_path) end
+    end
+
+    local function fail(err, http_code)
+        if stage == "done" then return end
+        stage = "done"
+        cleanup()
+        if req.dest_path then os.remove(req.dest_path) end
+        req.on_done(nil, http_code, err)
+    end
+
+    local function succeed()
+        if stage == "done" then return end
+        stage = "done"
+        cleanup()
+        if req.dest_path then
+            if code >= 200 and code < 300 then
+                req.on_done(true, code)
+            else
+                os.remove(req.dest_path)
+                req.on_done(nil, code, "HTTP " .. tostring(code))
+            end
+        else
+            local body = table.concat(body_chunks)
+            if code >= 200 and code < 300 then
+                req.on_done(body, code)
+            else
+                local detail = trim(body:gsub("<[^>]+>", " ")):sub(1, 200)
+                req.on_done(nil, code, "HTTP " .. tostring(code)
+                    .. (detail ~= "" and (": " .. detail) or ""))
+            end
+        end
+    end
+
+    local function deliver_body(data)
+        if #data == 0 then return true end
+        last_progress = now_seconds()
+        if req.on_bytes then req.on_bytes(#data) end
+        if req.dest_path then
+            if not file then
+                file = io.open(req.dest_path, "wb")
+                if not file then
+                    fail("保存先ファイルを開けません: " .. req.dest_path)
+                    return false
+                end
+            end
+            local okw, werr = file:write(data)
+            if not okw then
+                fail("ファイルへ書けません: " .. tostring(werr))
+                return false
+            end
+        else
+            body_len = body_len + #data
+            if body_len > MAX_BODY then
+                fail("応答が大きすぎます")
+                return false
+            end
+            body_chunks[#body_chunks + 1] = data
+        end
+        return true
+    end
+
+    -- 受信データを処理する。戻り値: 完了したら true
+    local function feed(data)
+        if not head_done then
+            recv_buf = recv_buf .. data
+            local head_end = recv_buf:find("\r\n\r\n", 1, true)
+            if not head_end then
+                if #recv_buf > 65536 then
+                    fail("応答ヘッダが大きすぎます")
+                    return true
+                end
+                return false
+            end
+            local head = recv_buf:sub(1, head_end - 1)
+            local rest = recv_buf:sub(head_end + 4)
+            recv_buf = ""
+            code, headers = parse_response_head(head)
+            if not code then
+                fail("応答を解釈できません: " .. head:sub(1, 120))
+                return true
+            end
+            head_done = true
+            last_progress = now_seconds()
+            -- リダイレクト (最大3回)。ホストが変わる場合は
+            -- Authorizationを落とす。
+            local location = headers["location"]
+            if location and (code == 301 or code == 302 or code == 303
+                    or code == 307 or code == 308) then
+                if redirects >= 3 then
+                    fail("リダイレクトが多すぎます", code)
+                    return true
+                end
+                local next_url = location
+                if not location:match("^https?://") then
+                    next_url = parsed.scheme .. "://" .. parsed.host
+                        .. (parsed.port ~= (parsed.scheme == "https"
+                            and 443 or 80)
+                            and (":" .. parsed.port) or "")
+                        .. (location:sub(1, 1) == "/" and location
+                            or "/" .. location)
+                end
+                local next_parsed = parse_url(next_url)
+                local next_headers = {}
+                for k, v in pairs(req.headers or {}) do
+                    if not (k:lower() == "authorization" and next_parsed
+                            and next_parsed.host ~= parsed.host) then
+                        next_headers[k] = v
+                    end
+                end
+                stage = "done"
+                cleanup()
+                local next_req = {}
+                for k, v in pairs(req) do next_req[k] = v end
+                next_req.url = next_url
+                next_req.headers = next_headers
+                next_req.redirects = redirects + 1
+                if code == 303 then
+                    next_req.method = "GET"
+                    next_req.body = nil
+                end
+                handle.next = async_http_request(next_req)
+                local orig_abort = handle.abort
+                handle.abort = function()
+                    orig_abort()
+                    if handle.next and handle.next.abort then
+                        handle.next.abort()
+                    end
+                end
+                return true
+            end
+            local te = headers["transfer-encoding"] or ""
+            if te:lower():find("chunked", 1, true) then
+                chunked = new_chunked_decoder(function(chunk)
+                    deliver_body(chunk)
+                end)
+            elseif headers["content-length"] then
+                content_remaining = tonumber(headers["content-length"])
+            end
+            if rest ~= "" then return feed(rest) end
+            if content_remaining == 0 then
+                succeed()
+                return true
+            end
+            return false
+        end
+        -- 本文
+        if chunked then
+            local done, err = chunked:feed(data)
+            if err then fail(err, code) return true end
+            if done then succeed() return true end
+            return false
+        elseif content_remaining then
+            local take = math.min(#data, content_remaining)
+            if not deliver_body(data:sub(1, take)) then return true end
+            content_remaining = content_remaining - take
+            if content_remaining <= 0 then
+                succeed()
+                return true
+            end
+            return false
+        else
+            -- Connection: close まで読む
+            if not deliver_body(data) then return true end
+            return false
+        end
+    end
+
+    local function build_request()
+        local lines = {
+            string.format("%s %s HTTP/1.1", req.method, parsed.path),
+            "Host: " .. parsed.host
+                .. (parsed.port ~= (parsed.scheme == "https" and 443 or 80)
+                    and (":" .. parsed.port) or ""),
+            "Connection: close",
+        }
+        for k, v in pairs(req.headers or {}) do
+            lines[#lines + 1] = k .. ": " .. v
+        end
+        if req.body then
+            lines[#lines + 1] = "Content-Length: " .. #req.body
+        end
+        return table.concat(lines, "\r\n") .. "\r\n\r\n"
+            .. (req.body or "")
+    end
+
+    local step
+    step = function()
+        if handle.aborted or stage == "done" then return end
+        if now_seconds() - last_progress > INACTIVITY_TIMEOUT then
+            fail("通信が" .. INACTIVITY_TIMEOUT
+                .. "秒以上進まないため中断しました", code)
+            return
+        end
+        local slice_start = now_seconds()
+        local slice_bytes = 0
+        -- 1スライス: 最大SLICE_BUDGET秒 / SLICE_MAX_BYTESまで進める
+        while stage ~= "done" and not handle.aborted do
+            if stage == "connect" then
+                if not conn then
+                    local ok_tcp, tcp = pcall(socket.tcp)
+                    if not ok_tcp or not tcp then
+                        fail("ソケットを作れません")
+                        return
+                    end
+                    conn = tcp
+                    conn:settimeout(0)
+                    -- 名前解決だけはここで短く止まることがある
+                    local okc, err = conn:connect(parsed.host, parsed.port)
+                    if okc then
+                        stage = parsed.scheme == "https"
+                            and "handshake" or "send"
+                        if stage == "send" then
+                            send_data = build_request()
+                        end
+                        last_progress = now_seconds()
+                    elseif err == "timeout"
+                            or err == "Operation already in progress"
+                            or err == "already connected" then
+                        if err == "already connected" then
+                            stage = parsed.scheme == "https"
+                                and "handshake" or "send"
+                            if stage == "send" then
+                                send_data = build_request()
+                            end
+                        end
+                        break -- 次のスライスで接続完了を待つ
+                    else
+                        fail("接続に失敗しました: " .. tostring(err))
+                        return
+                    end
+                else
+                    -- 接続完了待ち: 書き込み可能 + getpeernameで判定
+                    local writable = false
+                    if socket.select then
+                        local ok_sel, _, sendt = pcall(socket.select,
+                            nil, { conn }, 0)
+                        writable = ok_sel and sendt and sendt[1] == conn
+                    end
+                    local peer = conn:getpeername()
+                    if peer then
+                        stage = parsed.scheme == "https"
+                            and "handshake" or "send"
+                        if stage == "send" then
+                            send_data = build_request()
+                        end
+                        last_progress = now_seconds()
+                    elseif writable then
+                        fail("接続に失敗しました (相手に届きません)")
+                        return
+                    else
+                        break
+                    end
+                end
+            elseif stage == "handshake" then
+                if not handle._wrapped then
+                    local ok_ssl, ssl = pcall(require, "ssl")
+                    if not ok_ssl or not ssl or not ssl.wrap then
+                        fail("TLS用モジュール (ssl) が読み込めません")
+                        return
+                    end
+                    local wrapped, werr = ssl.wrap(conn, {
+                        mode = "client",
+                        protocol = "any",
+                        verify = "none",
+                        options = { "all", "no_sslv2", "no_sslv3",
+                            "no_tlsv1" },
+                    })
+                    if not wrapped then
+                        fail("TLS接続を作れません: " .. tostring(werr))
+                        return
+                    end
+                    conn = wrapped
+                    handle._wrapped = true
+                    if conn.sni then pcall(conn.sni, conn, parsed.host) end
+                    conn:settimeout(0)
+                end
+                local okh, herr = conn:dohandshake()
+                if okh then
+                    stage = "send"
+                    send_data = build_request()
+                    last_progress = now_seconds()
+                elseif herr == "wantread" or herr == "wantwrite"
+                        or herr == "timeout" then
+                    break -- 次のスライスで再試行
+                else
+                    fail("TLSハンドシェイクに失敗しました: "
+                        .. tostring(herr))
+                    return
+                end
+            elseif stage == "send" then
+                local sent, serr, partial =
+                    conn:send(send_data, send_pos)
+                if sent then
+                    send_pos = sent + 1
+                    last_progress = now_seconds()
+                    if send_pos > #send_data then
+                        stage = "recv"
+                    end
+                elseif serr == "timeout" or serr == "wantwrite"
+                        or serr == "wantread" then
+                    if partial then send_pos = partial + 1 end
+                    break
+                else
+                    fail("送信に失敗しました: " .. tostring(serr))
+                    return
+                end
+            elseif stage == "recv" then
+                local data, rerr, partial = conn:receive(RECV_SIZE)
+                if data then
+                    slice_bytes = slice_bytes + #data
+                    if feed(data) then return end
+                elseif partial and #partial > 0 then
+                    slice_bytes = slice_bytes + #partial
+                    if feed(partial) then return end
+                    if rerr == "closed" then
+                        -- close区切りの本文ならここで完了
+                        if head_done and not chunked
+                                and not content_remaining then
+                            succeed()
+                        else
+                            fail("接続が途中で切れました", code)
+                        end
+                        return
+                    end
+                    break
+                elseif rerr == "timeout" or rerr == "wantread"
+                        or rerr == "wantwrite" then
+                    break
+                elseif rerr == "closed" then
+                    if head_done and not chunked
+                            and not content_remaining then
+                        succeed()
+                    elseif head_done and content_remaining == 0 then
+                        succeed()
+                    else
+                        fail("接続が途中で切れました", code)
+                    end
+                    return
+                else
+                    fail("受信に失敗しました: " .. tostring(rerr), code)
+                    return
+                end
+            end
+            if now_seconds() - slice_start > SLICE_BUDGET
+                    or slice_bytes > SLICE_MAX_BYTES then
+                break
+            end
+        end
+        if stage ~= "done" and not handle.aborted then
+            schedule(POLL_DELAY, step)
+        end
+    end
+    schedule(0.01, step)
+    return handle
 end
 
 ----------------------------------------------------------------------
@@ -312,7 +814,6 @@ function KoofrSync:isConfigured()
         and trim(self:getSetting("local_folder", "")) ~= ""
 end
 
--- 前回同期の記録 (relpath -> {size, mtime, etag})
 function KoofrSync:loadRecords()
     local ok, DataStorage = pcall(require, "datastorage")
     if not ok or not DataStorage then return {} end
@@ -346,106 +847,8 @@ function KoofrSync:saveRecords(records)
 end
 
 ----------------------------------------------------------------------
--- WebDAV通信 (LuaSocket、同期処理)
+-- WebDAV通信 (非同期)
 ----------------------------------------------------------------------
-
--- 戻り値: body_or_true, http_code, error_message
--- dest_path 指定時はファイルへ書いて true を返す。
-function KoofrSync:davRequest(method, url, opts)
-    opts = opts or {}
-    local ok_https, https = pcall(require, "ssl.https")
-    local ok_http, http = pcall(require, "socket.http")
-    local ok_ltn12, ltn12 = pcall(require, "ltn12")
-    if not ok_ltn12 then
-        return nil, nil, "通信用モジュール (ltn12) が読み込めません"
-    end
-    local scheme = url:match("^(https?)://")
-    local client = scheme == "https" and ok_https and https
-        or ok_http and http
-    if not client then
-        return nil, nil, (scheme or "?")
-            .. " 通信用モジュールが読み込めません"
-    end
-    local ok_su, socketutil = pcall(require, "socketutil")
-    if ok_su and socketutil and socketutil.set_timeout then
-        pcall(socketutil.set_timeout, socketutil,
-            socketutil.FILE_BLOCK_TIMEOUT or 15,
-            opts.total_timeout or 300)
-    end
-    local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.3",
-        ["Authorization"] = "Basic " .. base64(
-            trim(self:getSetting("email", "")) .. ":"
-            .. trim(self:getSetting("password", ""))),
-    }
-    if opts.depth ~= nil then
-        headers["Depth"] = tostring(opts.depth)
-    end
-    if opts.range_start ~= nil then
-        headers["Range"] = string.format("bytes=%d-%d",
-            opts.range_start, opts.range_end)
-    end
-    local source
-    if opts.body then
-        headers["Content-Type"] = "application/xml; charset=utf-8"
-        headers["Content-Length"] = tostring(#opts.body)
-        source = ltn12.source.string(opts.body)
-    end
-    local chunks, file, sink
-    if opts.dest_path then
-        file = io.open(opts.dest_path, opts.append and "ab" or "wb")
-        if not file then
-            return nil, nil, "保存先ファイルを開けません: "
-                .. opts.dest_path
-        end
-        -- 受信バイト数を数え、進捗 (state.bytes) と
-        -- ウォッチドッグ用 last_activity を更新する
-        sink = function(chunk, err)
-            if chunk then
-                local okw, werr = file:write(chunk)
-                if not okw then return nil, werr end
-                if opts.on_bytes then opts.on_bytes(#chunk) end
-            elseif err then
-                return nil, err
-            end
-            return 1
-        end
-    else
-        chunks = {}
-        sink = ltn12.sink.table(chunks)
-    end
-    local ok, _, code = pcall(client.request, {
-        url = url,
-        method = method,
-        headers = headers,
-        source = source,
-        sink = sink,
-        redirect = false,
-    })
-    if ok_su and socketutil and socketutil.reset_timeout then
-        pcall(socketutil.reset_timeout, socketutil)
-    end
-    if not ok then
-        if file then pcall(function() file:close() end) end
-        return nil, nil, "通信に失敗しました: " .. tostring(code)
-    end
-    code = tonumber(code)
-    if not code then
-        if file then pcall(function() file:close() end) end
-        return nil, nil, "通信に失敗しました: " .. tostring(code)
-    end
-    if opts.dest_path then
-        if file then pcall(function() file:close() end) end
-        if code >= 200 and code < 300 then return true, code end
-        os.remove(opts.dest_path)
-        return nil, code, "HTTP " .. code
-    end
-    local body = table.concat(chunks)
-    if code >= 200 and code < 300 then return body, code end
-    local detail = trim(body:gsub("<[^>]+>", " ")):sub(1, 200)
-    return nil, code, "HTTP " .. code
-        .. (detail ~= "" and (": " .. detail) or "")
-end
 
 local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
     .. '<propfind xmlns="DAV:"><prop>'
@@ -453,35 +856,187 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
     .. '<getlastmodified/><getetag/>'
     .. '</prop></propfind>'
 
--- フォルダ直下の一覧。rel は base_url 以下の相対パス (末尾 / 任意)。
--- 戻り値: entries or nil, error
-function KoofrSync:listFolder(rel)
+function KoofrSync:authHeaders(extra)
+    local headers = {
+        ["User-Agent"] = "KOReader-KoofrSync/0.4",
+        ["Authorization"] = "Basic " .. base64(
+            trim(self:getSetting("email", "")) .. ":"
+            .. trim(self:getSetting("password", ""))),
+    }
+    for k, v in pairs(extra or {}) do headers[k] = v end
+    return headers
+end
+
+-- フォルダ直下の一覧を非同期で取得する。
+-- callback(entries or nil, err)。戻り値: 中断用ハンドル
+function KoofrSync:listFolderAsync(rel, callback)
     rel = (rel or ""):gsub("^/+", "")
     if rel ~= "" and rel:sub(-1) ~= "/" then rel = rel .. "/" end
     local url = self:baseUrl() .. encode_path(rel)
-    local body, code, err = self:davRequest("PROPFIND", url, {
-        depth = 1, body = PROPFIND_BODY, total_timeout = 60,
-    })
-    if not body then
-        if code == 401 or code == 403 then
-            err = err .. " (メールアドレスかアプリパスワードが"
-                .. "違う可能性があります)"
-        end
-        return nil, err
+    return async_http_request{
+        method = "PROPFIND",
+        url = url,
+        body = PROPFIND_BODY,
+        headers = self:authHeaders{
+            ["Depth"] = "1",
+            ["Content-Type"] = "application/xml; charset=utf-8",
+        },
+        on_done = function(body, code, err)
+            if not body then
+                if code == 401 or code == 403 then
+                    err = tostring(err) .. " (メールアドレスか"
+                        .. "アプリパスワードが違う可能性があります)"
+                end
+                callback(nil, err)
+                return
+            end
+            local entries = parse_propfind(body)
+            local base_path = self:basePath()
+            local result = {}
+            for _, e in ipairs(entries) do
+                local erel = href_to_relpath(e.href, base_path)
+                if erel ~= rel and erel ~= rel:gsub("/$", "") then
+                    e.rel = erel
+                    e.name = erel:gsub("/$", ""):match("([^/]+)$")
+                        or erel
+                    result[#result + 1] = e
+                end
+            end
+            callback(result)
+        end,
+    }
+end
+
+----------------------------------------------------------------------
+-- 更新の状況 (タブ画面) と状態管理
+----------------------------------------------------------------------
+
+function KoofrSync:_setStatus(state)
+    self._status = state
+    if self._status_menu then
+        self:_refreshStatusMenu()
     end
-    local entries = parse_propfind(body)
-    local base_path = self:basePath()
-    local result = {}
-    for _, e in ipairs(entries) do
-        local erel = href_to_relpath(e.href, base_path)
-        -- 自分自身 (対象フォルダそのもの) は除く
-        if erel ~= rel and erel ~= rel:gsub("/$", "") then
-            e.rel = erel
-            e.name = erel:gsub("/$", ""):match("([^/]+)$") or erel
-            result[#result + 1] = e
+end
+
+function KoofrSync:_statusLines()
+    local st = self._status
+    if not st then
+        return { "まだ更新を実行していません" }
+    end
+    local lines = {}
+    local phase_label = {
+        scanning = "走査中",
+        downloading = "ダウンロード中",
+        done = "完了",
+        failed = "失敗・中断",
+    }
+    lines[#lines + 1] = "状態: "
+        .. (phase_label[st.phase] or tostring(st.phase))
+    if st.phase == "scanning" then
+        lines[#lines + 1] = string.format(
+            "フォルダ %d 件確認 / EPUB %d 冊発見",
+            st.folders_done or 0, st.found or 0)
+    end
+    if st.total then
+        local done = st.done or 0
+        local percent = st.total > 0
+            and math.floor(done * 100 / st.total + 0.5) or 100
+        local filled = math.floor(percent / 10 + 0.5)
+        lines[#lines + 1] = string.rep("■", filled)
+            .. string.rep("□", 10 - filled)
+            .. string.format("  %d / %d 冊（%d%%）",
+                done, st.total, percent)
+        if st.bytes and st.bytes > 0 then
+            lines[#lines + 1] = string.format("受信 %.1f MB",
+                st.bytes / 1048576)
         end
     end
-    return result
+    lines[#lines + 1] = string.format(
+        "確認 %d 冊 / 更新 %d 冊 / 変更なし %d 冊 / 失敗 %d 件",
+        st.checked or 0, st.downloaded or 0,
+        st.skipped or 0, st.failed or 0)
+    if st.deferred and st.deferred > 0 then
+        lines[#lines + 1] = string.format(
+            "開いているため後回し: %d 冊", st.deferred)
+    end
+    for reason, n in pairs(st.fail_reasons or {}) do
+        lines[#lines + 1] = string.format("  %s: %d 件", reason, n)
+    end
+    if st.first_error then
+        lines[#lines + 1] = "最初のエラー: " .. st.first_error
+    end
+    if st.finished_at then
+        lines[#lines + 1] = "終了: "
+            .. os.date("%H:%M:%S", st.finished_at)
+    end
+    return lines
+end
+
+function KoofrSync:_statusItems()
+    local items = {}
+    for _, line in ipairs(self:_statusLines()) do
+        items[#items + 1] = {
+            text = line,
+            callback = function() end,
+        }
+    end
+    items[#items + 1] = {
+        text = self._syncing and "更新中です (閉じても続きます)"
+            or "今すぐ更新する",
+        callback = function()
+            if not self._syncing then self:sync() end
+        end,
+    }
+    items[#items + 1] = {
+        text = "閉じる",
+        callback = function()
+            if self._status_menu then
+                UIManager:close(self._status_menu)
+            end
+        end,
+    }
+    return items
+end
+
+function KoofrSync:_refreshStatusMenu()
+    local menu = self._status_menu
+    if not menu then return end
+    if menu.switchItemTable then
+        pcall(menu.switchItemTable, menu,
+            "Koofrから書籍を更新: 状況", self:_statusItems(), 1)
+    end
+end
+
+-- 状況タブを開く。開いている間は1秒ごとに表示を更新し、
+-- 閉じても更新処理は続く。
+function KoofrSync:showStatusTab()
+    if self._status_menu then
+        self:_refreshStatusMenu()
+        return
+    end
+    local menu
+    menu = Menu:new{
+        title = "Koofrから書籍を更新: 状況",
+        item_table = self:_statusItems(),
+        is_popout = false,
+        close_callback = function()
+            if self._status_menu == menu then
+                self._status_menu = nil
+            end
+        end,
+        onMenuSelect = function(_, item)
+            if item.callback then item.callback() end
+            return true
+        end,
+    }
+    self._status_menu = menu
+    UIManager:show(menu)
+    local function tick()
+        if self._status_menu ~= menu then return end
+        self:_refreshStatusMenu()
+        schedule(1, tick)
+    end
+    schedule(1, tick)
 end
 
 ----------------------------------------------------------------------
@@ -495,9 +1050,7 @@ end
 function KoofrSync:sync(opts)
     opts = opts or {}
     if self._syncing then
-        if not opts.quiet then
-            self:showMessage("Koofrから書籍を更新: 実行中です", 3)
-        end
+        if not opts.quiet then self:showStatusTab() end
         return
     end
     if not self:isConfigured() then
@@ -509,11 +1062,12 @@ function KoofrSync:sync(opts)
         end
         return
     end
-    self._syncing = true
     local state = {
+        phase = "scanning",
         folders = { { rel = trim(self:getSetting("remote_folder", "")),
                       depth = 0 } },
         files = {},
+        found = 0,
         checked = 0, downloaded = 0, skipped = 0,
         failed = 0, fail_reasons = {}, first_error = nil,
         records = self:loadRecords(),
@@ -522,126 +1076,29 @@ function KoofrSync:sync(opts)
         remote_root = trim(self:getSetting("remote_folder", ""))
             :gsub("^/+", ""):gsub("/+$", ""),
         quiet = opts.quiet,
-        -- 読書中 (documentが開いている) または自動実行は
-        -- バックグラウンド: ポップアップを出さず完了時だけ通知
+        -- 読書中または自動実行はバックグラウンド: 状況画面を開かず
+        -- 完了時だけ短く通知する
         background = opts.quiet
             or (self.ui ~= nil and self.ui.document ~= nil),
         deferred = 0,
         last_activity = os.time(),
         folders_done = 0,
+        bytes = 0,
     }
     if not ensure_dir(state.local_root) then
-        self._syncing = false
         if not opts.quiet then
             self:showMessage("Koofrから書籍を更新:\n"
                 .. "保存先フォルダを作れません: " .. state.local_root)
         end
         return
     end
-    self:_showProgress(state, "フォルダを確認しています…", true)
+    self._syncing = true
+    self._sync_state = state
+    self:_setStatus(state)
+    if not state.background then
+        self:showStatusTab()
+    end
     defer(function() self:_scanStep(state) end)
-end
-
--- 進捗ポップアップ。走査開始から完了まで出し続け、
--- タップ・キー・タイムアウトでは消えない (dismissable=false、
--- timeoutなし、modal)。更新時は新しい表示を先に出してから
--- 古い方を閉じる。あわせて透明な入力シールドで、表示切り替えの
--- 瞬間も含め下の画面へタップを通さない。
-local InputShield
-if InputContainer and InputContainer.extend then
-    local ok_shield, shield_class = pcall(function()
-        return InputContainer:extend{ modal = true }
-    end)
-    if ok_shield and shield_class then
-        InputShield = shield_class
-        function InputShield:handleEvent(event)
-            if event and (event.handler == "Gesture"
-                    or event.handler == "KeyPress") then
-                return true
-            end
-            return InputContainer.handleEvent(self, event)
-        end
-    end
-end
-
-function KoofrSync:_showShield(state)
-    if state.background or state.shield or not InputShield then return end
-    local ok, shield = pcall(function() return InputShield:new{} end)
-    if ok and shield then
-        state.shield = shield
-        UIManager:show(shield)
-    end
-end
-
-function KoofrSync:_progressText(state, phase)
-    local lines = { "Koofrから書籍を更新", phase }
-    if state.total then
-        local done = state.done or 0
-        local percent = state.total > 0
-            and math.floor(done * 100 / state.total + 0.5) or 100
-        local filled = math.floor(percent / 10 + 0.5)
-        lines[#lines + 1] = string.rep("■", filled)
-            .. string.rep("□", 10 - filled)
-        lines[#lines + 1] = string.format("%d / %d 冊（%d%%）",
-            done, state.total, percent)
-        if state.bytes and state.bytes > 0 then
-            lines[#lines + 1] = string.format("受信 %.1f MB",
-                state.bytes / 1048576)
-        end
-    else
-        lines[#lines + 1] = string.format(
-            "フォルダ %d 件確認 / EPUB %d 冊発見",
-            state.folders_done or 0, #state.files)
-    end
-    lines[#lines + 1] = "終わるまでお待ちください"
-    return table.concat(lines, "\n")
-end
-
-function KoofrSync:_showProgress(state, phase, force)
-    state.last_activity = os.time()
-    if state.background then return end
-    self:_showShield(state)
-    local now = os.time()
-    -- e-inkの再描画を抑えるため1秒に1回まで (最初・最後・
-    -- フェーズ切り替えは force で必ず表示)
-    if not force and state.dialog and now == state.last_shown
-            and not (state.total and (state.done or 0) >= state.total) then
-        return
-    end
-    state.last_shown = now
-    local dialog = InfoMessage:new{
-        text = self:_progressText(state, phase),
-        timeout = nil, -- 自動で消えない
-        dismissable = false, -- タップ/キーで消えない
-        modal = true,
-    }
-    local old = state.dialog
-    state.dialog = dialog
-    UIManager:show(dialog)
-    if old then UIManager:close(old) end
-end
-
-function KoofrSync:_closeProgress(state)
-    if state.dialog then
-        UIManager:close(state.dialog)
-        state.dialog = nil
-    end
-    if state.shield then
-        local shield = state.shield
-        state.shield = nil
-        pcall(function() UIManager:close(shield) end)
-    end
-end
-
--- ウォッチドッグ: 通信・処理が180秒以上進んでいなければ中断する
-function KoofrSync:_watchdog(state)
-    if os.time() - (state.last_activity or 0) > 180 then
-        self:_fail(state, "通信が進まないため中断",
-            "180秒以上進まなかったため中断しました")
-        self:_finish(state, false, true)
-        return true
-    end
-    return false
 end
 
 function KoofrSync:_fail(state, reason, err)
@@ -652,178 +1109,194 @@ function KoofrSync:_fail(state, reason, err)
     end
 end
 
--- フォルダを1つずつ走査してEPUB一覧を作る (時間スライス分割)
+-- ウォッチドッグ: 180秒以上進んでいなければ中断する
+function KoofrSync:_watchdog(state)
+    if os.time() - (state.last_activity or 0) > 180 then
+        if state.current_req and state.current_req.abort then
+            pcall(state.current_req.abort)
+        end
+        self:_fail(state, "通信が進まないため中断",
+            "180秒以上進まなかったため中断しました")
+        self:_finish(state, true)
+        return true
+    end
+    return false
+end
+
+-- フォルダを1つずつ走査してEPUB一覧を作る (非同期+ディレイ)
 function KoofrSync:_scanStep(state)
     if self:_watchdog(state) then return end
     local folder = table.remove(state.folders, 1)
     if not folder then
-        -- 走査完了。更新対象を絞る
-        state.queue = {}
-        for _, f in ipairs(state.files) do
-            local local_path = state.local_root .. "/" .. f.rel_local
-            local attr = lfs.attributes(local_path)
-            local need = needs_update(f, attr, state.records[f.rel])
-            state.checked = state.checked + 1
-            local open_path = self.ui and self.ui.document
-                and self.ui.document.file
-            if need and open_path and open_path == local_path then
-                -- 開いている本を置き換えると読書位置が壊れる恐れが
-                -- あるため後回し。記録も更新しないので、本を閉じた
-                -- 後の次回同期で取り込まれる。
-                state.deferred = state.deferred + 1
-            elseif need then
-                f.local_path = local_path
-                state.queue[#state.queue + 1] = f
+        return self:_filterStep(state, 1)
+    end
+    state.current_req = self:listFolderAsync(folder.rel,
+        function(entries, err)
+            state.current_req = nil
+            state.folders_done = state.folders_done + 1
+            state.last_activity = os.time()
+            if not entries then
+                self:_fail(state, "フォルダ一覧の取得失敗", err)
             else
-                state.skipped = state.skipped + 1
-                -- 記録が無ければ今の状態を記録しておく (次回ETag判定用)
-                if not state.records[f.rel] then
-                    state.records[f.rel] = { size = f.size,
-                        mtime = f.mtime, etag = f.etag }
+                for _, e in ipairs(entries) do
+                    if e.is_dir then
+                        if folder.depth < MAX_DEPTH then
+                            state.folders[#state.folders + 1] =
+                                { rel = e.rel,
+                                  depth = folder.depth + 1 }
+                        end
+                    elseif e.name:lower():match("%.epub$") then
+                        if #state.files < MAX_FILES then
+                            local rel_local = e.rel
+                            if state.remote_root ~= ""
+                                    and rel_local:sub(1,
+                                        #state.remote_root + 1)
+                                        == state.remote_root .. "/" then
+                                rel_local = rel_local:sub(
+                                    #state.remote_root + 2)
+                            end
+                            e.rel_local = rel_local
+                            state.files[#state.files + 1] = e
+                        end
+                    end
                 end
+                state.found = #state.files
             end
-        end
-        state.total = #state.queue
-        state.done = 0
-        if state.total == 0 then
-            return self:_finish(state, false)
-        end
-        state.bytes = 0
-        self:_showProgress(state, "更新分をダウンロードしています…", true)
-        return defer(function() self:_downloadStep(state) end)
-    end
-    self:_showProgress(state, "フォルダを確認しています…")
-    local entries, err = self:listFolder(folder.rel)
-    state.folders_done = state.folders_done + 1
-    state.last_activity = os.time()
-    if not entries then
-        self:_fail(state, "フォルダ一覧の取得失敗", err)
-        return defer(function() self:_scanStep(state) end)
-    end
-    for _, e in ipairs(entries) do
-        if e.is_dir then
-            if folder.depth < MAX_DEPTH then
-                state.folders[#state.folders + 1] =
-                    { rel = e.rel, depth = folder.depth + 1 }
-            end
-        elseif e.name:lower():match("%.epub$") then
-            if #state.files < MAX_FILES then
-                -- 保存先での相対パス (対象フォルダ以下を再現)
-                local rel_local = e.rel
-                if state.remote_root ~= ""
-                        and rel_local:sub(1, #state.remote_root + 1)
-                            == state.remote_root .. "/" then
-                    rel_local = rel_local:sub(#state.remote_root + 2)
-                end
-                e.rel_local = rel_local
-                state.files[#state.files + 1] = e
-            end
-        end
-    end
-    defer(function() self:_scanStep(state) end)
+            self:_setStatus(state)
+            defer(function() self:_scanStep(state) end)
+        end)
 end
 
--- ダウンロードを256KBごとに区切って進める。区切りの合間に
--- UIへ制御を戻すため、読書中でもページ送りを妨げない。
--- サーバーがRangeに対応していない (200で全体が返る) 場合は
--- その1冊は一括で受け取り、完了として扱う。
-function KoofrSync:_downloadStep(state)
+-- 更新対象の絞り込み。冊数が多くても止まらないよう刻む。
+function KoofrSync:_filterStep(state, index)
     if self:_watchdog(state) then return end
-    local cur = state.current
-    if not cur then
-        local f = table.remove(state.queue, 1)
-        if not f then return self:_finish(state, false) end
-        local dir = f.local_path:match("^(.*)/[^/]+$")
-        if dir and not ensure_dir(dir) then
-            self:_fail(state, "保存先フォルダ作成失敗", dir)
-            state.done = state.done + 1
-            self:_showProgress(state, "更新分をダウンロードしています…",
-                #state.queue == 0)
-            return defer(function() self:_downloadStep(state) end)
+    state.queue = state.queue or {}
+    local slice_start = now_seconds()
+    local open_path = self.ui and self.ui.document
+        and self.ui.document.file
+    while index <= #state.files do
+        local f = state.files[index]
+        index = index + 1
+        local local_path = state.local_root .. "/" .. f.rel_local
+        local attr = lfs.attributes(local_path)
+        local need = needs_update(f, attr, state.records[f.rel])
+        state.checked = state.checked + 1
+        if need and open_path and open_path == local_path then
+            -- 開いている本は後回し。記録も更新しないので、
+            -- 本を閉じた後の次回同期で取り込まれる。
+            state.deferred = state.deferred + 1
+        elseif need then
+            f.local_path = local_path
+            state.queue[#state.queue + 1] = f
+        else
+            state.skipped = state.skipped + 1
+            if not state.records[f.rel] then
+                state.records[f.rel] = { size = f.size,
+                    mtime = f.mtime, etag = f.etag }
+            end
         end
-        cur = { file = f, offset = 0, part = f.local_path .. ".part" }
-        os.remove(cur.part)
-        state.current = cur
+        if now_seconds() - slice_start > SLICE_BUDGET then
+            break
+        end
     end
-    local f = cur.file
-    local url = self:baseUrl() .. encode_path(f.rel)
-    local range_start, range_end
-    if f.size and f.size > CHUNK_SIZE then
-        range_start = cur.offset
-        range_end = math.min(f.size - 1, cur.offset + CHUNK_SIZE - 1)
-    end
-    local total_timeout = 180
-    if range_start then
-        total_timeout = 60
-    elseif f.size then
-        total_timeout = math.min(1800,
-            math.max(180, math.floor(f.size / 51200)))
-    end
-    local received = 0
-    local ok, code, err = self:davRequest("GET", url, {
-        dest_path = cur.part, total_timeout = total_timeout,
-        append = cur.offset > 0,
-        range_start = range_start, range_end = range_end,
-        on_bytes = function(n)
-            received = received + n
-            state.bytes = (state.bytes or 0) + n
-            state.last_activity = os.time()
-        end,
-    })
     state.last_activity = os.time()
-    if not ok then
-        os.remove(cur.part)
-        self:_fail(state, "ダウンロード失敗 (HTTP "
-            .. tostring(code or "?") .. ")", err)
-        state.current = nil
-        state.done = state.done + 1
-    elseif range_start and code == 206 then
-        cur.offset = cur.offset + received
-        if received == 0 or cur.offset >= f.size then
-            self:_completeDownload(state, cur)
-        end
-    else
-        -- Rangeなしの一括受信、またはRangeを無視して200で
-        -- 全体が返った場合。そのまま完了として扱う。
-        self:_completeDownload(state, cur)
+    if index <= #state.files then
+        return defer(function() self:_filterStep(state, index) end)
     end
-    self:_showProgress(state, "更新分をダウンロードしています…",
-        state.current == nil and #state.queue == 0)
+    state.total = #state.queue
+    state.done = 0
+    state.phase = "downloading"
+    self:_setStatus(state)
+    if state.total == 0 then
+        return self:_finish(state, false)
+    end
     defer(function() self:_downloadStep(state) end)
 end
 
+-- 1冊ずつ非同期ダウンロードする。受信自体がスライス分割+
+-- ディレイで進むため、大きな本でも画面は止まらない。
+function KoofrSync:_downloadStep(state)
+    if self:_watchdog(state) then return end
+    local f = table.remove(state.queue, 1)
+    if not f then return self:_finish(state, false) end
+    local dir = f.local_path:match("^(.*)/[^/]+$")
+    if dir and not ensure_dir(dir) then
+        self:_fail(state, "保存先フォルダ作成失敗", dir)
+        state.done = state.done + 1
+        self:_setStatus(state)
+        return defer(function() self:_downloadStep(state) end)
+    end
+    local part = f.local_path .. ".part"
+    os.remove(part)
+    local url = self:baseUrl() .. encode_path(f.rel)
+    state.current_req = async_http_request{
+        method = "GET",
+        url = url,
+        headers = self:authHeaders(),
+        dest_path = part,
+        on_bytes = function(n)
+            state.bytes = (state.bytes or 0) + n
+            state.last_activity = os.time()
+        end,
+        on_done = function(ok, code, err)
+            state.current_req = nil
+            state.last_activity = os.time()
+            if not ok then
+                os.remove(part)
+                self:_fail(state, "ダウンロード失敗 (HTTP "
+                    .. tostring(code or "?") .. ")", err)
+            else
+                self:_completeDownload(state, f, part)
+            end
+            state.done = state.done + 1
+            self:_setStatus(state)
+            defer(function() self:_downloadStep(state) end)
+        end,
+    }
+end
+
 -- .part のサイズ照合と置き換え、記録更新
-function KoofrSync:_completeDownload(state, cur)
-    local f = cur.file
-    local attr = lfs.attributes(cur.part)
+function KoofrSync:_completeDownload(state, f, part)
+    local attr = lfs.attributes(part)
     if f.size and attr and attr.size ~= f.size then
-        os.remove(cur.part)
+        os.remove(part)
         self:_fail(state, "サイズ不一致",
             string.format("期待 %d バイト、実際 %d バイト",
                 f.size, attr.size))
-    else
-        os.remove(f.local_path)
-        local renamed, rerr = os.rename(cur.part, f.local_path)
-        if renamed then
-            state.downloaded = state.downloaded + 1
-            state.records[f.rel] = { size = f.size,
-                mtime = f.mtime, etag = f.etag }
-            if f.mtime and lfs.touch then
-                pcall(lfs.touch, f.local_path, f.mtime, f.mtime)
-            end
-        else
-            os.remove(cur.part)
-            self:_fail(state, "置き換え失敗", tostring(rerr))
-        end
+        return
     end
-    state.current = nil
-    state.done = state.done + 1
+    os.remove(f.local_path)
+    local renamed, rerr = os.rename(part, f.local_path)
+    if renamed then
+        state.downloaded = state.downloaded + 1
+        state.records[f.rel] = { size = f.size,
+            mtime = f.mtime, etag = f.etag }
+        if f.mtime and lfs.touch then
+            pcall(lfs.touch, f.local_path, f.mtime, f.mtime)
+        end
+    else
+        os.remove(part)
+        self:_fail(state, "置き換え失敗", tostring(rerr))
+    end
 end
 
-function KoofrSync:_finish(state, cancelled, timed_out)
+function KoofrSync:_finish(state, timed_out)
     self._syncing = false
-    self:_closeProgress(state)
+    self._sync_state = nil
+    state.phase = (timed_out or (state.failed > 0
+        and state.downloaded == 0 and state.checked == 0))
+        and "failed" or "done"
+    state.finished_at = os.time()
     self:saveRecords(state.records)
+    self:_setStatus(state)
+    if state.downloaded > 0 and self.ui and self.ui.file_chooser then
+        pcall(function()
+            self.ui.file_chooser:refreshPath()
+        end)
+    end
+    -- 状況画面を開いている場合はそこで結果が見えるため通知しない。
+    -- 自動実行で変化が無ければ無表示。読書中は完了時だけ短く通知。
+    if self._status_menu then return end
     if state.quiet and state.downloaded == 0 and state.failed == 0 then
         return
     end
@@ -834,7 +1307,9 @@ function KoofrSync:_finish(state, cancelled, timed_out)
         return
     end
     local lines = { "Koofrから書籍を更新" }
-    if timed_out then lines[#lines + 1] = "通信が進まないため中断しました。" end
+    if timed_out then
+        lines[#lines + 1] = "通信が進まないため中断しました。"
+    end
     lines[#lines + 1] = string.format(
         "確認 %d 冊 / 更新 %d 冊 / 変更なし %d 冊 / 失敗 %d 件",
         state.checked, state.downloaded, state.skipped, state.failed)
@@ -849,24 +1324,17 @@ function KoofrSync:_finish(state, cancelled, timed_out)
     if state.first_error then
         lines[#lines + 1] = "最初のエラー: " .. state.first_error
     end
-    self:showMessage(table.concat(lines, "\n"),
-        state.background and 5 or nil)
-    if state.downloaded > 0 and self.ui and self.ui.file_chooser then
-        pcall(function()
-            self.ui.file_chooser:refreshPath()
-        end)
-    end
+    self:showMessage(table.concat(lines, "\n"), 5)
 end
 
 ----------------------------------------------------------------------
--- 対象フォルダ選択 (WebDAVをたどる)
+-- 対象フォルダ選択 (WebDAVをたどる、非同期)
 ----------------------------------------------------------------------
 
 function KoofrSync:browseRemote(rel)
     rel = (rel or ""):gsub("^/+", ""):gsub("/+$", "")
     self:showMessage("フォルダ一覧を取得しています…", 2)
-    defer(function()
-        local entries, err = self:listFolder(rel)
+    self:listFolderAsync(rel, function(entries, err)
         if not entries then
             self:showMessage("フォルダ一覧を取得できませんでした:\n"
                 .. tostring(err))
@@ -996,8 +1464,7 @@ end
 
 function KoofrSync:diagnose()
     self:showMessage("接続を確認しています…", 2)
-    defer(function()
-        local entries, err = self:listFolder("")
+    self:listFolderAsync("", function(entries, err)
         if not entries then
             self:showMessage("Koofrから書籍を更新: 診断\n"
                 .. "ルート一覧の取得に失敗しました:\n"
@@ -1021,9 +1488,29 @@ end
 
 function KoofrSync:addToMainMenu(menu_items)
     menu_items.koofr_sync = {
-        text = "Koofrから書籍を更新",
+        text_func = function()
+            if self._syncing and self._status then
+                local st = self._status
+                if st.total then
+                    return string.format(
+                        "Koofrから書籍を更新 (更新中 %d/%d冊)",
+                        st.done or 0, st.total)
+                end
+                return "Koofrから書籍を更新 (走査中)"
+            end
+            return "Koofrから書籍を更新"
+        end,
         sorting_hint = "tools",
         sub_item_table = {
+            {
+                text_func = function()
+                    if self._syncing then
+                        return "更新の状況を見る (更新中)"
+                    end
+                    return "更新の状況を見る"
+                end,
+                callback = function() self:showStatusTab() end,
+            },
             {
                 text = "今すぐ更新する",
                 callback = function() self:sync() end,
@@ -1103,14 +1590,14 @@ function KoofrSync:addToMainMenu(menu_items)
                         .. "それを選べます)。\n"
                         .. "4. 保存先フォルダを選び、「今すぐ更新"
                         .. "する」を実行します。\n\n"
-                        .. "更新があったEPUBだけをダウンロードし、"
-                        .. "端末側のファイルは削除しません。"
-                        .. "本を読んでいる間に実行した場合は、"
-                        .. "ページ送りを妨げずに裏で進み、完了時"
-                        .. "だけ結果が出ます。開いている本の更新は"
-                        .. "閉じた後の次回同期で取り込みます。"
-                        .. "アプリパスワードは設定ファイルに平文で"
-                        .. "保存されます。")
+                        .. "更新の進み具合は「更新の状況を見る」画面"
+                        .. "で確認できます。画面を閉じても更新は"
+                        .. "続きます。本を読んでいる間に実行した"
+                        .. "場合は裏で進み、完了時だけ結果が出ます。"
+                        .. "開いている本の更新は閉じた後の次回同期"
+                        .. "で取り込みます。端末側のファイルは削除"
+                        .. "しません。アプリパスワードは設定"
+                        .. "ファイルに平文で保存されます。")
                 end,
             },
         },
@@ -1120,8 +1607,6 @@ end
 function KoofrSync:init()
     self.ui.menu:registerToMainMenu(self)
     if self:getSetting("auto_on_start", false) and self:isConfigured() then
-        -- 起動直後の重さを避けて遅らせる。静かに実行し、
-        -- 更新があった時だけ結果を出す。
         if UIManager.scheduleIn then
             pcall(UIManager.scheduleIn, UIManager, 20, function()
                 self:sync{ quiet = true }
@@ -1139,6 +1624,10 @@ KoofrSync._internals = {
     encode_path = encode_path,
     decode_path = decode_path,
     base64 = base64,
+    parse_url = parse_url,
+    parse_response_head = parse_response_head,
+    new_chunked_decoder = new_chunked_decoder,
+    async_http_request = async_http_request,
 }
 
 return KoofrSync
