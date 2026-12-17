@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.5
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.6
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -15,6 +15,15 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 進捗ポップアップを廃止し、「更新の状況」画面を作った。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
+
+v0.6.6 の変更 (「通信が45秒以上進まなかった」実機報告への対応):
+  - 無応答45秒や途中で接続が切れた場合は、失敗で終わらせず
+    接続を張り直して最大2回再試行する。ダウンロードは一時
+    ファイルの続きからRangeで受け、サーバーがRange非対応なら
+    その1冊だけ最初から受け直す。フォルダ一覧も再試行する。
+  - 状況画面とチェックポイントに、途中の本の受信量と通信の
+    再試行回数を表示する。再試行しても駄目な本は従来どおり
+    失敗として記録され、済んだ分は保存、残りは次回再試行。
 
 v0.6.5 の変更 (更新中に落ちた実機報告への対応。機能は変えていない):
   - 処理の途中経過を端末に小さな記録 (チェックポイント) として
@@ -173,6 +182,11 @@ local POLL_DELAY = 0.05 -- 秒
 local RECV_SIZE = 8192
 local SLICE_MAX_BYTES = 128 * 1024
 local INACTIVITY_TIMEOUT = 45 -- 秒 (通信が全く進まない場合)
+-- 進まなくなったら接続を張り直して再試行する回数と待ち時間。
+-- サーバー側 (連携先の取得等) の待ちで45秒止まることがあるため、
+-- 1回の無応答でその本/フォルダを失敗にしない。
+local MAX_RETRIES = 2
+local RETRY_DELAYS = { 2, 5 } -- 秒
 -- PROPFIND応答の上限。1フォルダ分の一覧なので数MBあれば十分で、
 -- 異常な応答でメモリを圧迫しないようにする。
 local MAX_PROPFIND_BODY = 4 * 1024 * 1024
@@ -509,7 +523,8 @@ end
 -- req: { method, url, body, headers(table), dest_path,
 --        on_bytes(n), on_done(body_or_true, code, err) }
 -- 戻り値: 中断用ハンドル { abort = function() end }
-local function async_http_request(req)
+local async_http_request -- 前方宣言 (再試行ラッパー)
+local function async_http_request_once(req)
     local handle = { aborted = false }
     -- コールバックの例外で後片付けが止まらないよう包む。
     -- 同期側のコールバックは自前でもpcallして終了処理を通す。
@@ -551,7 +566,10 @@ local function async_http_request(req)
     local head_done = false
     local code, headers
     local body_chunks, body_len = {}, 0
-    local received_len = 0
+    -- 続きから受ける場合 (Range) は既に一時ファイルにある分
+    local resume_from = req.dest_path and (req.resume_from or 0) or 0
+    local received_len = resume_from
+    local append_mode = false
     -- 受信上限: 期待サイズが分かればそれを超えた時点で中断。
     -- 分からなければダウンロードは1GB、本文 (PROPFIND等) は
     -- 数MBを上限にする。
@@ -588,12 +606,21 @@ local function async_http_request(req)
         if req.dest_path then os.remove(req.dest_path) end
     end
 
-    local function fail(err, http_code)
+    local function fail(err, http_code, retryable, reset_part)
         if stage == "done" then return end
+        local failed_stage = stage
         stage = "done"
         cleanup()
-        if req.dest_path then os.remove(req.dest_path) end
-        call_on_done(nil, http_code, err)
+        -- 再試行する場合は一時ファイルを残し、続きから受ける。
+        if req.dest_path and not req.keep_dest_on_fail then
+            os.remove(req.dest_path)
+        end
+        call_on_done(nil, http_code, err, {
+            stage = failed_stage,
+            received_len = received_len,
+            retryable = retryable and true or false,
+            reset_part = reset_part and true or false,
+        })
     end
 
     local function succeed()
@@ -601,7 +628,10 @@ local function async_http_request(req)
         stage = "done"
         cleanup()
         if req.dest_path then
-            if code >= 200 and code < 300 then
+            if (code >= 200 and code < 300)
+                    or (code == 416 and resume_from > 0
+                        and req.expected_size
+                        and resume_from >= req.expected_size) then
                 call_on_done(true, code)
             else
                 os.remove(req.dest_path)
@@ -639,7 +669,8 @@ local function async_http_request(req)
         end
         if req.dest_path then
             if not file then
-                file = io.open(req.dest_path, "wb")
+                file = io.open(req.dest_path,
+                    append_mode and "ab" or "wb")
                 if not file then
                     fail("保存先ファイルを開けません: " .. req.dest_path)
                     return false
@@ -682,6 +713,12 @@ local function async_http_request(req)
             end
             head_done = true
             last_progress = now_seconds()
+            if code == 416 and resume_from > 0
+                    and req.expected_size
+                    and resume_from >= req.expected_size then
+                succeed()
+                return true
+            end
             -- リダイレクト (最大3回)。ホストが変わる場合は
             -- Authorizationを落とす。
             local location = headers["location"]
@@ -720,7 +757,7 @@ local function async_http_request(req)
                     next_req.body = nil
                 end
                 local ok_next, next_handle = pcall(
-                    async_http_request, next_req)
+                    async_http_request_once, next_req)
                 if not ok_next then
                     if req.dest_path then os.remove(req.dest_path) end
                     call_on_done(nil, code,
@@ -738,6 +775,31 @@ local function async_http_request(req)
                 end
                 return true
             end
+            -- 続きから受ける要求への応答確認。
+            if resume_from > 0 then
+                if code == 206 then
+                    local range_start = tonumber(
+                        (headers["content-range"] or "")
+                        :match("bytes%s+(%d+)%-"))
+                    if range_start ~= resume_from then
+                        fail("続きからの取得位置が合いません"
+                            .. " (Content-Range: "
+                            .. tostring(headers["content-range"])
+                            .. ")", code, true, true)
+                        return true
+                    end
+                    append_mode = true
+                elseif code >= 200 and code < 300 then
+                    -- サーバーがRangeを受け付けず最初から送る形。
+                    -- 一時ファイルを作り直してこの応答をそのまま使う。
+                    if req.on_restart then
+                        pcall(req.on_restart, resume_from)
+                    end
+                    resume_from = 0
+                    received_len = 0
+                    append_mode = false
+                end
+            end
             local te = headers["transfer-encoding"] or ""
             if te:lower():find("chunked", 1, true) then
                 chunked = new_chunked_decoder(function(chunk)
@@ -746,7 +808,8 @@ local function async_http_request(req)
             elseif headers["content-length"] then
                 content_remaining = tonumber(headers["content-length"])
             end
-            if content_remaining and content_remaining > max_bytes then
+            if content_remaining
+                    and received_len + content_remaining > max_bytes then
                 fail(string.format(
                     "受信サイズが上限を超えています"
                     .. " (Content-Length %d バイト、上限 %d バイト)",
@@ -793,6 +856,10 @@ local function async_http_request(req)
         for k, v in pairs(req.headers or {}) do
             lines[#lines + 1] = k .. ": " .. v
         end
+        if resume_from > 0 then
+            lines[#lines + 1] = "Range: bytes="
+                .. resume_from .. "-"
+        end
         if req.body then
             lines[#lines + 1] = "Content-Length: " .. #req.body
         end
@@ -805,7 +872,7 @@ local function async_http_request(req)
         if handle.aborted or stage == "done" then return end
         if now_seconds() - last_progress > INACTIVITY_TIMEOUT then
             fail("通信が" .. INACTIVITY_TIMEOUT
-                .. "秒以上進まないため中断しました", code)
+                .. "秒以上進まないため中断しました", code, true)
             return
         end
         local slice_start = now_seconds()
@@ -826,7 +893,7 @@ local function async_http_request(req)
                     local ok_call, okc, err = pcall(conn.connect,
                         conn, parsed.host, parsed.port)
                     if not ok_call then
-                        fail("接続に失敗しました: " .. tostring(okc))
+                        fail("接続に失敗しました: " .. tostring(okc), nil, true)
                         return
                     end
                     if okc then
@@ -848,7 +915,7 @@ local function async_http_request(req)
                         end
                         break -- 次のスライスで接続完了を待つ
                     else
-                        fail("接続に失敗しました: " .. tostring(err))
+                        fail("接続に失敗しました: " .. tostring(err), nil, true)
                         return
                     end
                 else
@@ -869,7 +936,7 @@ local function async_http_request(req)
                         end
                         last_progress = now_seconds()
                     elseif writable then
-                        fail("接続に失敗しました (相手に届きません)")
+                        fail("接続に失敗しました (相手に届きません)", nil, true)
                         return
                     else
                         break
@@ -908,7 +975,7 @@ local function async_http_request(req)
                 local ok_call, okh, herr = pcall(conn.dohandshake, conn)
                 if not ok_call then
                     fail("TLSハンドシェイクに失敗しました: "
-                        .. tostring(okh))
+                        .. tostring(okh), nil, true)
                     return
                 end
                 if okh then
@@ -920,7 +987,7 @@ local function async_http_request(req)
                     break -- 次のスライスで再試行
                 else
                     fail("TLSハンドシェイクに失敗しました: "
-                        .. tostring(herr))
+                        .. tostring(herr), nil, true)
                     return
                 end
             elseif stage == "send" then
@@ -931,7 +998,7 @@ local function async_http_request(req)
                 local ok_call, sent, serr, partial = pcall(conn.send,
                     conn, send_data, send_pos)
                 if not ok_call then
-                    fail("送信に失敗しました: " .. tostring(sent))
+                    fail("送信に失敗しました: " .. tostring(sent), nil, true)
                     return
                 end
                 if sent then
@@ -945,7 +1012,7 @@ local function async_http_request(req)
                     if partial then send_pos = partial + 1 end
                     break
                 else
-                    fail("送信に失敗しました: " .. tostring(serr))
+                    fail("送信に失敗しました: " .. tostring(serr), nil, true)
                     return
                 end
             elseif stage == "recv" then
@@ -956,13 +1023,15 @@ local function async_http_request(req)
                 local ok_call, data, rerr, partial = pcall(conn.receive,
                     conn, RECV_SIZE)
                 if not ok_call then
-                    fail("受信に失敗しました: " .. tostring(data), code)
+                    fail("受信に失敗しました: " .. tostring(data), code, true)
                     return
                 end
                 if data then
+                    last_progress = now_seconds()
                     slice_bytes = slice_bytes + #data
                     if feed(data) then return end
                 elseif partial and #partial > 0 then
+                    last_progress = now_seconds()
                     slice_bytes = slice_bytes + #partial
                     if feed(partial) then return end
                     if rerr == "closed" then
@@ -971,7 +1040,7 @@ local function async_http_request(req)
                                 and not content_remaining then
                             succeed()
                         else
-                            fail("接続が途中で切れました", code)
+                            fail("接続が途中で切れました", code, true)
                         end
                         return
                     end
@@ -986,11 +1055,11 @@ local function async_http_request(req)
                     elseif head_done and content_remaining == 0 then
                         succeed()
                     else
-                        fail("接続が途中で切れました", code)
+                        fail("接続が途中で切れました", code, true)
                     end
                     return
                 else
-                    fail("受信に失敗しました: " .. tostring(rerr), code)
+                    fail("受信に失敗しました: " .. tostring(rerr), code, true)
                     return
                 end
             end
@@ -1020,6 +1089,83 @@ local function async_http_request(req)
     if not schedule(0.01, step) then
         fail("処理の予約に失敗したため中断しました (scheduleIn)")
     end
+    return handle
+end
+
+-- 再試行ラッパー: 通信が進まない/途中で切れた場合は接続を
+-- 張り直して再試行する。ダウンロードは一時ファイルの続きから
+-- Rangeで受け、サーバーがRange非対応ならその1冊だけ最初から
+-- 受け直す。HTTPエラー等の再試行しても直らない失敗はそのまま返す。
+async_http_request = function(req)
+    local handle = { aborted = false }
+    local attempt = 0
+    local current = nil
+    handle.abort = function()
+        handle.aborted = true
+        if current and current.abort then
+            pcall(current.abort)
+        end
+        if req.dest_path then os.remove(req.dest_path) end
+    end
+    local function start()
+        if handle.aborted then return end
+        attempt = attempt + 1
+        local attempt_req = {}
+        for k, v in pairs(req) do attempt_req[k] = v end
+        attempt_req.keep_dest_on_fail = true
+        if req.dest_path and attempt > 1 then
+            local attr = lfs and lfs.attributes(req.dest_path)
+            attempt_req.resume_from = attr and attr.size or 0
+            if req.expected_size
+                    and attempt_req.resume_from > req.expected_size then
+                os.remove(req.dest_path)
+                attempt_req.resume_from = 0
+            end
+        end
+        attempt_req.on_done = function(result, code, err, info)
+            if handle.aborted then return end
+            if not result and info and info.retryable
+                    and attempt <= MAX_RETRIES then
+                if info.reset_part and req.dest_path then
+                    os.remove(req.dest_path)
+                end
+                local resume = 0
+                if req.dest_path then
+                    local attr = lfs
+                        and lfs.attributes(req.dest_path)
+                    resume = attr and attr.size or 0
+                end
+                if req.on_retry then
+                    pcall(req.on_retry, attempt, err, resume,
+                        info.stage)
+                end
+                local delay = RETRY_DELAYS[attempt] or 5
+                if not schedule(delay, start) then
+                    if req.dest_path then
+                        os.remove(req.dest_path)
+                    end
+                    req.on_done(nil, code,
+                        tostring(err)
+                        .. " (再試行の予約にも失敗しました)",
+                        info)
+                end
+                return
+            end
+            if not result and req.dest_path then
+                os.remove(req.dest_path)
+            end
+            req.on_done(result, code, err, info)
+        end
+        local ok, h = pcall(async_http_request_once, attempt_req)
+        if not ok then
+            if req.dest_path then os.remove(req.dest_path) end
+            req.on_done(nil, nil,
+                "通信の開始に失敗しました: " .. tostring(h))
+            return
+        end
+        current = h
+    end
+    start()
     return handle
 end
 
@@ -1121,7 +1267,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.5",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.6",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -1132,7 +1278,7 @@ end
 
 -- フォルダ直下の一覧を非同期で取得する。
 -- callback(entries or nil, err)。戻り値: 中断用ハンドル
-function KoofrSync:listFolderAsync(rel, callback, on_stage)
+function KoofrSync:listFolderAsync(rel, callback, on_stage, on_retry)
     rel = (rel or ""):gsub("^/+", "")
     if rel ~= "" and rel:sub(-1) ~= "/" then rel = rel .. "/" end
     local url = self:baseUrl() .. encode_path(rel)
@@ -1142,6 +1288,7 @@ function KoofrSync:listFolderAsync(rel, callback, on_stage)
         body = PROPFIND_BODY,
         max_bytes = MAX_PROPFIND_BODY,
         on_stage = on_stage,
+        on_retry = on_retry,
         headers = self:authHeaders{
             ["Depth"] = "1",
             ["Content-Type"] = "application/xml; charset=utf-8",
@@ -1208,7 +1355,8 @@ local function save_checkpoint_table(t)
         "total", "done", "downloaded", "skipped", "failed",
         "deferred", "duplicates", "bytes", "current_size",
         "current_received", "started_at", "updated_at",
-        "finished_at", "first_error",
+        "finished_at", "first_error", "retries",
+        "current_attempt",
     }
     local lines = { "return {\n" }
     for _, k in ipairs(fields) do
@@ -1278,6 +1426,8 @@ function KoofrSync:_checkpoint(state, force)
         updated_at = os.time(),
         finished_at = state.finished_at,
         first_error = state.first_error,
+        retries = state.retries,
+        current_attempt = state.current_attempt,
         finished = state.finished and true or false,
     })
 end
@@ -1347,6 +1497,16 @@ function KoofrSync:_statusLines()
         lines[#lines + 1] = string.format(
             "フォルダ %d 件確認 / EPUB %d 冊発見",
             st.folders_done or 0, st.found or 0)
+    end
+    if st.phase == "downloading" and st.current_size then
+        lines[#lines + 1] = string.format(
+            "途中の本: 受信 %.1f / %.1f MB",
+            (st.current_received or 0) / 1048576,
+            st.current_size / 1048576)
+    end
+    if st.retries and st.retries > 0 then
+        lines[#lines + 1] = string.format(
+            "通信の再試行: %d 回", st.retries)
     end
     if st.total then
         local done = st.done or 0
@@ -1725,6 +1885,8 @@ function KoofrSync:_syncImpl(opts)
         started_at = os.time(),
         current_size = nil,
         current_received = nil,
+        retries = 0,
+        current_attempt = nil,
     }
     state.folders_seen[state.remote_root] = true
     local ok_dir, dir_result = pcall(ensure_dir, state.local_root)
@@ -1906,7 +2068,17 @@ function KoofrSync:_scanStep(state)
             end
         end, function(stage_name)
             state.detail = "フォルダ一覧の取得 (" .. stage_name .. ")"
+            state.last_activity = os.time()
             self:_checkpoint(state, false)
+        end, function(attempt, err)
+            state.retries = (state.retries or 0) + 1
+            state.current_attempt = attempt + 1
+            state.last_activity = os.time()
+            state.detail = string.format(
+                "フォルダ一覧の取得を再試行中 (%d回目): %s",
+                attempt, tostring(err))
+            self:_checkpoint(state, true)
+            self:_setStatus(state)
         end)
 end
 
@@ -2025,6 +2197,26 @@ function KoofrSync:_downloadStep(state)
                 (state.done or 0) + 1, state.total or 0,
                 labels[stage_name] or stage_name)
             self:_checkpoint(state, false)
+        end,
+        on_restart = function(prev_bytes)
+            -- Range非対応で最初から受け直す分を差し引く
+            state.bytes = math.max(0,
+                (state.bytes or 0) - (prev_bytes or 0))
+            state.current_received = 0
+            self:_checkpoint(state, true)
+        end,
+        on_retry = function(attempt, err, resume)
+            state.retries = (state.retries or 0) + 1
+            state.current_attempt = attempt + 1
+            state.current_received = resume or 0
+            state.last_activity = os.time()
+            state.detail = string.format(
+                "ダウンロード %d/%d冊目を再試行中 (%d回目、"
+                .. "受信 %.1f MBから): %s",
+                (state.done or 0) + 1, state.total or 0,
+                attempt, (resume or 0) / 1048576, tostring(err))
+            self:_checkpoint(state, true)
+            self:_setStatus(state)
         end,
         on_bytes = function(n)
             state.bytes = (state.bytes or 0) + n
@@ -2200,6 +2392,7 @@ function KoofrSync:_finish(state, timed_out)
         date_restore_failed = state.date_restore_failed,
         fail_reasons = state.fail_reasons,
         first_error = state.first_error,
+        retries = state.retries,
         wifi_note = state.wifi_note,
         finished_at = state.finished_at,
         detail = state.detail,
@@ -2248,6 +2441,10 @@ function KoofrSync:_finish(state, timed_out)
         lines[#lines + 1] = string.format(
             "最後に読んだ日付を戻せなかった: %d 冊",
             state.date_restore_failed)
+    end
+    if state.retries and state.retries > 0 then
+        lines[#lines + 1] = string.format(
+            "通信の再試行: %d 回", state.retries)
     end
     for reason, n in pairs(state.fail_reasons) do
         lines[#lines + 1] = string.format("  %s: %d 件", reason, n)
