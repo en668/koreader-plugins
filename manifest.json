@@ -1,6 +1,6 @@
 {
   "manifest_version": 1,
-  "generated_at": "2026-12-15",
+  "generated_at": "2026-12-17",
   "plugins": [
     {
       "name": "unifysettings",
@@ -61,10 +61,10 @@
     {
       "name": "pluginupdater",
       "fullname": "自作プラグインの更新",
-      "version": "1.7.0",
+      "version": "1.8.0",
       "zip_url": "pluginupdater.koplugin.zip",
-      "sha256": "6c44345a03edab7d7529f8918d4db005e1ad92eb0a0aeb6b885b86c012e76066",
-      "notes": "更新対象に未翻訳部分の日本語化（jatranslation）を追加し、対象を8件に拡大"
+      "sha256": "e1bfba4c3d8d097fe7895c74555186b9fdfa6e2767e43a32d02eba8c171948e1",
+      "notes": "更新対象をマニフェストから読む形に変更し、新しいプラグインを公開するだけで自動で対象に増えるようにした。未導入は「新しく入れる」として区別し、自動では入れない。新規公開時は自動確認で1回だけ知らせる"
     }
   ]
 }
