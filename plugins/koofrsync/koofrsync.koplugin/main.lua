@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.4.1
+Koofrから書籍を更新するプラグイン (koofrsync) v0.4.2
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -13,8 +13,9 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
     (1スライス最大約30ms)、合間に50msのディレイを入れてUIへ
     制御を戻すため、通信待ちで画面が止まらない。
   - 進捗ポップアップを廃止し、「更新の状況」画面 (タブ) を作った。
-    ツール →「Koofrから書籍を更新」→「更新の状況」でいつでも
-    開け、走査中/ダウンロード中/完了/失敗と件数が分かる。
+    ≡タブの先頭の「Koofr更新の状況」からいつでも開け、
+    走査中/ダウンロード中/完了/失敗と件数が分かる。
+    ツールタブでも「Koofrから書籍を更新」が先頭に来る。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
 
@@ -1515,10 +1516,109 @@ function KoofrSync:diagnose()
     end)
 end
 
+
+----------------------------------------------------------------------
+-- メニュー配置: 状況入口をタブの先頭へ
+----------------------------------------------------------------------
+-- ≡ (main) タブの先頭に「Koofr更新の状況」を直接置き、
+-- ツール (tools) タブでも「Koofrから書籍を更新」を先頭に置く。
+-- ユーザー設定のメニュー順序で既定リストが置き換えられても
+-- 先頭に来るよう、MenuSorter:sort の直前に入れ直す
+-- (著者・著書検索プラグインの🔎タブ先頭の型)。
+local MENU_KEY = "koofr_sync"
+local STATUS_MENU_KEY = "koofr_sync_status"
+
+local function remove_from_list(list, key)
+    for i = #list, 1, -1 do
+        if list[i] == key then table.remove(list, i) end
+    end
+end
+
+local function remove_from_other_tabs(order, keep_tab, key)
+    for tab_key, list in pairs(order) do
+        if tab_key ~= keep_tab and tab_key ~= "KOMenu:menu_buttons"
+                and type(list) == "table" then
+            remove_from_list(list, key)
+        end
+    end
+end
+
+local function ensure_first(order, tab, key)
+    if type(order) ~= "table" or type(order[tab]) ~= "table" then
+        return false
+    end
+    remove_from_other_tabs(order, tab, key)
+    remove_from_list(order[tab], key)
+    table.insert(order[tab], 1, key)
+    return true
+end
+
+local function ensure_menu_order(order)
+    if type(order) ~= "table" then return false end
+    local ok_main = ensure_first(order, "main", STATUS_MENU_KEY)
+    local ok_tools = ensure_first(order, "tools", MENU_KEY)
+    return ok_main or ok_tools
+end
+
+local function ensure_default_orders()
+    local ok_r, reader_order = pcall(require,
+        "ui/elements/reader_menu_order")
+    if ok_r then ensure_menu_order(reader_order) end
+    local ok_f, fm_order = pcall(require,
+        "ui/elements/filemanager_menu_order")
+    if ok_f then ensure_menu_order(fm_order) end
+end
+
+local function hook_menu_sorter()
+    local ok, MenuSorter = pcall(require, "ui/menusorter")
+    if not ok or type(MenuSorter) ~= "table"
+            or type(MenuSorter.sort) ~= "function" then
+        return false
+    end
+    if MenuSorter._koofrsync_hooked then return true end
+    local original_sort = MenuSorter.sort
+    MenuSorter.sort = function(sorter, item_table, order, ...)
+        if type(item_table) == "table"
+                and (item_table[MENU_KEY]
+                    or item_table[STATUS_MENU_KEY]) then
+            local ok_ensure, err = pcall(ensure_menu_order, order)
+            if not ok_ensure then
+                logger.warn("KoofrSync: menu order fix failed", err)
+            end
+        end
+        return original_sort(sorter, item_table, order, ...)
+    end
+    MenuSorter._koofrsync_hooked = true
+    return true
+end
+
+pcall(ensure_default_orders)
+pcall(hook_menu_sorter)
+
 function KoofrSync:addToMainMenu(menu_items)
-    menu_items.koofr_sync = {
+    if type(menu_items) ~= "table" then return end
+    pcall(ensure_default_orders)
+    pcall(hook_menu_sorter)
+    -- ≡タブ先頭の直接入口: タップで状況画面が開く
+    menu_items[STATUS_MENU_KEY] = {
         text_func = function()
-            if self._syncing and self._status then
+            if self._syncing and type(self._status) == "table" then
+                local st = self._status
+                if st.total then
+                    return string.format(
+                        "Koofr更新の状況 (更新中 %d/%d冊)",
+                        st.done or 0, st.total)
+                end
+                return "Koofr更新の状況 (走査中)"
+            end
+            return "Koofr更新の状況"
+        end,
+        sorting_hint = "main",
+        callback = function() self:showStatusTab() end,
+    }
+    menu_items[MENU_KEY] = {
+        text_func = function()
+            if self._syncing and type(self._status) == "table" then
                 local st = self._status
                 if st.total then
                     return string.format(
@@ -1619,7 +1719,7 @@ function KoofrSync:addToMainMenu(menu_items)
                         .. "それを選べます)。\n"
                         .. "4. 保存先フォルダを選び、「今すぐ更新"
                         .. "する」を実行します。\n\n"
-                        .. "更新の進み具合は「更新の状況を見る」画面"
+                        .. "更新の進み具合は≡タブ先頭の「Koofr更新の状況」画面"
                         .. "で確認できます。画面を閉じても更新は"
                         .. "続きます。本を読んでいる間に実行した"
                         .. "場合は裏で進み、完了時だけ結果が出ます。"
@@ -1634,6 +1734,8 @@ function KoofrSync:addToMainMenu(menu_items)
 end
 
 function KoofrSync:init()
+    pcall(ensure_default_orders)
+    pcall(hook_menu_sorter)
     self.ui.menu:registerToMainMenu(self)
     if self:getSetting("auto_on_start", false) and self:isConfigured() then
         if UIManager.scheduleIn then
@@ -1657,6 +1759,7 @@ KoofrSync._internals = {
     parse_response_head = parse_response_head,
     new_chunked_decoder = new_chunked_decoder,
     async_http_request = async_http_request,
+    ensure_menu_order = ensure_menu_order,
 }
 
 return KoofrSync
