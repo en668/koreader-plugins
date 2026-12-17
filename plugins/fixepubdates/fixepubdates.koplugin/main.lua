@@ -1539,9 +1539,11 @@ local function load_episode_cache(force)
         end
         return records
     end
-    -- v1形式 (spine番号の羅列だけ) は話数の数え方が古く実話数と
-    -- ずれるため捨てる。次の走査で目次基準に作り直す。
-    if not ok_ver or cache_version ~= 2 then
+    -- v2以前は話数の数え方が古く実話数とずれるため捨てる
+    -- (v1.5.0のラベル基準・v1.5.1の部分一致除外で数えた記録が
+    -- 残っていると、走査しても再集計されず古い総話数のままになる)。
+    -- 次の走査で作り直す。
+    if not ok_ver or cache_version ~= 3 then
         return records
     end
     for key, rec in pairs(raw) do
@@ -1575,6 +1577,8 @@ local function load_episode_cache(force)
                         and rec.spine_total or nil,
                     method = type(rec.method) == "string"
                         and rec.method or "spine",
+                    diag = type(rec.diag) == "table"
+                        and rec.diag or nil,
                     updated_at = type(rec.updated_at) == "number"
                         and rec.updated_at or nil,
                 }
@@ -1606,7 +1610,7 @@ local function save_episode_cache()
         end
     end
     local ok, err = pcall(function()
-        episode_cache_settings:saveSetting("version", 2)
+        episode_cache_settings:saveSetting("version", 3)
         episode_cache_settings:saveSetting("records", episode_cache or {})
         episode_cache_settings:saveSetting("updated_at", os.time())
         episode_cache_settings:flush()
@@ -1712,6 +1716,7 @@ local function update_episode_cache(path, name, mtime, size, info)
     if old and old.mtime == mtime and old.size == size
             and old.total == info.total
             and old.method == info.method
+            and old.diag ~= nil
             and #old.episodes == #info.episodes then
         return false
     end
@@ -1723,6 +1728,7 @@ local function update_episode_cache(path, name, mtime, size, info)
         offset = info.episodes[1].i - 1,
         spine_total = info.spine_total,
         method = info.method or "spine",
+        diag = info.diag,
         updated_at = os.time(),
     }
     episode_cache_dirty = true
@@ -1746,32 +1752,50 @@ local function update_episode_cache(path, name, mtime, size, info)
     return true
 end
 
--- 目次ラベルが前付け・後付けらしいか
+-- 目次ラベルが前付け・後付けらしいか。
+-- 話タイトルの中に「あらすじ」「タイトル」等の語が含まれる本が
+-- あるため、部分一致では判定しない。ラベル全体がその語そのもの
+-- (前後の装飾や短い接尾辞だけ) の場合に限る。
+-- 実機で397話の本が338話表示になったのは、この部分一致と
+-- 下の構造見出し判定で話まで除いていたため。
 local function is_front_matter_label(label)
     if type(label) ~= "string" then return false end
     local text = label:gsub("%s+", "")
+    text = text:gsub("^[%[%]%(%)「」『』【】・:：%-―—_]+", "")
+    text = text:gsub("[%[%]%(%)「」『』【】・:：%-―—_]+$", "")
     local lower = text:lower()
     for _, word in ipairs({
         "表紙", "目次", "タイトル", "表題", "奥付", "著者紹介",
-        "あらすじ", "作品紹介", "登場人物紹介", "用語集",
-        "あとがき", "後書き", "まえがき", "前書き",
-        "cover", "contents", "titlepage",
+        "あらすじ", "作品紹介", "登場人物紹介", "登場人物",
+        "用語集", "あとがき", "後書き", "まえがき", "前書き",
+        "cover", "contents", "titlepage", "title page",
         "colophon", "copyright",
     }) do
-        if lower:find(word, 1, true) then return true end
+        if lower == word then return true end
+        -- 「目次ページ」「あとがき（後編）」程度の短い接尾辞は許すが、
+        -- 話タイトルとして続く長い文は前付けとみなさない
+        if lower:sub(1, #word) == word then
+            local rest = lower:sub(#word + 1)
+            if rest:match("^[%[%]%(%)「」『』【】・:：%-―—_]*$")
+                    or rest == "ページ" or rest == "一覧" then
+                return true
+            end
+        end
     end
     return false
 end
 
--- 章・部・巻などの構造見出しらしいか (話そのものではない)
+-- 章・部・巻などの構造見出しらしいか (話そのものではない)。
+-- ラベルの先頭にある場合だけ判定する。話タイトルの途中に
+-- 「第○幕」等が含まれる本を除かないため。
 local function is_structural_label(label)
     if type(label) ~= "string" then return false end
-    local text = label
-    if text:match("第%s*%d+%s*[章部巻編幕]")
-            or text:match("第[０-９]+[章部巻編幕]")
-            or text:match("第[一二三四五六七八九十百千零]+[章部巻編幕]")
-            or text:lower():match("chapter%s*%d+")
-            or text:lower():match("part%s*%d+") then
+    local text = label:gsub("^%s+", "")
+    if text:match("^第%s*%d+%s*[章部巻編幕]")
+            or text:match("^第[０-９]+[章部巻編幕]")
+            or text:match("^第[一二三四五六七八九十百千零]+[章部巻編幕]")
+            or text:lower():match("^chapter%s*%d+")
+            or text:lower():match("^part%s*%d+") then
         return true
     end
     return false
@@ -1885,6 +1909,7 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
     -- 章の扉ページも目次項目になるため、階層を見ないと章の分だけ
     -- 総話数も現在話数もずれる。
     local toc_entries = {}
+    local toc_dropped = 0 -- リンク先がspineに無く拾えなかった項目
     local nav_item, ncx_item
     for _, item in pairs(manifest) do
         if item.properties
@@ -1908,7 +1933,10 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
             local resolved = resolve_href(base_dir, href)
             local key = normalize_entry_name(resolved)
             index = key and href_to_index[key:lower()] or nil
-            if not index then return end
+            if not index then
+                toc_dropped = toc_dropped + 1
+                return
+            end
         end
         table.insert(toc_entries, {
             index = index, label = label,
@@ -2047,6 +2075,14 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
         local nxt = toc_entries[i + 1]
         entry.is_parent = nxt ~= nil and nxt.depth > entry.depth
     end
+    -- 診断用の内訳 (題名は出さず件数と理由だけを残す)。
+    -- 実機で話数がずれた時に、どの判定で何件除いたか返せるようにする。
+    local diag = {
+        toc_total = #toc_entries + toc_dropped,
+        dropped = toc_dropped,
+        parents = 0, front = 0, structural = 0,
+        no_link = 0, counted = 0, max_depth = 0,
+    }
     local selected, method
     if #toc_entries >= 2 then
         local max_depth, min_depth = 1, math.huge
@@ -2054,13 +2090,35 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
             if entry.depth > max_depth then max_depth = entry.depth end
             if entry.depth < min_depth then min_depth = entry.depth end
         end
+        diag.max_depth = max_depth
         local leaves, body = {}, {}
         for _, entry in ipairs(toc_entries) do
-            if entry.index
-                    and not is_front_matter_label(entry.label) then
+            -- タイトルページ等はラベルが書名そのものの場合があり
+            -- ラベル判定では除けないため、リンク先のファイル名でも見る
+            local target_base = entry.index
+                and spine_hrefs[entry.index]
+                and spine_hrefs[entry.index]:match("([^/]+)$")
+                or ""
+            local front_file = target_base:match("^cover%.")
+                or target_base:match("^title%.")
+                or target_base:match("^nav%.")
+                or target_base:match("^toc%.")
+                or target_base:match("^contents%.")
+                or target_base:match("^colophon%.")
+            if not entry.index then
+                diag.no_link = diag.no_link + 1
+            elseif front_file
+                    or is_front_matter_label(entry.label) then
+                diag.front = diag.front + 1
+            else
                 table.insert(body, entry)
-                if not entry.is_parent
-                        and not is_structural_label(entry.label) then
+                if entry.is_parent then
+                    diag.parents = diag.parents + 1
+                else
+                    -- 階層目次では末端項目が各話。話タイトルが
+                    -- 「第○幕」等で始まる本もあるため、末端を
+                    -- 構造見出し判定で除かない (章見出しは親項目
+                    -- として既に除かれている)。
                     table.insert(leaves, entry)
                 end
             end
@@ -2073,13 +2131,16 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
             -- (話数ラベルの有無には依存しない)
             local non_structural = {}
             for _, entry in ipairs(body) do
-                if not is_structural_label(entry.label) then
+                if is_structural_label(entry.label) then
+                    diag.structural = diag.structural + 1
+                else
                     table.insert(non_structural, entry)
                 end
             end
             if #non_structural >= 1 then
                 selected = non_structural
             else
+                diag.structural = 0
                 selected = body
             end
         end
@@ -2093,8 +2154,11 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
                 i = entry.index, anchor = entry.anchor,
             })
         end
-        return finish_episode_info(episodes, #episodes, "toc",
+        diag.counted = #episodes
+        local info = finish_episode_info(episodes, #episodes, "toc",
             spine, spine_hrefs, entry_sizes, extract)
+        if info then info.diag = diag end
+        return info
     end
     -- 目次が使えない場合は spine の本文項目から概算する。
     -- 表紙・目次等らしいファイル名は前付けとして除く。
@@ -2116,8 +2180,11 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
         end
     end
     if #episodes == 0 then return nil end
-    return finish_episode_info(episodes, #episodes, "spine",
+    diag.counted = #episodes
+    local info = finish_episode_info(episodes, #episodes, "spine",
         spine, spine_hrefs, entry_sizes, extract)
+    if info then info.diag = diag end
+    return info
 end
 
 -- EPUBのspine順に章の重みを合計し、対象章までの重みと全体を返す。
@@ -2717,6 +2784,7 @@ local display_diag = {
 }
 local function note_display_attempt(path, result, reason)
     display_diag.attempts = display_diag.attempts + 1
+    display_diag.last_path = path
     display_diag.last_name = basename(path) or path
     display_diag.last_result = result
     display_diag.last_reason = reason
@@ -3091,6 +3159,30 @@ function FixEpubDates:showEpisodeDisplayDiagnostics()
             .. tostring(display_diag.last_result or "本体表示のまま")
             .. "（" .. tostring(display_diag.last_reason or "-")
             .. "）")
+        -- その本の話数の内訳 (件数と理由のみ、題名は出さない)
+        local rec = display_diag.last_path
+            and episode_cache_record(display_diag.last_path)
+        if rec and type(rec.diag) == "table" then
+            local d = rec.diag
+            table.insert(lines, string.format(
+                "　目次項目: %d 件（階層 %d）",
+                d.toc_total or 0, d.max_depth or 0))
+            table.insert(lines, string.format(
+                "　章見出し(親): %d 件／前付け等: %d 件",
+                d.parents or 0, d.front or 0))
+            table.insert(lines, string.format(
+                "　構造見出しで除外: %d 件／リンク先不明: %d 件",
+                d.structural or 0, (d.dropped or 0)
+                    + (d.no_link or 0)))
+            table.insert(lines, string.format(
+                "　話として数えた数: %d 話（%s）",
+                d.counted or rec.total or 0,
+                rec.method == "toc" and "目次基準" or "概算"))
+        elseif rec then
+            table.insert(lines, string.format(
+                "　総話数: %d 話（内訳は次回走査で記録）",
+                rec.total or 0))
+        end
     end
     local reason_list = {}
     for reason, count in pairs(display_diag.reasons) do
