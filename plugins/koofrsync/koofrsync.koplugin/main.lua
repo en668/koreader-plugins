@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.6
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.7
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -15,6 +15,18 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 進捗ポップアップを廃止し、「更新の状況」画面を作った。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
+
+v0.6.7 の変更 (フォルダ一覧の取得で落ちていそう、という実機報告への対応):
+  - フォルダ一覧 (PROPFIND) の応答を、全部受け取ってから一度に
+    解析する形をやめ、受信の刻みごとに1件ずつ解析して処理する
+    形にした。応答全体と解析結果を同時に抱えず、件数が多い
+    フォルダでもメモリと処理の山ができない。走査では発見した
+    EPUB/フォルダをその場で取り込み、再試行で一覧を取り直しても
+    重複しない。
+  - 数値文字参照 (&#12354; 等) の変換で例外になる形を直し、
+    フォルダ一覧の取得開始と発見件数をチェックポイントへ残す
+    ようにした。落ちた場合は状況画面に確認済みフォルダ数と
+    発見EPUB数が見える。
 
 v0.6.6 の変更 (「通信が45秒以上進まなかった」実機報告への対応):
   - 無応答45秒や途中で接続が切れた場合は、失敗で終わらせず
@@ -196,6 +208,10 @@ local MAX_BODY = MAX_PROPFIND_BODY -- ファイル以外 (本文) の上限
 local MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
 local MAX_CHUNKED_LINE = 8192 -- chunkedのサイズ行/トレーラ行の上限
 local MAX_FOLDERS = 1000 -- 走査するフォルダ総数の上限
+-- フォルダ一覧の逐次解析で保持する未解析分の上限。1件分は
+-- 通常数百バイトで、これを超える応答は異常として中断する。
+local MAX_PROPFIND_ENTRY = 256 * 1024
+local MAX_PROPFIND_ENTRIES = 50000 -- 1フォルダ分の一覧件数の上限
 
 local KoofrSync = WidgetContainer:extend{
     name = "koofrsync",
@@ -252,17 +268,52 @@ local function decode_path(path)
     end))
 end
 
+-- 数値文字参照をUTF-8へ。string.charは255超で例外になるため、
+-- 日本語等 (&#12354; 形式) でも落ちないよう符号化する。
+local function utf8_char(cp)
+    cp = tonumber(cp)
+    if not cp or cp < 0 or cp > 0x10FFFF
+            or (cp >= 0xD800 and cp <= 0xDFFF) then
+        return ""
+    end
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 0x40),
+            0x80 + cp % 0x40)
+    end
+    if cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 0x1000),
+            0x80 + math.floor(cp / 0x40) % 0x40,
+            0x80 + cp % 0x40)
+    end
+    return string.char(0xF0 + math.floor(cp / 0x40000),
+        0x80 + math.floor(cp / 0x1000) % 0x40,
+        0x80 + math.floor(cp / 0x40) % 0x40,
+        0x80 + cp % 0x40)
+end
+
 local function xml_unescape(s)
     if not s then return nil end
     s = s:gsub("&lt;", "<"):gsub("&gt;", ">")
         :gsub("&quot;", '"'):gsub("&apos;", "'")
-        :gsub("&#(%d+);", function(n) return string.char(tonumber(n)) end)
+        :gsub("&#x(%x+);", function(h)
+            return utf8_char(tonumber(h, 16)) end)
+        :gsub("&#(%d+);", utf8_char)
         :gsub("&amp;", "&")
     return s
 end
 
 local MONTHS = { Jan=1, Feb=2, Mar=3, Apr=4, May=5, Jun=6,
     Jul=7, Aug=8, Sep=9, Oct=10, Nov=11, Dec=12 }
+-- UTCとの差は1回だけ求める (一覧の件数分 os.date を呼ばない)。
+local utc_offset_cache = nil
+local function utc_offset(t)
+    if utc_offset_cache == nil then
+        utc_offset_cache =
+            os.difftime(t, os.time(os.date("!*t", t)))
+    end
+    return utc_offset_cache
+end
 
 -- "Wed, 17 Dec 2026 01:00:00 GMT" / ISO8601 を epoch 秒へ (UTCとして解釈)
 local function parse_http_date(s)
@@ -274,8 +325,7 @@ local function parse_http_date(s)
             day = tonumber(d), hour = tonumber(hh),
             min = tonumber(mm), sec = tonumber(ss), isdst = false }
         if not t then return nil end
-        local utc_offset = os.difftime(t, os.time(os.date("!*t", t)))
-        return math.floor(t + utc_offset)
+        return math.floor(t + utc_offset(t))
     end
     local yy, mo, dd, h2, m2, s2 =
         s:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
@@ -284,39 +334,96 @@ local function parse_http_date(s)
             day = tonumber(dd), hour = tonumber(h2),
             min = tonumber(m2), sec = tonumber(s2), isdst = false }
         if not t then return nil end
-        local utc_offset = os.difftime(t, os.time(os.date("!*t", t)))
-        return math.floor(t + utc_offset)
+        return math.floor(t + utc_offset(t))
     end
     return nil
 end
 
--- PROPFIND応答 (multistatus XML) を解析する。
+-- PROPFIND応答の1件分 (response要素) を解析する。
+local function parse_propfind_entry(block)
+    local href = block:match("<[^>]*:?href[^>]*>(.-)</[^>]*:?href>")
+    if not href then return nil end
+    href = xml_unescape(trim(href))
+    local is_dir = block:match("<[^>]*:?collection%s*/>") ~= nil
+        or block:match("<[^>]*:?collection[^>]*>") ~= nil
+        or href:sub(-1) == "/"
+    local size = tonumber(block:match(
+        "<[^>]*:?getcontentlength[^>]*>(%d+)</"))
+    local mtime_raw = block:match(
+        "<[^>]*:?getlastmodified[^>]*>(.-)</")
+    local etag = block:match("<[^>]*:?getetag[^>]*>(.-)</")
+    if etag then etag = xml_unescape(trim(etag)) end
+    return {
+        href = href,
+        is_dir = is_dir,
+        size = size,
+        mtime = parse_http_date(mtime_raw and trim(mtime_raw)),
+        etag = etag,
+    }
+end
+
+-- PROPFIND応答の逐次解析器。受信した塊ごとに、完結した
+-- response要素だけを1件ずつ on_entry へ渡す。応答全体
+-- (最大4MB) と全件の表を同時に抱えず、解析の山も受信の
+-- 刻みごとに分散する。保持するのは未完結の1件分だけ。
+-- feed(data) -> true / nil, err。finish() -> true / nil, err
+-- (途中で切れた応答はエラーにする)。
+local function new_propfind_parser(on_entry)
+    local buf = ""
+    local count = 0
+    local parser = {}
+    function parser:feed(data)
+        if not data or data == "" then return true end
+        buf = buf .. data
+        local pos = 1
+        while true do
+            local s, e = buf:find("</[^>]*:?response%s*>", pos)
+            if not s then break end
+            count = count + 1
+            if count > MAX_PROPFIND_ENTRIES then
+                return nil, "フォルダ一覧の件数が多すぎます ("
+                    .. MAX_PROPFIND_ENTRIES .. "件超)"
+            end
+            local entry = parse_propfind_entry(buf:sub(pos, e))
+            pos = e + 1
+            if entry then on_entry(entry) end
+        end
+        buf = buf:sub(pos)
+        -- 次のresponse開始より前の前置き (multistatus開始等) は
+        -- 捨てる。開始タグが塊の境界で分かれる場合に備え、
+        -- 見つからない時は末尾だけ残す。
+        local start = buf:find("<[^>]*:?response[%s>]")
+        if start then
+            if start > 1 then buf = buf:sub(start) end
+        elseif #buf > 4096 then
+            buf = buf:sub(-1024)
+        end
+        if #buf > MAX_PROPFIND_ENTRY then
+            return nil, "フォルダ一覧の1件分が大きすぎます"
+        end
+        return true
+    end
+    function parser:finish()
+        -- 未完結のresponseが残っていたら途中で切れた応答。
+        if buf:find("<[^>]*:?response[%s>]") then
+            return nil, "フォルダ一覧の応答が途中で切れています"
+        end
+        return true
+    end
+    function parser:count() return count end
+    return parser
+end
+
+-- PROPFIND応答 (multistatus XML) を解析する (一括版。逐次解析器
+-- を使うため、通常の取得経路では応答全体を抱えない)。
 -- 戻り値: entries = { {href=, is_dir=, size=, mtime=, etag=}, ... }
 local function parse_propfind(xml)
     local entries = {}
     if type(xml) ~= "string" then return entries end
-    for block in xml:gmatch("<[^>]*:?response[^>]*>(.-)</[^>]*:?response>") do
-        local href = block:match("<[^>]*:?href[^>]*>(.-)</[^>]*:?href>")
-        if href then
-            href = xml_unescape(trim(href))
-            local is_dir = block:match("<[^>]*:?collection%s*/>") ~= nil
-                or block:match("<[^>]*:?collection[^>]*>") ~= nil
-                or href:sub(-1) == "/"
-            local size = tonumber(block:match(
-                "<[^>]*:?getcontentlength[^>]*>(%d+)</"))
-            local mtime_raw = block:match(
-                "<[^>]*:?getlastmodified[^>]*>(.-)</")
-            local etag = block:match("<[^>]*:?getetag[^>]*>(.-)</")
-            if etag then etag = xml_unescape(trim(etag)) end
-            entries[#entries + 1] = {
-                href = href,
-                is_dir = is_dir,
-                size = size,
-                mtime = parse_http_date(mtime_raw and trim(mtime_raw)),
-                etag = etag,
-            }
-        end
-    end
+    local parser = new_propfind_parser(function(entry)
+        entries[#entries + 1] = entry
+    end)
+    parser:feed(xml)
     return entries
 end
 
@@ -497,7 +604,9 @@ local function new_chunked_decoder(on_data)
                     end
                 end
             elseif state == "data" then
-                local take = math.min(len - pos + 1, remaining)
+                -- 大きなchunkでも一度に渡さず8KBずつ渡す
+                -- (書き込み/解析の山を作らない)。
+                local take = math.min(len - pos + 1, remaining, 8192)
                 on_data(data:sub(pos, pos + take - 1))
                 pos = pos + take
                 remaining = remaining - take
@@ -667,6 +776,18 @@ local function async_http_request_once(req)
                 return false
             end
         end
+        if req.on_body_chunk and code and code >= 200
+                and code < 300 then
+            -- 本文を抱えず、受け取った塊ごとに処理する
+            -- (フォルダ一覧の逐次解析)。
+            local ok_cb, cb_err = pcall(req.on_body_chunk, data)
+            if not ok_cb then
+                fail("受信データの処理でエラー: "
+                    .. tostring(cb_err), code)
+                return false
+            end
+            return true
+        end
         if req.dest_path then
             if not file then
                 file = io.open(req.dest_path,
@@ -685,8 +806,12 @@ local function async_http_request_once(req)
                 return false
             end
         else
-            body_len = body_len + #data
-            body_chunks[#body_chunks + 1] = data
+            -- エラー応答の詳細表示用。成功応答は逐次処理する
+            -- ため、ここに溜まるのは上限までで十分。
+            if body_len < 8192 then
+                body_len = body_len + #data
+                body_chunks[#body_chunks + 1] = data
+            end
         end
         return true
     end
@@ -1064,7 +1189,8 @@ local function async_http_request_once(req)
                 end
             end
             if now_seconds() - slice_start > SLICE_BUDGET
-                    or slice_bytes > SLICE_MAX_BYTES then
+                    or slice_bytes > (req.slice_max_bytes
+                        or SLICE_MAX_BYTES) then
                 break
             end
         end
@@ -1134,6 +1260,9 @@ async_http_request = function(req)
                     local attr = lfs
                         and lfs.attributes(req.dest_path)
                     resume = attr and attr.size or 0
+                end
+                if req.on_retry_reset then
+                    pcall(req.on_retry_reset)
                 end
                 if req.on_retry then
                     pcall(req.on_retry, attempt, err, resume,
@@ -1267,7 +1396,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.6",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.7",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -1276,19 +1405,55 @@ function KoofrSync:authHeaders(extra)
     return headers
 end
 
--- フォルダ直下の一覧を非同期で取得する。
--- callback(entries or nil, err)。戻り値: 中断用ハンドル
-function KoofrSync:listFolderAsync(rel, callback, on_stage, on_retry)
+-- フォルダ直下の一覧を非同期で取得する。応答は受信の刻み
+-- ごとに逐次解析し、1件ごとに処理する (応答全体を抱えない)。
+-- on_entry があれば1件ごとに渡し、完了時は callback(true)。
+-- 無ければ一覧を集めて callback(entries)。失敗時は
+-- callback(nil, err)。再試行で取り直す場合は、集めた一覧と
+-- 解析状態を捨てる (on_entry 側は重複を避けること)。
+-- 戻り値: 中断用ハンドル
+function KoofrSync:listFolderAsync(rel, callback, on_stage, on_retry,
+        on_entry)
     rel = (rel or ""):gsub("^/+", "")
     if rel ~= "" and rel:sub(-1) ~= "/" then rel = rel .. "/" end
     local url = self:baseUrl() .. encode_path(rel)
+    local base_path = self:basePath()
+    local list = {}
+    local parse_err = nil
+    local function handle_entry(e)
+        local erel = href_to_relpath(e.href, base_path)
+        if erel == rel or erel == rel:gsub("/$", "") then
+            return -- フォルダ自身
+        end
+        e.rel = erel
+        e.name = erel:gsub("/$", ""):match("([^/]+)$") or erel
+        if on_entry then
+            on_entry(e)
+        else
+            list[#list + 1] = e
+        end
+    end
+    local parser = new_propfind_parser(handle_entry)
     return async_http_request{
         method = "PROPFIND",
         url = url,
         body = PROPFIND_BODY,
         max_bytes = MAX_PROPFIND_BODY,
+        -- 解析も受信スライス内で行うため、1スライスの受信量を
+        -- ダウンロードより小さく刻む。
+        slice_max_bytes = 16 * 1024,
         on_stage = on_stage,
         on_retry = on_retry,
+        on_retry_reset = function()
+            list = {}
+            parse_err = nil
+            parser = new_propfind_parser(handle_entry)
+        end,
+        on_body_chunk = function(data)
+            if parse_err then return end
+            local ok, err = parser:feed(data)
+            if not ok then parse_err = err end
+        end,
         headers = self:authHeaders{
             ["Depth"] = "1",
             ["Content-Type"] = "application/xml; charset=utf-8",
@@ -1302,30 +1467,20 @@ function KoofrSync:listFolderAsync(rel, callback, on_stage, on_retry)
                 callback(nil, err)
                 return
             end
-            -- 解析で例外が出ても必ずcallbackを呼ぶ
-            -- (呼ばないと同期が止まったままになる)。
-            local ok_parse, result = pcall(function()
-                local entries = parse_propfind(body)
-                local base_path = self:basePath()
-                local list = {}
-                for _, e in ipairs(entries) do
-                    local erel = href_to_relpath(e.href, base_path)
-                    if erel ~= rel
-                            and erel ~= rel:gsub("/$", "") then
-                        e.rel = erel
-                        e.name = erel:gsub("/$", "")
-                            :match("([^/]+)$") or erel
-                        list[#list + 1] = e
-                    end
-                end
-                return list
-            end)
-            if not ok_parse then
+            if not parse_err then
+                local ok, ferr = parser:finish()
+                if not ok then parse_err = ferr end
+            end
+            if parse_err then
                 callback(nil, "フォルダ一覧の解析に失敗しました: "
-                    .. tostring(result))
+                    .. tostring(parse_err))
                 return
             end
-            callback(result)
+            if on_entry then
+                callback(true)
+            else
+                callback(list)
+            end
         end,
     }
 end
@@ -1356,7 +1511,8 @@ local function save_checkpoint_table(t)
         "deferred", "duplicates", "bytes", "current_size",
         "current_received", "started_at", "updated_at",
         "finished_at", "first_error", "retries",
-        "current_attempt",
+        "current_attempt", "scan_entries",
+        "folders_queued",
     }
     local lines = { "return {\n" }
     for _, k in ipairs(fields) do
@@ -1428,6 +1584,8 @@ function KoofrSync:_checkpoint(state, force)
         first_error = state.first_error,
         retries = state.retries,
         current_attempt = state.current_attempt,
+        scan_entries = state.scan_entries,
+        folders_queued = state.folders_queued,
         finished = state.finished and true or false,
     })
 end
@@ -1493,10 +1651,18 @@ function KoofrSync:_statusLines()
                 .. os.date("%m/%d %H:%M:%S", st.updated_at)
         end
     end
-    if st.phase == "scanning" then
-        lines[#lines + 1] = string.format(
-            "フォルダ %d 件確認 / EPUB %d 冊発見",
-            st.folders_done or 0, st.found or 0)
+    if st.phase == "scanning" or st.phase == "crashed" then
+        if (st.folders_done or 0) > 0 or (st.found or 0) > 0
+                or st.phase == "scanning" then
+            lines[#lines + 1] = string.format(
+                "フォルダ %d 件確認 / EPUB %d 冊発見",
+                st.folders_done or 0, st.found or 0)
+        end
+        if st.scan_entries and st.scan_entries > 0 then
+            lines[#lines + 1] = string.format(
+                "取得中のフォルダ: %d 件受信",
+                st.scan_entries)
+        end
     end
     if st.phase == "downloading" and st.current_size then
         lines[#lines + 1] = string.format(
@@ -1993,68 +2159,81 @@ function KoofrSync:_scanStep(state)
         return self:_filterStep(state, 1)
     end
     state.detail = "フォルダ一覧の取得"
+    state.scan_entries = 0
+    -- 取得開始の段階を必ず記録する。ここで落ちても次回の
+    -- 状況画面に確認済みフォルダ数と発見EPUB数が残る。
+    self:_checkpoint(state, true)
+    self:_setStatus(state)
+    state.files_seen = state.files_seen or {}
+    local function on_entry(e)
+        -- 受信の刻みごとに1件ずつ呼ばれる。ここでは重い処理を
+        -- せず、フォルダの予約とEPUBの取り込みだけを行う。
+        state.scan_entries = state.scan_entries + 1
+        state.last_activity = os.time()
+        if e.is_dir then
+            if folder.depth < MAX_DEPTH then
+                -- 訪問済み集合で循環と重複を防ぎ、フォルダ総数
+                -- にも上限を付ける。再試行で同じ一覧を取り直して
+                -- も重複しない。
+                local key = e.rel:gsub("/+$", "")
+                if not state.folders_seen[key] then
+                    if state.folders_queued < MAX_FOLDERS then
+                        state.folders_seen[key] = true
+                        state.folders_queued =
+                            state.folders_queued + 1
+                        state.folders[#state.folders + 1] =
+                            { rel = e.rel,
+                              depth = folder.depth + 1 }
+                    else
+                        state.folders_skipped =
+                            state.folders_skipped + 1
+                        if not state.folder_limit_noted then
+                            state.folder_limit_noted = true
+                            self:_fail(state,
+                                "フォルダが多すぎるため一部を省略",
+                                "フォルダ数が上限 " .. MAX_FOLDERS
+                                .. " 件を超えたため、残りの"
+                                .. "フォルダは対象外にしました")
+                        end
+                    end
+                end
+            end
+        elseif e.name:lower():match("%.epub$") then
+            -- 再試行で同じ一覧を取り直しても二重に数えない。
+            if not state.files_seen[e.rel]
+                    and #state.files < MAX_FILES then
+                state.files_seen[e.rel] = true
+                local rel_local = e.rel
+                if state.remote_root ~= ""
+                        and rel_local:sub(1,
+                            #state.remote_root + 1)
+                            == state.remote_root .. "/" then
+                    rel_local = rel_local:sub(
+                        #state.remote_root + 2)
+                end
+                e.rel_local = rel_local
+                state.files[#state.files + 1] = e
+                state.found = #state.files
+            end
+        end
+        if state.scan_entries % 200 == 0 then
+            -- 件数が多いフォルダでも途中経過を残す
+            -- (記録自体は2秒に1回までに制限される)。
+            self:_checkpoint(state, false)
+            self:_setStatus(state)
+        end
+    end
     state.current_req = self:listFolderAsync(folder.rel,
-        function(entries, err)
+        function(ok_list, err)
             if state.finished then return end
             local ok_cb, cb_err = pcall(function()
                 state.current_req = nil
                 state.folders_done = state.folders_done + 1
                 state.last_activity = os.time()
-                if not entries then
+                if not ok_list then
                     self:_fail(state, "フォルダ一覧の取得失敗", err)
-                else
-                    for _, e in ipairs(entries) do
-                        if e.is_dir then
-                            if folder.depth < MAX_DEPTH then
-                                -- 訪問済み集合で循環と重複を防ぎ、
-                                -- フォルダ総数にも上限を付ける。
-                                local key = e.rel:gsub("/+$", "")
-                                if not state.folders_seen[key] then
-                                    if state.folders_queued
-                                            < MAX_FOLDERS then
-                                        state.folders_seen[key] = true
-                                        state.folders_queued =
-                                            state.folders_queued + 1
-                                        state.folders[
-                                            #state.folders + 1] =
-                                            { rel = e.rel,
-                                              depth = folder.depth + 1 }
-                                    else
-                                        state.folders_skipped =
-                                            state.folders_skipped + 1
-                                        if not state
-                                                .folder_limit_noted then
-                                            state.folder_limit_noted =
-                                                true
-                                            self:_fail(state,
-                                                "フォルダが多すぎるため"
-                                                .. "一部を省略",
-                                                "フォルダ数が上限 "
-                                                .. MAX_FOLDERS
-                                                .. " 件を超えたため、"
-                                                .. "残りのフォルダは"
-                                                .. "対象外にしました")
-                                        end
-                                    end
-                                end
-                            end
-                        elseif e.name:lower():match("%.epub$") then
-                            if #state.files < MAX_FILES then
-                                local rel_local = e.rel
-                                if state.remote_root ~= ""
-                                        and rel_local:sub(1,
-                                            #state.remote_root + 1)
-                                            == state.remote_root .. "/" then
-                                    rel_local = rel_local:sub(
-                                        #state.remote_root + 2)
-                                end
-                                e.rel_local = rel_local
-                                state.files[#state.files + 1] = e
-                            end
-                        end
-                    end
-                    state.found = #state.files
                 end
+                state.found = #state.files
                 self:_checkpoint(state, false)
                 self:_setStatus(state)
                 if collectgarbage then
@@ -2067,19 +2246,25 @@ function KoofrSync:_scanStep(state)
                 self:_abortSync(state, cb_err)
             end
         end, function(stage_name)
-            state.detail = "フォルダ一覧の取得 (" .. stage_name .. ")"
+            local labels = {
+                connect = "接続中", handshake = "TLS接続中",
+                send = "送信中", recv = "受信中",
+            }
+            state.detail = "フォルダ一覧の取得 ("
+                .. (labels[stage_name] or stage_name) .. ")"
             state.last_activity = os.time()
             self:_checkpoint(state, false)
         end, function(attempt, err)
             state.retries = (state.retries or 0) + 1
             state.current_attempt = attempt + 1
+            state.scan_entries = 0
             state.last_activity = os.time()
             state.detail = string.format(
                 "フォルダ一覧の取得を再試行中 (%d回目): %s",
                 attempt, tostring(err))
             self:_checkpoint(state, true)
             self:_setStatus(state)
-        end)
+        end, on_entry)
 end
 
 -- 更新対象の絞り込み。冊数が多くても止まらないよう刻む。
@@ -2401,6 +2586,7 @@ function KoofrSync:_finish(state, timed_out)
     state.queue = nil
     state.folders = nil
     state.folders_seen = nil
+    state.files_seen = nil
     state.seen_local = nil
     state.records = nil
     if shared.status_menu then
@@ -3085,6 +3271,8 @@ end
 -- スタブ検証用に内部関数を公開する
 KoofrSync._internals = {
     parse_propfind = parse_propfind,
+    new_propfind_parser = new_propfind_parser,
+    xml_unescape = xml_unescape,
     parse_http_date = parse_http_date,
     needs_update = needs_update,
     href_to_relpath = href_to_relpath,
