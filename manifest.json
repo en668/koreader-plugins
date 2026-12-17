@@ -37,10 +37,10 @@
     {
       "name": "localbackup",
       "fullname": "ローカルバックアップ",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "zip_url": "localbackup.koplugin.zip",
-      "sha256": "1a31f5e2cd3bc0ec1341e0c6ff2524ed3a1c03a879c964fb7b8b8db4b58a8004",
-      "notes": "1日1回の自動バックアップを追加（既定オン、失敗時は無表示）。保持数は手動と自動を合算し、超えた分は古いものから自動削除"
+      "sha256": "323f2684b4ba163be2e67091924ecdbf453d4b6e4e969d149b7f6c329e939c2d",
+      "notes": "バックアップの対象収集とzip作成を段階実行にし、進捗表示とタップ中止を追加。途中で落ちて残った一時ファイルを次回起動時や次回バックアップ時に掃除するようにした。実機未確認"
     },
     {
       "name": "dictselect",
