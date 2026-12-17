@@ -65,6 +65,14 @@
       "zip_url": "pluginupdater.koplugin.zip",
       "sha256": "e1bfba4c3d8d097fe7895c74555186b9fdfa6e2767e43a32d02eba8c171948e1",
       "notes": "更新対象をマニフェストから読む形に変更し、新しいプラグインを公開するだけで自動で対象に増えるようにした。未導入は「新しく入れる」として区別し、自動では入れない。新規公開時は自動確認で1回だけ知らせる"
+    },
+    {
+      "name": "koofrsync",
+      "fullname": "Koofrから書籍を更新",
+      "version": "0.1.0",
+      "zip_url": "koofrsync.koplugin.zip",
+      "sha256": "4096f5c97e543edba1e3afaa97850bf5de3a93c6fa8b05eaff8b5bfc9386ece8",
+      "notes": "初版。KoofrのWebDAV経由で指定フォルダ内のEPUBの更新分だけをダウンロードする。Koofrに連携したGoogle DriveのフォルダがWebDAVに見える場合はそのフォルダも対象にできる。実機未確認"
     }
   ]
 }
