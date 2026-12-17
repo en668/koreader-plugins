@@ -31,8 +31,8 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 
 あわせて、ファイルブラウザの進捗表示を「123話/456話」のような
 話数表示に差し替える (既定。設定で%表示や本体通りに戻せる)。
-総話数と前付けのずれは走査時に目次 (nav/ncx) から数えて
-キャッシュし、表示時はキャッシュと保存済み読書位置だけを読むため
+総話数と現在の話は走査時に目次 (nav/ncx) のラベルと階層から
+数えてキャッシュし、表示時はキャッシュと保存済み読書位置だけを読むため
 表示のたびにEPUBは開かない。キャッシュが無い本・未読本は
 従来表示または%表示にフォールバックする。表示の差し替えに
 失敗しても本体表示のままになる。
@@ -1529,6 +1529,9 @@ local function load_episode_cache(force)
     local ok_read, raw = pcall(function()
         return settings:readSetting("records")
     end)
+    local ok_ver, cache_version = pcall(function()
+        return settings:readSetting("version")
+    end)
     if not ok_read or type(raw) ~= "table" then
         if raw ~= nil then
             logger.warn("FixEpubDates: episode cache read failed", raw)
@@ -1536,26 +1539,38 @@ local function load_episode_cache(force)
         end
         return records
     end
+    -- v1形式 (spine番号の羅列だけ) は話数の数え方が古く実話数と
+    -- ずれるため捨てる。次の走査で目次基準に作り直す。
+    if not ok_ver or cache_version ~= 2 then
+        return records
+    end
     for key, rec in pairs(raw) do
         if type(key) == "string" and key ~= ""
                 and type(rec) == "table"
                 and type(rec.total) == "number" and rec.total > 0
-                and type(rec.indices) == "table" and #rec.indices > 0 then
-            local indices = {}
-            for _, n in ipairs(rec.indices) do
-                if type(n) == "number" and n >= 1 then
-                    table.insert(indices, math.floor(n))
+                and type(rec.episodes) == "table"
+                and #rec.episodes > 0 then
+            local episodes = {}
+            for _, ep in ipairs(rec.episodes) do
+                if type(ep) == "table"
+                        and type(ep.i) == "number" and ep.i >= 1 then
+                    table.insert(episodes, {
+                        i = math.floor(ep.i),
+                        n = type(ep.n) == "number"
+                            and math.floor(ep.n) or nil,
+                        f = type(ep.f) == "number" and ep.f or nil,
+                    })
                 end
             end
-            if #indices > 0 then
+            if #episodes > 0 then
                 records[key] = {
                     mtime = type(rec.mtime) == "number"
                         and rec.mtime or nil,
                     size = type(rec.size) == "number"
                         and rec.size or nil,
-                    total = #indices,
-                    indices = indices,
-                    offset = indices[1] - 1,
+                    total = math.floor(rec.total),
+                    episodes = episodes,
+                    offset = episodes[1].i - 1,
                     spine_total = type(rec.spine_total) == "number"
                         and rec.spine_total or nil,
                     method = type(rec.method) == "string"
@@ -1591,7 +1606,7 @@ local function save_episode_cache()
         end
     end
     local ok, err = pcall(function()
-        episode_cache_settings:saveSetting("version", 1)
+        episode_cache_settings:saveSetting("version", 2)
         episode_cache_settings:saveSetting("records", episode_cache or {})
         episode_cache_settings:saveSetting("updated_at", os.time())
         episode_cache_settings:flush()
@@ -1681,7 +1696,9 @@ end
 -- キャッシュへ1冊分を入れる。変わった場合だけ集計にも数える。
 local function update_episode_cache(path, name, mtime, size, info)
     if type(path) ~= "string" or type(info) ~= "table"
-            or type(info.indices) ~= "table" or #info.indices == 0 then
+            or type(info.episodes) ~= "table"
+            or #info.episodes == 0
+            or type(info.total) ~= "number" or info.total <= 0 then
         return false
     end
     if mtime == nil or size == nil then
@@ -1693,16 +1710,17 @@ local function update_episode_cache(path, name, mtime, size, info)
     local records = load_episode_cache()
     local old = records[key]
     if old and old.mtime == mtime and old.size == size
-            and old.total == #info.indices
-            and old.method == info.method then
+            and old.total == info.total
+            and old.method == info.method
+            and #old.episodes == #info.episodes then
         return false
     end
     records[key] = {
         mtime = mtime,
         size = size,
-        total = #info.indices,
-        indices = info.indices,
-        offset = info.indices[1] - 1,
+        total = info.total,
+        episodes = info.episodes,
+        offset = info.episodes[1].i - 1,
         spine_total = info.spine_total,
         method = info.method or "spine",
         updated_at = os.time(),
@@ -1719,8 +1737,8 @@ local function update_episode_cache(path, name, mtime, size, info)
         if not episode_stats.example then
             episode_stats.example = {
                 name = name or basename(path),
-                total = #info.indices,
-                offset = info.indices[1] - 1,
+                total = info.total,
+                offset = info.episodes[1].i - 1,
                 method = info.method or "spine",
             }
         end
@@ -1735,7 +1753,9 @@ local function is_front_matter_label(label)
     local lower = text:lower()
     for _, word in ipairs({
         "表紙", "目次", "タイトル", "表題", "奥付", "著者紹介",
-        "あらすじ", "作品紹介", "cover", "contents", "titlepage",
+        "あらすじ", "作品紹介", "登場人物紹介", "用語集",
+        "あとがき", "後書き", "まえがき", "前書き",
+        "cover", "contents", "titlepage",
         "colophon", "copyright",
     }) do
         if lower:find(word, 1, true) then return true end
@@ -1743,24 +1763,165 @@ local function is_front_matter_label(label)
     return false
 end
 
--- 目次ラベルが話らしいか (第123話・123話・第12章・Chapter 3 等)
-local function is_episode_label(label)
+-- 全角数字を半角へそろえる
+local function normalize_digits(text)
+    return (text:gsub("０", "0"):gsub("１", "1"):gsub("２", "2")
+        :gsub("３", "3"):gsub("４", "4"):gsub("５", "5")
+        :gsub("６", "6"):gsub("７", "7"):gsub("８", "8")
+        :gsub("９", "9"))
+end
+
+-- 漢数字 (一〜九千九百九十九程度) を数値へ。読めなければ nil
+local KANJI_DIGITS = {
+    ["一"] = 1, ["二"] = 2, ["三"] = 3, ["四"] = 4, ["五"] = 5,
+    ["六"] = 6, ["七"] = 7, ["八"] = 8, ["九"] = 9, ["零"] = 0,
+}
+local KANJI_UNITS = { ["十"] = 10, ["百"] = 100, ["千"] = 1000 }
+local function kanji_number(text)
+    local total, current, seen = 0, 0, false
+    local i = 1
+    while i <= #text do
+        local ch = text:sub(i, i + 2)
+        if KANJI_DIGITS[ch] ~= nil then
+            current = KANJI_DIGITS[ch]
+            seen = true
+        elseif KANJI_UNITS[ch] then
+            total = total + (current > 0 and current or 1)
+                * KANJI_UNITS[ch]
+            current = 0
+            seen = true
+        else
+            return nil
+        end
+        i = i + 3
+    end
+    if not seen then return nil end
+    return total + current
+end
+
+-- 目次ラベルから話数を取る (第123話・123話・第十二話・Episode 3 等)。
+-- 「第3章」のような章・部・巻の番号は話数ではないので取らない。
+local function episode_number_from_label(label)
+    if type(label) ~= "string" then return nil end
+    local text = normalize_digits(label)
+    local n = text:match("第%s*(%d+)%s*話")
+        or text:match("第%s*(%d+)%s*回")
+        or text:match("(%d+)%s*話")
+        or text:lower():match("episode%s*(%d+)")
+        or text:lower():match("ep%.?%s*(%d+)")
+    if n then return tonumber(n) end
+    local kanji = text:match("第([一二三四五六七八九十百千零]+)話")
+        or text:match("第([一二三四五六七八九十百千零]+)回")
+    if kanji then return kanji_number(kanji) end
+    return nil
+end
+
+-- 章・部・巻などの構造見出しらしいか (話そのものではない)
+local function is_structural_label(label)
     if type(label) ~= "string" then return false end
-    if label:match("第%s*%d+%s*話") or label:match("%d+%s*話")
-            or label:match("第%s*%d+%s*章")
-            or label:lower():match("chapter%s*%d+")
-            or label:lower():match("episode%s*%d+") then
+    if episode_number_from_label(label) then return false end
+    local text = normalize_digits(label)
+    if text:match("第%s*%d+%s*[章部巻編幕]")
+            or text:match("第[一二三四五六七八九十百千零]+[章部巻編幕]")
+            or text:lower():match("chapter%s*%d+")
+            or text:lower():match("part%s*%d+") then
         return true
     end
     return false
 end
 
--- spine と目次から「話に当たるspine番号の一覧」を作る。
+-- 話一覧に開始位置の割合 (f) を付け、キャッシュ用infoに仕上げる。
+-- 1つのspineファイルに複数話が入っている本では、現在位置の
+-- DocFragmentだけでは話を特定できないため、アンカー位置から
+-- 開始割合を出しておき、表示時に進捗%と照らして話を選ぶ。
+local function finish_episode_info(episodes, total, method, spine,
+        spine_hrefs, entry_sizes, extract)
+    if #episodes == 0 or not total or total <= 0 then return nil end
+    -- spine順に並べ直す (目次順がspine順と違う本への保険。
+    -- 同じspine内では目次順を保つ)
+    local order = {}
+    for idx, ep in ipairs(episodes) do
+        ep._order = idx
+        table.insert(order, ep)
+    end
+    table.sort(order, function(a, b)
+        if a.i ~= b.i then return a.i < b.i end
+        return a._order < b._order
+    end)
+    episodes = order
+    if entry_sizes then
+        local weights, total_weight = {}, 0
+        for i = 1, #spine do
+            local key = spine_hrefs[i]
+            local w = key and entry_sizes[key] or 0
+            weights[i] = w or 0
+            total_weight = total_weight + weights[i]
+        end
+        if total_weight > 0 then
+            local cum = {}
+            local acc = 0
+            for i = 1, #spine do
+                cum[i] = acc
+                acc = acc + weights[i]
+            end
+            -- 同じspineに複数話あるファイルだけ中身を読んで
+            -- アンカーの位置割合を取る (走査時のみ、表示時は読まない)
+            local per_spine = {}
+            for _, ep in ipairs(episodes) do
+                per_spine[ep.i] = (per_spine[ep.i] or 0) + 1
+            end
+            local anchor_frac = {}
+            for _, ep in ipairs(episodes) do
+                local frac = 0
+                if per_spine[ep.i] > 1 and ep.anchor and extract
+                        and spine_hrefs[ep.i] then
+                    local key = spine_hrefs[ep.i]
+                    if anchor_frac[key] == nil then
+                        anchor_frac[key] = extract(key) or false
+                    end
+                    local content = anchor_frac[key]
+                    if content then
+                        local anchor = ep.anchor:gsub(
+                            "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+                        local pos = content:find(
+                            'id%s*=%s*"' .. anchor .. '"')
+                            or content:find(
+                            "id%s*=%s*'" .. anchor .. "'")
+                            or content:find(
+                            'name%s*=%s*"' .. anchor .. '"')
+                        if pos and #content > 0 then
+                            frac = pos / #content
+                        end
+                    end
+                end
+                ep.f = (cum[ep.i] + frac * weights[ep.i])
+                    / total_weight
+            end
+        end
+    end
+    local cleaned = {}
+    for _, ep in ipairs(episodes) do
+        table.insert(cleaned, { i = ep.i, n = ep.n, f = ep.f })
+    end
+    return {
+        episodes = cleaned,
+        total = total,
+        offset = cleaned[1].i - 1,
+        spine_total = #spine,
+        method = method,
+    }
+end
+
+-- spine と目次から「話の一覧」を作る。
 -- extract: エントリ名 -> 内容、manifest/spine: OPF解析結果、
--- spine_toc_id: spine要素の toc 属性 (ncx の id)
--- 戻り値: {indices, total, offset, spine_total, method} または nil
+-- spine_toc_id: spine要素の toc 属性 (ncx の id)、
+-- entry_sizes: 正規化エントリ名(小文字) -> 圧縮前サイズ (任意)
+-- 戻り値: {episodes={{i=spine番号,n=話数ラベル,f=開始位置の割合}},
+--          total, offset, spine_total, method} または nil
+-- method: "toc-label" (目次ラベルの話数基準) / "toc" (目次項目数) /
+--         "spine" (目次が使えず概算)
 local function compute_episode_info(extract, manifest, spine, opf_dir,
-        spine_toc_id)
+        spine_toc_id, entry_sizes)
     local spine_hrefs, href_to_index = {}, {}
     for i, item in ipairs(spine) do
         if item.href then
@@ -1773,7 +1934,10 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
             end
         end
     end
-    -- 目次エントリ (nav 優先、無ければ ncx) を順序どおり集める
+    -- 目次エントリ (nav 優先、無ければ ncx) を階層とアンカー付きで集める。
+    -- narou系EPUBは章見出しの下に各話がぶら下がる階層目次で、
+    -- 章の扉ページも目次項目になるため、階層を見ないと章の分だけ
+    -- 総話数も現在話数もずれる。
     local toc_entries = {}
     local nav_item, ncx_item
     for _, item in pairs(manifest) do
@@ -1788,18 +1952,22 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
     if spine_toc_id and manifest[spine_toc_id] then
         ncx_item = manifest[spine_toc_id]
     end
-    local function add_toc_entry(base_dir, href, label)
-        if type(href) ~= "string" or href == "" then return end
-        local resolved = resolve_href(base_dir, href)
-        local key = normalize_entry_name(resolved)
-        local index = key and href_to_index[key:lower()] or nil
-        if index then
-            label = type(label) == "string"
-                and decode_entities(label:gsub("<[^>]*>", "")) or ""
-            label = label:gsub("^%s+", ""):gsub("%s+$", "")
-            table.insert(toc_entries,
-                { index = index, label = label })
+    local function add_toc_entry(base_dir, href, label, depth)
+        label = type(label) == "string"
+            and decode_entities(label:gsub("<[^>]*>", "")) or ""
+        label = label:gsub("^%s+", ""):gsub("%s+$", "")
+        local index, anchor
+        if type(href) == "string" and href ~= "" then
+            anchor = href:match("#(.+)$")
+            local resolved = resolve_href(base_dir, href)
+            local key = normalize_entry_name(resolved)
+            index = key and href_to_index[key:lower()] or nil
+            if not index then return end
         end
+        table.insert(toc_entries, {
+            index = index, label = label,
+            depth = depth or 1, anchor = anchor,
+        })
     end
     if nav_item and nav_item.href then
         local nav_path = resolve_href(opf_dir, nav_item.href)
@@ -1813,12 +1981,45 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
                 or nav:match(
                 "<nav[^>]*epub:type%s*=%s*'toc'[^>]*>(.-)</nav>")
                 or nav
-            for attrs, label in toc_nav:gmatch(
-                    "<a%s([^>]*)>(.-)</a>") do
-                local href = attrs:match('href%s*=%s*"([^"]+)"')
-                    or attrs:match("href%s*=%s*'([^']+)'")
-                add_toc_entry(nav_dir, href and decode_entities(href),
-                    label)
+            -- <ol> の入れ子で階層を数えながら <a>/<span> を拾う
+            local depth, pos = 0, 1
+            while pos <= #toc_nav do
+                local s_ol, e_ol = toc_nav:find("<ol[%s>]", pos)
+                local s_col, e_col = toc_nav:find("</ol>", pos)
+                local s_a, e_a, attrs, label = toc_nav:find(
+                    "<a%s([^>]*)>(.-)</a>", pos)
+                local s_span, e_span, span_label = toc_nav:find(
+                    "<span[^>]*>(.-)</span>", pos)
+                local next_pos, kind
+                for _, cand in ipairs({
+                    { s_ol, "ol" }, { s_col, "col" },
+                    { s_a, "a" }, { s_span, "span" },
+                }) do
+                    if cand[1] and (not next_pos
+                            or cand[1] < next_pos) then
+                        next_pos, kind = cand[1], cand[2]
+                    end
+                end
+                if not next_pos then break end
+                if kind == "ol" then
+                    depth = depth + 1
+                    pos = e_ol + 1
+                elseif kind == "col" then
+                    depth = math.max(0, depth - 1)
+                    pos = e_col + 1
+                elseif kind == "a" then
+                    local href = attrs:match('href%s*=%s*"([^"]+)"')
+                        or attrs:match("href%s*=%s*'([^']+)'")
+                    add_toc_entry(nav_dir,
+                        href and decode_entities(href), label,
+                        math.max(1, depth))
+                    pos = e_a + 1
+                else
+                    -- リンクの無い見出し (章名だけ等) も階層判定用に残す
+                    add_toc_entry(nav_dir, nil, span_label,
+                        math.max(1, depth))
+                    pos = e_span + 1
+                end
             end
         end
     end
@@ -1828,75 +2029,188 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
         if ncx then
             local ncx_dir = normalize_entry_name(ncx_path)
                 :match("^(.*)/[^/]+$") or ""
-            for chunk in ncx:gmatch(
-                    "<navPoint[^>]*>(.-)</navPoint>") do
-                local label = chunk:match(
-                    "<navLabel>.-<text>(.-)</text>")
-                local src = chunk:match(
-                    '<content[^>]*src%s*=%s*"([^"]+)"')
-                    or chunk:match(
-                    "<content[^>]*src%s*=%s*'([^']+)'")
-                add_toc_entry(ncx_dir, src and decode_entities(src),
-                    label)
+            -- navPoint の入れ子を数えながら label/src を対応づける
+            -- (非貪欲マッチだと入れ子で対応がずれる)
+            local stack, pos, seq = {}, 1, 0
+            while pos <= #ncx do
+                local s_open, e_open = ncx:find("<navPoint[%s>]", pos)
+                local s_close, e_close = ncx:find("</navPoint>", pos)
+                local s_text, e_text, text = ncx:find(
+                    "<text>(.-)</text>", pos)
+                local s_src, e_src, src = ncx:find(
+                    '<content[^>]*src%s*=%s*"([^"]+)"', pos)
+                if not s_src then
+                    s_src, e_src, src = ncx:find(
+                        "<content[^>]*src%s*=%s*'([^']+)'", pos)
+                end
+                local next_pos, kind
+                for _, cand in ipairs({
+                    { s_open, "open" }, { s_close, "close" },
+                    { s_text, "text" }, { s_src, "src" },
+                }) do
+                    if cand[1] and (not next_pos
+                            or cand[1] < next_pos) then
+                        next_pos, kind = cand[1], cand[2]
+                    end
+                end
+                if not next_pos then break end
+                if kind == "open" then
+                    seq = seq + 1
+                    table.insert(stack,
+                        { depth = #stack + 1, seq = seq })
+                    pos = e_open + 1
+                elseif kind == "close" then
+                    local entry = table.remove(stack)
+                    if entry and entry.src then
+                        local before = #toc_entries
+                        add_toc_entry(ncx_dir,
+                            decode_entities(entry.src),
+                            entry.label or "", entry.depth)
+                        if #toc_entries > before then
+                            toc_entries[#toc_entries].seq = entry.seq
+                        end
+                    end
+                    pos = e_close + 1
+                elseif kind == "text" then
+                    if stack[#stack] and not stack[#stack].label then
+                        stack[#stack].label = text
+                    end
+                    pos = e_text + 1
+                else
+                    if stack[#stack] and not stack[#stack].src then
+                        stack[#stack].src = src
+                    end
+                    pos = e_src + 1
+                end
             end
+            -- 閉じた順に入るため、開いた順 (目次順) へ並べ直す
+            table.sort(toc_entries, function(a, b)
+                return (a.seq or 0) < (b.seq or 0)
+            end)
+            -- 入れ子で拾えなかった場合は content だけ拾う
             if #toc_entries == 0 then
-                -- navPoint の入れ子で取れない場合は content だけ拾う
                 for src in ncx:gmatch(
                         '<content[^>]*src%s*=%s*"([^"]+)"') do
-                    add_toc_entry(ncx_dir, decode_entities(src), "")
+                    add_toc_entry(ncx_dir, decode_entities(src), "", 1)
                 end
             end
         end
     end
-    local indices, method
+    -- 親項目 (直後に深い階層が続く項目) を判定する
+    for i, entry in ipairs(toc_entries) do
+        local nxt = toc_entries[i + 1]
+        entry.is_parent = nxt ~= nil and nxt.depth > entry.depth
+    end
+    local selected, method
     if #toc_entries >= 2 then
-        local episode_entries, body_entries = {}, {}
+        local max_depth, min_depth = 1, math.huge
         for _, entry in ipairs(toc_entries) do
-            if is_episode_label(entry.label) then
-                table.insert(episode_entries, entry.index)
-            end
-            if not is_front_matter_label(entry.label) then
-                table.insert(body_entries, entry.index)
+            if entry.depth > max_depth then max_depth = entry.depth end
+            if entry.depth < min_depth then min_depth = entry.depth end
+        end
+        local leaves, body = {}, {}
+        for _, entry in ipairs(toc_entries) do
+            if entry.index
+                    and not is_front_matter_label(entry.label) then
+                table.insert(body, entry)
+                if not entry.is_parent
+                        and not is_structural_label(entry.label) then
+                    table.insert(leaves, entry)
+                end
             end
         end
-        if #episode_entries >= 2
-                and #episode_entries * 2 >= #toc_entries then
-            indices, method = episode_entries, "toc-episode"
-        elseif #body_entries >= 1 then
-            indices, method = body_entries, "toc"
+        if max_depth > min_depth and #leaves >= 2 then
+            -- 階層目次: 章見出し (親) を除いた末端が各話
+            selected = leaves
+        elseif #body >= 1 then
+            -- 平坦な目次: 話数ラベル付きが大半ならそれだけ、
+            -- そうでなければ章見出しを除いた項目を話とみなす
+            local numbered, non_structural = {}, {}
+            for _, entry in ipairs(body) do
+                if episode_number_from_label(entry.label) then
+                    table.insert(numbered, entry)
+                end
+                if not is_structural_label(entry.label) then
+                    table.insert(non_structural, entry)
+                end
+            end
+            if #numbered >= 2 and #numbered * 2 >= #body then
+                -- 閑話・番外編も話として残す (番号は直前に寄せる)
+                selected = non_structural
+            elseif #non_structural >= 1 then
+                selected = non_structural
+            else
+                selected = body
+            end
         end
     end
-    if not indices or #indices == 0 then
-        -- 目次が使えない場合は spine の本文項目から概算する。
-        -- 表紙・目次等らしいファイル名は前付けとして除く。
-        indices, method = {}, "spine"
-        for i, item in ipairs(spine) do
-            local href = item.href and item.href:lower() or ""
-            local base = href:match("([^/]+)$") or href
-            local is_text = item.href and (
-                (item.media and (item.media:find("xhtml", 1, true)
-                    or item.media:find("html", 1, true)))
-                or href:match("%.x?html?$") or href:match("%.xml$"))
-            local front = base:find("cover", 1, true)
-                or base:find("title", 1, true)
-                or base:find("toc", 1, true)
-                or base:find("nav", 1, true)
-                or base:find("contents", 1, true)
-                or base:find("colophon", 1, true)
-            if is_text and not front then
-                table.insert(indices, i)
+    local episodes = {}
+    if selected and #selected > 0 then
+        -- 目次順のまま使う (spine順と目次順が食い違う本でも
+        -- 現在話の判定はspine番号で行うため、ここでは並べ替えない)
+        local numbered_count, prev_number = 0, nil
+        local increasing, resets = true, false
+        for _, entry in ipairs(selected) do
+            local n = episode_number_from_label(entry.label)
+            if n then
+                numbered_count = numbered_count + 1
+                if prev_number and n < prev_number then
+                    increasing = false
+                    resets = true
+                end
+                prev_number = n
             end
+            table.insert(episodes, {
+                i = entry.index, n = n, anchor = entry.anchor,
+            })
+        end
+        if numbered_count >= 2
+                and numbered_count * 10 >= #episodes * 7
+                and increasing and not resets then
+            -- ラベルの話数が通し番号: 総話数は最大の話数、
+            -- 現在話はその話のラベル番号そのもの
+            method = "toc-label"
+            local last = nil
+            for _, ep in ipairs(episodes) do
+                if ep.n then
+                    last = ep.n
+                else
+                    -- 閑話・番外編等は直前の話数に寄せる
+                    ep.n = last
+                end
+            end
+            local total = last or #episodes
+            return finish_episode_info(episodes, total, method,
+                spine, spine_hrefs, entry_sizes, extract)
+        end
+        -- ラベルが無い/章ごとに振り直されている場合は項目数が総話数
+        method = "toc"
+        for _, ep in ipairs(episodes) do ep.n = nil end
+        return finish_episode_info(episodes, #episodes, method,
+            spine, spine_hrefs, entry_sizes, extract)
+    end
+    -- 目次が使えない場合は spine の本文項目から概算する。
+    -- 表紙・目次等らしいファイル名は前付けとして除く。
+    for i, item in ipairs(spine) do
+        local href = item.href and item.href:lower() or ""
+        local base = href:match("([^/]+)$") or href
+        local is_text = item.href and (
+            (item.media and (item.media:find("xhtml", 1, true)
+                or item.media:find("html", 1, true)))
+            or href:match("%.x?html?$") or href:match("%.xml$"))
+        local front = base:find("cover", 1, true)
+            or base:find("title", 1, true)
+            or base:find("toc", 1, true)
+            or base:find("nav", 1, true)
+            or base:find("contents", 1, true)
+            or base:find("colophon", 1, true)
+        if is_text and not front then
+            table.insert(episodes, { i = i })
         end
     end
-    if #indices == 0 then return nil end
-    table.sort(indices)
-    return {
-        indices = indices,
-        total = #indices,
-        offset = indices[1] - 1,
-        spine_total = #spine,
-        method = method,
-    }
+    if #episodes == 0 then return nil end
+    return finish_episode_info(episodes, #episodes, "spine",
+        spine, spine_hrefs, entry_sizes, extract)
 end
 
 -- EPUBのspine順に章の重みを合計し、対象章までの重みと全体を返す。
@@ -2089,7 +2403,7 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
     -- 話数情報だけ欲しい場合 (キャッシュ作成) は本文の重み計算をしない
     if target_fragment == nil then
         local info = compute_episode_info(extract, manifest, spine,
-            opf_dir, spine_toc_id)
+            opf_dir, spine_toc_id, entry_sizes)
         if not info then
             return done(nil, "話数が数えられませんでした（"
                 .. entries_diag() .. "）", "spine")
@@ -2157,7 +2471,7 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
     end
     -- ついでに話数情報も数えてキャッシュ作成に回す (目次だけ読む)
     local episode_info = compute_episode_info(extract, manifest,
-        spine, opf_dir, spine_toc_id)
+        spine, opf_dir, spine_toc_id, entry_sizes)
     return done(total, before, target_html, target_chars, approx,
         target_weight, episode_info)
 end
@@ -2577,26 +2891,61 @@ local function episode_display_string(path)
         local fragment = info.xpointer
             and tonumber(info.xpointer:match("DocFragment%[(%d+)%]"))
             or nil
+        local chosen, chosen_ordinal
         if fragment then
-            local current = 0
-            for _, index in ipairs(rec.indices) do
-                if index <= fragment then
-                    current = current + 1
+            for ordinal, ep in ipairs(rec.episodes) do
+                if ep.i < fragment then
+                    chosen, chosen_ordinal = ep, ordinal
+                elseif ep.i == fragment then
+                    -- 同じファイルに複数話ある場合は開始割合と
+                    -- 進捗%を照らして話を選ぶ
+                    if not chosen or chosen.i < fragment then
+                        chosen, chosen_ordinal = ep, ordinal
+                    elseif info.percent and ep.f
+                            and ep.f <= info.percent + 0.001 then
+                        chosen, chosen_ordinal = ep, ordinal
+                    end
                 else
                     break
                 end
             end
-            episode_str = string.format("%d話/%d話",
-                current, rec.total)
-            episode_reason = "差し替え(話数)"
         elseif info.percent then
-            -- 位置の形式が想定と違う場合は進捗%から現在の話を概算
-            local current = math.floor(info.percent * rec.total + 0.5)
-            if current < 0 then current = 0 end
+            -- 位置の形式が想定と違う場合は開始割合と進捗%で選ぶ
+            for ordinal, ep in ipairs(rec.episodes) do
+                if ep.f and ep.f <= info.percent + 0.001 then
+                    chosen, chosen_ordinal = ep, ordinal
+                end
+            end
+            if not chosen then
+                local ordinal = math.floor(
+                    info.percent * #rec.episodes + 0.5)
+                if ordinal < 1 then ordinal = 1 end
+                if ordinal > #rec.episodes then
+                    ordinal = #rec.episodes
+                end
+                chosen = rec.episodes[ordinal]
+                chosen_ordinal = ordinal
+            end
+        end
+        if chosen then
+            local current = chosen.n or chosen_ordinal
             if current > rec.total then current = rec.total end
-            episode_str = string.format("%d話/%d話",
-                current, rec.total)
-            episode_reason = "差し替え(話数・%から概算)"
+            if current < 0 then current = 0 end
+            -- spine基準は概算であることが分かるよう「約」を付ける
+            local approx = rec.method == "spine" and "約" or ""
+            episode_str = string.format("%s%d話/%d話",
+                approx, current, rec.total)
+            episode_reason = rec.method == "toc-label"
+                and "差し替え(話数・目次ラベル)"
+                or rec.method == "toc"
+                    and "差し替え(話数・目次項目)"
+                    or "差し替え(話数・spine概算)"
+        elseif fragment or info.percent then
+            -- まだ最初の話より前 (表紙・目次等) を読んでいる
+            local approx = rec.method == "spine" and "約" or ""
+            episode_str = string.format("%s0話/%d話",
+                approx, rec.total)
+            episode_reason = "差し替え(話数・前付け)"
         else
             episode_reason = "現在位置が分からない"
         end
