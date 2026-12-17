@@ -31,7 +31,7 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 
 あわせて、ファイルブラウザの進捗表示を「123話/456話」のような
 話数表示に差し替える (既定。設定で%表示や本体通りに戻せる)。
-総話数と現在の話は走査時に目次 (nav/ncx) のラベルと階層から
+総話数と現在の話は走査時に目次 (nav/ncx) の項目と階層から
 数えてキャッシュし、表示時はキャッシュと保存済み読書位置だけを読むため
 表示のたびにEPUBは開かない。キャッシュが無い本・未読本は
 従来表示または%表示にフォールバックする。表示の差し替えに
@@ -1763,65 +1763,12 @@ local function is_front_matter_label(label)
     return false
 end
 
--- 全角数字を半角へそろえる
-local function normalize_digits(text)
-    return (text:gsub("０", "0"):gsub("１", "1"):gsub("２", "2")
-        :gsub("３", "3"):gsub("４", "4"):gsub("５", "5")
-        :gsub("６", "6"):gsub("７", "7"):gsub("８", "8")
-        :gsub("９", "9"))
-end
-
--- 漢数字 (一〜九千九百九十九程度) を数値へ。読めなければ nil
-local KANJI_DIGITS = {
-    ["一"] = 1, ["二"] = 2, ["三"] = 3, ["四"] = 4, ["五"] = 5,
-    ["六"] = 6, ["七"] = 7, ["八"] = 8, ["九"] = 9, ["零"] = 0,
-}
-local KANJI_UNITS = { ["十"] = 10, ["百"] = 100, ["千"] = 1000 }
-local function kanji_number(text)
-    local total, current, seen = 0, 0, false
-    local i = 1
-    while i <= #text do
-        local ch = text:sub(i, i + 2)
-        if KANJI_DIGITS[ch] ~= nil then
-            current = KANJI_DIGITS[ch]
-            seen = true
-        elseif KANJI_UNITS[ch] then
-            total = total + (current > 0 and current or 1)
-                * KANJI_UNITS[ch]
-            current = 0
-            seen = true
-        else
-            return nil
-        end
-        i = i + 3
-    end
-    if not seen then return nil end
-    return total + current
-end
-
--- 目次ラベルから話数を取る (第123話・123話・第十二話・Episode 3 等)。
--- 「第3章」のような章・部・巻の番号は話数ではないので取らない。
-local function episode_number_from_label(label)
-    if type(label) ~= "string" then return nil end
-    local text = normalize_digits(label)
-    local n = text:match("第%s*(%d+)%s*話")
-        or text:match("第%s*(%d+)%s*回")
-        or text:match("(%d+)%s*話")
-        or text:lower():match("episode%s*(%d+)")
-        or text:lower():match("ep%.?%s*(%d+)")
-    if n then return tonumber(n) end
-    local kanji = text:match("第([一二三四五六七八九十百千零]+)話")
-        or text:match("第([一二三四五六七八九十百千零]+)回")
-    if kanji then return kanji_number(kanji) end
-    return nil
-end
-
 -- 章・部・巻などの構造見出しらしいか (話そのものではない)
 local function is_structural_label(label)
     if type(label) ~= "string" then return false end
-    if episode_number_from_label(label) then return false end
-    local text = normalize_digits(label)
+    local text = label
     if text:match("第%s*%d+%s*[章部巻編幕]")
+            or text:match("第[０-９]+[章部巻編幕]")
             or text:match("第[一二三四五六七八九十百千零]+[章部巻編幕]")
             or text:lower():match("chapter%s*%d+")
             or text:lower():match("part%s*%d+") then
@@ -1918,8 +1865,7 @@ end
 -- entry_sizes: 正規化エントリ名(小文字) -> 圧縮前サイズ (任意)
 -- 戻り値: {episodes={{i=spine番号,n=話数ラベル,f=開始位置の割合}},
 --          total, offset, spine_total, method} または nil
--- method: "toc-label" (目次ラベルの話数基準) / "toc" (目次項目数) /
---         "spine" (目次が使えず概算)
+-- method: "toc" (目次項目数) / "spine" (目次が使えず概算)
 local function compute_episode_info(extract, manifest, spine, opf_dir,
         spine_toc_id, entry_sizes)
     local spine_hrefs, href_to_index = {}, {}
@@ -2123,21 +2069,15 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
             -- 階層目次: 章見出し (親) を除いた末端が各話
             selected = leaves
         elseif #body >= 1 then
-            -- 平坦な目次: 話数ラベル付きが大半ならそれだけ、
-            -- そうでなければ章見出しを除いた項目を話とみなす
-            local numbered, non_structural = {}, {}
+            -- 平坦な目次: 章見出しを除いた項目を話とみなす
+            -- (話数ラベルの有無には依存しない)
+            local non_structural = {}
             for _, entry in ipairs(body) do
-                if episode_number_from_label(entry.label) then
-                    table.insert(numbered, entry)
-                end
                 if not is_structural_label(entry.label) then
                     table.insert(non_structural, entry)
                 end
             end
-            if #numbered >= 2 and #numbered * 2 >= #body then
-                -- 閑話・番外編も話として残す (番号は直前に寄せる)
-                selected = non_structural
-            elseif #non_structural >= 1 then
+            if #non_structural >= 1 then
                 selected = non_structural
             else
                 selected = body
@@ -2146,47 +2086,14 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
     end
     local episodes = {}
     if selected and #selected > 0 then
-        -- 目次順のまま使う (spine順と目次順が食い違う本でも
-        -- 現在話の判定はspine番号で行うため、ここでは並べ替えない)
-        local numbered_count, prev_number = 0, nil
-        local increasing, resets = true, false
+        -- 総話数は目次項目の数、現在話はその並び順。
+        -- 「第何話」のラベルが無い書籍でも同じ数え方になる。
         for _, entry in ipairs(selected) do
-            local n = episode_number_from_label(entry.label)
-            if n then
-                numbered_count = numbered_count + 1
-                if prev_number and n < prev_number then
-                    increasing = false
-                    resets = true
-                end
-                prev_number = n
-            end
             table.insert(episodes, {
-                i = entry.index, n = n, anchor = entry.anchor,
+                i = entry.index, anchor = entry.anchor,
             })
         end
-        if numbered_count >= 2
-                and numbered_count * 10 >= #episodes * 7
-                and increasing and not resets then
-            -- ラベルの話数が通し番号: 総話数は最大の話数、
-            -- 現在話はその話のラベル番号そのもの
-            method = "toc-label"
-            local last = nil
-            for _, ep in ipairs(episodes) do
-                if ep.n then
-                    last = ep.n
-                else
-                    -- 閑話・番外編等は直前の話数に寄せる
-                    ep.n = last
-                end
-            end
-            local total = last or #episodes
-            return finish_episode_info(episodes, total, method,
-                spine, spine_hrefs, entry_sizes, extract)
-        end
-        -- ラベルが無い/章ごとに振り直されている場合は項目数が総話数
-        method = "toc"
-        for _, ep in ipairs(episodes) do ep.n = nil end
-        return finish_episode_info(episodes, #episodes, method,
+        return finish_episode_info(episodes, #episodes, "toc",
             spine, spine_hrefs, entry_sizes, extract)
     end
     -- 目次が使えない場合は spine の本文項目から概算する。
@@ -2935,11 +2842,9 @@ local function episode_display_string(path)
             local approx = rec.method == "spine" and "約" or ""
             episode_str = string.format("%s%d話/%d話",
                 approx, current, rec.total)
-            episode_reason = rec.method == "toc-label"
-                and "差し替え(話数・目次ラベル)"
-                or rec.method == "toc"
-                    and "差し替え(話数・目次項目)"
-                    or "差し替え(話数・spine概算)"
+            episode_reason = rec.method == "toc"
+                and "差し替え(話数・目次項目)"
+                or "差し替え(話数・spine概算)"
         elseif fragment or info.percent then
             -- まだ最初の話より前 (表紙・目次等) を読んでいる
             local approx = rec.method == "spine" and "約" or ""
