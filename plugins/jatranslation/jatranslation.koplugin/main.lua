@@ -9,7 +9,8 @@ gettextの翻訳テーブル (gettext.translation / gettext.context) へ
 仕組み:
   - 表示言語が日本語 (ja) のときだけ適用する。
   - 本体に既に訳がある文言は上書きしない (不足分だけ補う)。
-  - プラグイン読み込み時と、言語切り替え (changeLang) 後に再適用する。
+  - プラグイン読み込み時に適用し、言語切り替え (changeLang) 後だけ
+    再適用する (init のたびの全量再適用はしない)。
   - ツールメニューからオン/オフできる (切り替え後は再起動で反映)。
 
   - 並び順の選択肢や本の状態名のようにモジュール読み込み時に
@@ -2486,18 +2487,39 @@ local CONTEXT_PLURAL_TRANSLATIONS = {
 }
 
 
-local function is_enabled()
+-- 有効フラグと言語はキャッシュし、ラッパーや表示のたびに
+-- 設定・言語を読み直さない。更新は言語切り替え時と
+-- メニューでのオン/オフ切り替え時だけ。
+local cached_enabled = nil
+local cached_lang = nil
+local cached_is_japanese = false
+-- 適用済みの言語。同じ言語では全量 (約2,153件＋ラベル走査) の
+-- 再適用を省く。言語切り替えで翻訳テーブルが作り直されたら
+-- changeLang ラッパーがこれを消して再適用させる。
+local applied_lang = nil
+-- 翻訳を実際に追加したら、構築済みメニューを1回だけ作り直す
+local menu_rebuild_pending = false
+
+local function refresh_state_cache()
+    cached_enabled = true -- 既定オン
     if G_reader_settings then
         local v = G_reader_settings:readSetting(SETTING_ENABLED)
-        if v ~= nil then return v and true or false end
+        if v ~= nil then cached_enabled = v and true or false end
     end
-    return true -- 既定オン
+    cached_lang = gettext.current_lang
+    cached_is_japanese = type(cached_lang) == "string"
+        and (cached_lang == "ja" or cached_lang:sub(1, 3) == "ja_"
+            or cached_lang:sub(1, 3) == "ja-")
+end
+
+local function is_enabled()
+    if cached_enabled == nil then refresh_state_cache() end
+    return cached_enabled
 end
 
 local function is_japanese()
-    local lang = gettext.current_lang
-    return type(lang) == "string" and (lang == "ja" or lang:sub(1, 3) == "ja_"
-        or lang:sub(1, 3) == "ja-")
+    if cached_enabled == nil then refresh_state_cache() end
+    return cached_is_japanese
 end
 
 
@@ -2564,8 +2586,8 @@ local STATUS_LABELS = {
     reading = "読書中", abandoned = "保留中", complete = "読了",
 }
 local STATUS_ENGLISH = {
-    All = true, Deleted = true, New = true,
-    Reading = true, ["On hold"] = true, Finished = true,
+    all = "All", deleted = "Deleted", new = "New",
+    reading = "Reading", abandoned = "On hold", complete = "Finished",
 }
 
 local function patch_book_status_string()
@@ -2578,22 +2600,25 @@ local function patch_book_status_string()
     end
     local orig = BookList.getBookStatusString
     BookList.getBookStatusString = function(status, with_prefix, singular)
-        local base = orig(status, false, singular)
-        if type(base) ~= "string" or not STATUS_ENGLISH[base]
-                or not STATUS_LABELS[status]
-                or not is_enabled() or not is_japanese() then
-            return orig(status, with_prefix, singular)
-        end
+        -- orig は1回だけ呼ぶ (以前は判定用と表示用で2回呼んでいた)
+        local result = orig(status, with_prefix, singular)
+        local english = STATUS_ENGLISH[status]
         local ja = STATUS_LABELS[status]
-        if with_prefix then
-            local fmt = type(gettext.translation) == "table"
-                and gettext.translation["Status: %1"] or nil
-            if type(fmt) ~= "string" or not fmt:find("%%1") then
-                fmt = "状態: %1"
-            end
-            return (fmt:gsub("%%1", function() return ja end))
+        if type(result) ~= "string" or not english or not ja
+                or not is_enabled() or not is_japanese() then
+            return result
         end
-        return ja
+        if not with_prefix then
+            -- 本体に訳がある場合はそのまま使う
+            if result == english then return ja end
+            return result
+        end
+        -- 接頭辞付き: 本体の組み立てを保ったまま、英語の状態名の
+        -- 部分だけを差し替える (本体訳があれば一致せずそのまま)
+        local start_at, end_at = result:find(english, 1, true)
+        if not start_at then return result end
+        return result:sub(1, start_at - 1) .. ja
+            .. result:sub(end_at + 1)
     end
     BookList._jatranslation_status_wrapped = true
     return 1
@@ -2725,6 +2750,7 @@ end
 -- 翻訳テーブルへ不足分を追加する。既存の訳は上書きしない。
 local function apply_translations()
     if not is_enabled() or not is_japanese() then return 0 end
+    if applied_lang == cached_lang then return 0 end
     if type(gettext.translation) ~= "table" then return 0 end
     local added = 0
     for msgid, ja in pairs(TRANSLATIONS) do
@@ -2780,6 +2806,8 @@ local function apply_translations()
     if ok3 and type(labels) == "number" then added = added + labels end
     local ok4, disp = pcall(patch_dispatcher_names)
     if ok4 and type(disp) == "number" then added = added + disp end
+    applied_lang = cached_lang
+    if added > 0 then menu_rebuild_pending = true end
     return added
 end
 
@@ -2789,6 +2817,10 @@ if type(gettext.changeLang) == "function" and not gettext._jatranslation_wrapped
     local orig_change_lang = gettext.changeLang
     gettext.changeLang = function(...)
         local result = orig_change_lang(...)
+        -- 言語と翻訳テーブルが変わったのでキャッシュと
+        -- 適用済みフラグを更新してから再適用する
+        refresh_state_cache()
+        applied_lang = nil
         local ok, err = pcall(apply_translations)
         if not ok then logger.warn("JaTranslation: apply failed:", err) end
         return result
@@ -2819,10 +2851,12 @@ function JaTranslation:addToMainMenu(menu_items)
                 text = "未翻訳の文言を日本語で補う",
                 checked_func = function() return is_enabled() end,
                 callback = function()
+                    local new_enabled = not is_enabled()
                     if G_reader_settings then
                         G_reader_settings:saveSetting(SETTING_ENABLED,
-                            not is_enabled())
+                            new_enabled)
                     end
+                    cached_enabled = new_enabled
                     UIManager:show(InfoMessage:new{
                         text = "設定を変えました。KOReaderを再起動すると反映されます。",
                     })
@@ -2847,14 +2881,22 @@ end
 function JaTranslation:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
-        -- 既に構築済みのメニュー (並び順・起動時の画面など) があれば、
-        -- 次に開くときに翻訳済みの文言で作り直させる
-        if self.ui.menu.tab_item_table and self.ui.menu.teardownMenu then
-            pcall(function() self.ui.menu:teardownMenu() end)
-        end
     end
     local ok, err = pcall(apply_translations)
     if not ok then logger.warn("JaTranslation: apply failed:", err) end
+    -- メニューの作り直し (全プラグインの addToMainMenu と
+    -- MenuSorter フック群の再実行) は、有効かつ日本語で実際に
+    -- 翻訳を追加した直後の1回だけ。init のたびには強制しない。
+    -- メニューが未構築なら次回構築時に翻訳済み文言になるため、
+    -- その場合も保留は解消する。
+    if menu_rebuild_pending and self.ui and self.ui.menu then
+        menu_rebuild_pending = false
+        if is_enabled() and is_japanese()
+                and self.ui.menu.tab_item_table
+                and self.ui.menu.teardownMenu then
+            pcall(function() self.ui.menu:teardownMenu() end)
+        end
+    end
 end
 
 -- テスト用に公開しておく (動作には影響しない)
@@ -2873,6 +2915,8 @@ JaTranslation._internals = {
     context_plural_translations = CONTEXT_PLURAL_TRANSLATIONS,
     patch_option_labels = patch_option_labels,
     patch_dispatcher_names = patch_dispatcher_names,
+    refresh_state_cache = refresh_state_cache,
+    applied_lang = function() return applied_lang end,
 }
 
 return JaTranslation

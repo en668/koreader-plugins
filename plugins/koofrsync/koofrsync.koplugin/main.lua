@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.3
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.4
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -15,6 +15,24 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 進捗ポップアップを廃止し、「更新の状況」画面を作った。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
+
+v0.6.4 の変更 (安定性修正。機能は変えていない):
+  - 実行中フラグ等の状態をモジュール共有にし、ファイルマネージャと
+    読書画面の別インスタンスからの二重同期と、起動時自動更新の
+    二重予約を防いだ (自動予約は1起動1回)。
+  - 非同期ステップとコールバックをpcallで包み、例外時もソケット・
+    一時ファイルを片付けて必ず終了処理を通すようにした。実際の
+    エラー文は状況画面とログに出る。予約 (scheduleIn) に失敗した
+    場合は即時実行せずエラー終了する (再帰暴走の防止)。
+  - 開いている本の後回し判定を、絞り込み時だけでなくダウンロード
+    開始前と置き換え直前にも realpath 正規化して再確認する。
+  - 受信サイズに上限を付けた (期待サイズ超過で中断、PROPFINDは
+    4MB、chunkedの行長上限、フォルダ総数上限と訪問済み集合)。
+  - ⟲アイコンSVGは無い/内容が違う時だけ書き直す。状況画面の
+    1秒刷新は内容が変わった時だけにし、ページを保持する。
+  - 対象フォルダ選択・接続診断に実行中ガードを追加。完了後は
+    状態全体ではなく要約だけ保持する。更新記録は一時ファイル
+    経由で原子的に保存する。
 
 v0.6.3 の変更:
   - Wi-FiがOFFの時 (Wi-Fi未接続、モバイルデータのみ等) は取得
@@ -141,12 +159,39 @@ local POLL_DELAY = 0.05 -- 秒
 local RECV_SIZE = 16384
 local SLICE_MAX_BYTES = 256 * 1024
 local INACTIVITY_TIMEOUT = 45 -- 秒 (通信が全く進まない場合)
-local MAX_BODY = 32 * 1024 * 1024 -- PROPFIND応答等の上限
+-- PROPFIND応答の上限。1フォルダ分の一覧なので数MBあれば十分で、
+-- 異常な応答でメモリを圧迫しないようにする。
+local MAX_PROPFIND_BODY = 4 * 1024 * 1024
+local MAX_BODY = MAX_PROPFIND_BODY -- ファイル以外 (本文) の上限
+-- サイズ不明のダウンロードの上限。期待サイズが分かる場合は
+-- そのサイズを超えた時点で中断する。
+local MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
+local MAX_CHUNKED_LINE = 8192 -- chunkedのサイズ行/トレーラ行の上限
+local MAX_FOLDERS = 1000 -- 走査するフォルダ総数の上限
 
 local KoofrSync = WidgetContainer:extend{
     name = "koofrsync",
     is_doc_only = false,
 }
+
+-- ファイルマネージャと読書画面でプラグインのインスタンスが
+-- 別々に作られるため、実行中フラグ等の状態はモジュール共有に
+-- する。インスタンス単位だと二重同期や自動更新の二重予約が
+-- 起きる。
+local shared = {
+    syncing = false,
+    sync_state = nil,
+    status = nil, -- 実行中はstate、完了後は要約だけを保持する
+    status_menu = nil,
+    status_sig = nil, -- 状況画面の表示内容の署名 (無駄な刷新防止)
+    auto_scheduled = false, -- 起動時自動更新は1起動1回だけ予約
+    aux_busy = false, -- 対象フォルダ選択/接続診断の取得中
+    aux_req = nil,
+    open_path = nil, -- 現在開いている本 (読書画面のinitで更新)
+    icon_name = nil, -- ⟲アイコンの判定結果 (メニュー構築で再判定しない)
+}
+
+local unpack = unpack or table.unpack
 
 ----------------------------------------------------------------------
 -- 小物
@@ -316,17 +361,18 @@ local function ensure_dir(path)
         or lfs.attributes(path, "mode") == "directory"
 end
 
+-- 遅延実行を予約する。予約に失敗したら fn を即時実行せず
+-- false を返す。即時実行すると、再予約の連鎖がその場で再帰的に
+-- 進んで暴走する (呼び出し側はエラー終了/見送りにする)。
 local function schedule(delay, fn)
     if UIManager.scheduleIn then
-        local ok = pcall(UIManager.scheduleIn, UIManager, delay, fn)
+        local ok, err = pcall(UIManager.scheduleIn, UIManager, delay, fn)
         if ok then return true end
+        logger.warn("KoofrSync: scheduleIn failed:", tostring(err))
+    else
+        logger.warn("KoofrSync: UIManager.scheduleIn unavailable")
     end
-    fn()
     return false
-end
-
-local function defer(fn)
-    return schedule(POLL_DELAY, fn)
 end
 
 ----------------------------------------------------------------------
@@ -374,7 +420,12 @@ local function new_chunked_decoder(on_data)
         while true do
             if state == "size" then
                 local line_end = buf:find("\r\n", 1, true)
-                if not line_end then return false end
+                if not line_end then
+                    if #buf > MAX_CHUNKED_LINE then
+                        return false, "chunked応答の行が長すぎます"
+                    end
+                    return false
+                end
                 local line = buf:sub(1, line_end - 1)
                 buf = buf:sub(line_end + 2)
                 local size = tonumber(line:match("^%s*(%x+)"), 16)
@@ -401,7 +452,12 @@ local function new_chunked_decoder(on_data)
                 state = "size"
             elseif state == "trailer" then
                 local line_end = buf:find("\r\n", 1, true)
-                if not line_end then return false end
+                if not line_end then
+                    if #buf > MAX_CHUNKED_LINE then
+                        return false, "chunked応答の行が長すぎます"
+                    end
+                    return false
+                end
                 local line = buf:sub(1, line_end - 1)
                 buf = buf:sub(line_end + 2)
                 if line == "" then
@@ -422,18 +478,36 @@ end
 -- 戻り値: 中断用ハンドル { abort = function() end }
 local function async_http_request(req)
     local handle = { aborted = false }
+    -- コールバックの例外で後片付けが止まらないよう包む。
+    -- 同期側のコールバックは自前でもpcallして終了処理を通す。
+    local function call_on_done(...)
+        local ok, err = pcall(req.on_done, ...)
+        if not ok then
+            logger.warn("KoofrSync: on_done callback failed:",
+                tostring(err))
+        end
+    end
+    -- 開始直後のエラー通知。予約できなければその場で通知する
+    -- (呼び出し側の再予約が失敗すれば終了処理へ回るため、
+    -- 再帰的に進み続けることはない)。
+    local function notify_later(...)
+        local args = { ... }
+        local n = select("#", ...)
+        if not schedule(0.01, function()
+                call_on_done(unpack(args, 1, n))
+            end) then
+            call_on_done(...)
+        end
+    end
     local parsed = parse_url(req.url)
     if not parsed then
-        schedule(0.01, function()
-            req.on_done(nil, nil, "URLを解釈できません: " .. req.url)
-        end)
+        notify_later(nil, nil, "URLを解釈できません: " .. req.url)
         return handle
     end
     local ok_socket, socket = pcall(require, "socket")
     if not ok_socket or not socket or not socket.tcp then
-        schedule(0.01, function()
-            req.on_done(nil, nil, "通信用モジュール (socket) が読み込めません")
-        end)
+        notify_later(nil, nil,
+            "通信用モジュール (socket) が読み込めません")
         return handle
     end
 
@@ -444,6 +518,20 @@ local function async_http_request(req)
     local head_done = false
     local code, headers
     local body_chunks, body_len = {}, 0
+    local received_len = 0
+    -- 受信上限: 期待サイズが分かればそれを超えた時点で中断。
+    -- 分からなければダウンロードは1GB、本文 (PROPFIND等) は
+    -- 数MBを上限にする。
+    local max_bytes
+    if req.expected_size then
+        max_bytes = req.expected_size
+    elseif req.max_bytes then
+        max_bytes = req.max_bytes
+    elseif req.dest_path then
+        max_bytes = MAX_DOWNLOAD_BYTES
+    else
+        max_bytes = MAX_BODY
+    end
     local content_remaining = nil
     local chunked = nil
     local last_progress = now_seconds()
@@ -454,6 +542,9 @@ local function async_http_request(req)
         if conn then pcall(function() conn:close() end) conn = nil end
     end
     handle.abort = function()
+        -- 完了後のabortで完成した一時ファイルを消さない
+        -- (リダイレクト先が進行中の場合だけ後片付けする)。
+        if stage == "done" and not handle.next then return end
         handle.aborted = true
         cleanup()
         if req.dest_path then os.remove(req.dest_path) end
@@ -464,7 +555,7 @@ local function async_http_request(req)
         stage = "done"
         cleanup()
         if req.dest_path then os.remove(req.dest_path) end
-        req.on_done(nil, http_code, err)
+        call_on_done(nil, http_code, err)
     end
 
     local function succeed()
@@ -473,18 +564,18 @@ local function async_http_request(req)
         cleanup()
         if req.dest_path then
             if code >= 200 and code < 300 then
-                req.on_done(true, code)
+                call_on_done(true, code)
             else
                 os.remove(req.dest_path)
-                req.on_done(nil, code, "HTTP " .. tostring(code))
+                call_on_done(nil, code, "HTTP " .. tostring(code))
             end
         else
             local body = table.concat(body_chunks)
             if code >= 200 and code < 300 then
-                req.on_done(body, code)
+                call_on_done(body, code)
             else
                 local detail = trim(body:gsub("<[^>]+>", " ")):sub(1, 200)
-                req.on_done(nil, code, "HTTP " .. tostring(code)
+                call_on_done(nil, code, "HTTP " .. tostring(code)
                     .. (detail ~= "" and (": " .. detail) or ""))
             end
         end
@@ -493,8 +584,21 @@ local function async_http_request(req)
     local function deliver_body(data)
         if stage == "done" then return false end
         if #data == 0 then return true end
+        received_len = received_len + #data
+        if received_len > max_bytes then
+            fail(string.format(
+                "受信サイズが上限を超えたため中断しました"
+                .. " (上限 %d バイト)", max_bytes))
+            return false
+        end
         last_progress = now_seconds()
-        if req.on_bytes then req.on_bytes(#data) end
+        if req.on_bytes then
+            local ok_cb, cb_err = pcall(req.on_bytes, #data)
+            if not ok_cb then
+                fail("受信コールバックでエラー: " .. tostring(cb_err))
+                return false
+            end
+        end
         if req.dest_path then
             if not file then
                 file = io.open(req.dest_path, "wb")
@@ -510,10 +614,6 @@ local function async_http_request(req)
             end
         else
             body_len = body_len + #data
-            if body_len > MAX_BODY then
-                fail("応答が大きすぎます")
-                return false
-            end
             body_chunks[#body_chunks + 1] = data
         end
         return true
@@ -578,7 +678,16 @@ local function async_http_request(req)
                     next_req.method = "GET"
                     next_req.body = nil
                 end
-                handle.next = async_http_request(next_req)
+                local ok_next, next_handle = pcall(
+                    async_http_request, next_req)
+                if not ok_next then
+                    if req.dest_path then os.remove(req.dest_path) end
+                    call_on_done(nil, code,
+                        "リダイレクト先への接続開始に失敗しました: "
+                        .. tostring(next_handle))
+                    return true
+                end
+                handle.next = next_handle
                 local orig_abort = handle.abort
                 handle.abort = function()
                     orig_abort()
@@ -595,6 +704,13 @@ local function async_http_request(req)
                 end)
             elseif headers["content-length"] then
                 content_remaining = tonumber(headers["content-length"])
+            end
+            if content_remaining and content_remaining > max_bytes then
+                fail(string.format(
+                    "受信サイズが上限を超えています"
+                    .. " (Content-Length %d バイト、上限 %d バイト)",
+                    content_remaining, max_bytes), code)
+                return true
             end
             if rest ~= "" then return feed(rest) end
             if content_remaining == 0 then
@@ -807,10 +923,26 @@ local function async_http_request(req)
             end
         end
         if stage ~= "done" and not handle.aborted then
-            schedule(POLL_DELAY, step)
+            if not schedule(POLL_DELAY, step) then
+                fail("処理の再予約に失敗したため中断しました"
+                    .. " (scheduleIn)", code)
+            end
         end
     end
-    schedule(0.01, step)
+    -- ステップ内の例外 (ソケット操作等) でロックやファイルが
+    -- 残らないよう、必ず fail 経由で後片付けと通知を通す。
+    local step_body = step
+    step = function()
+        local ok, err = pcall(step_body)
+        if not ok then
+            logger.warn("KoofrSync: async step failed:",
+                tostring(err))
+            fail("内部エラーで中断しました: " .. tostring(err), code)
+        end
+    end
+    if not schedule(0.01, step) then
+        fail("処理の予約に失敗したため中断しました (scheduleIn)")
+    end
     return handle
 end
 
@@ -860,22 +992,44 @@ end
 
 function KoofrSync:saveRecords(records)
     local ok, DataStorage = pcall(require, "datastorage")
-    if not ok or not DataStorage then return end
+    if not ok or not DataStorage then return false end
     local path = DataStorage:getSettingsDir()
         .. "/koofrsync_records.lua"
-    local f = io.open(path, "w")
-    if not f then return end
-    f:write("return {\n")
-    for rel, rec in pairs(records) do
-        f:write(string.format("  [%q] = { size = %s, mtime = %s,"
-            .. " etag = %s },\n",
+    local lines = { "return {\n" }
+    for rel, rec in pairs(records or {}) do
+        lines[#lines + 1] = string.format(
+            "  [%q] = { size = %s, mtime = %s, etag = %s },\n",
             rel,
             rec.size and tostring(rec.size) or "nil",
             rec.mtime and tostring(rec.mtime) or "nil",
-            rec.etag and string.format("%q", rec.etag) or "nil"))
+            rec.etag and string.format("%q", rec.etag) or "nil")
     end
-    f:write("}\n")
-    f:close()
+    lines[#lines + 1] = "}\n"
+    -- 一時ファイルへ書いてからrenameし、途中で落ちても
+    -- 記録ファイルが壊れないようにする。
+    local tmp = path .. ".tmp"
+    local f, ferr = io.open(tmp, "w")
+    if not f then
+        logger.warn("KoofrSync: cannot open records tmp:",
+            tostring(ferr))
+        return false
+    end
+    local wok, werr = f:write(table.concat(lines))
+    local cok, cerr = f:close()
+    if not wok or (cok == nil and cerr ~= nil) then
+        os.remove(tmp)
+        logger.warn("KoofrSync: cannot write records:",
+            tostring(werr or cerr))
+        return false
+    end
+    local renamed, rerr = os.rename(tmp, path)
+    if not renamed then
+        os.remove(tmp)
+        logger.warn("KoofrSync: cannot replace records:",
+            tostring(rerr))
+        return false
+    end
+    return true
 end
 
 ----------------------------------------------------------------------
@@ -890,7 +1044,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.4.1",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.4",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -909,6 +1063,7 @@ function KoofrSync:listFolderAsync(rel, callback)
         method = "PROPFIND",
         url = url,
         body = PROPFIND_BODY,
+        max_bytes = MAX_PROPFIND_BODY,
         headers = self:authHeaders{
             ["Depth"] = "1",
             ["Content-Type"] = "application/xml; charset=utf-8",
@@ -922,17 +1077,28 @@ function KoofrSync:listFolderAsync(rel, callback)
                 callback(nil, err)
                 return
             end
-            local entries = parse_propfind(body)
-            local base_path = self:basePath()
-            local result = {}
-            for _, e in ipairs(entries) do
-                local erel = href_to_relpath(e.href, base_path)
-                if erel ~= rel and erel ~= rel:gsub("/$", "") then
-                    e.rel = erel
-                    e.name = erel:gsub("/$", ""):match("([^/]+)$")
-                        or erel
-                    result[#result + 1] = e
+            -- 解析で例外が出ても必ずcallbackを呼ぶ
+            -- (呼ばないと同期が止まったままになる)。
+            local ok_parse, result = pcall(function()
+                local entries = parse_propfind(body)
+                local base_path = self:basePath()
+                local list = {}
+                for _, e in ipairs(entries) do
+                    local erel = href_to_relpath(e.href, base_path)
+                    if erel ~= rel
+                            and erel ~= rel:gsub("/$", "") then
+                        e.rel = erel
+                        e.name = erel:gsub("/$", "")
+                            :match("([^/]+)$") or erel
+                        list[#list + 1] = e
+                    end
                 end
+                return list
+            end)
+            if not ok_parse then
+                callback(nil, "フォルダ一覧の解析に失敗しました: "
+                    .. tostring(result))
+                return
             end
             callback(result)
         end,
@@ -944,14 +1110,14 @@ end
 ----------------------------------------------------------------------
 
 function KoofrSync:_setStatus(state)
-    self._status = state
-    if self._status_menu then
+    shared.status = state
+    if shared.status_menu then
         self:_refreshStatusMenu()
     end
 end
 
 function KoofrSync:_statusLines()
-    local st = self._status
+    local st = shared.status
     if not st then
         return { "まだ更新を実行していません" }
     end
@@ -996,6 +1162,10 @@ function KoofrSync:_statusLines()
         lines[#lines + 1] = string.format(
             "同名のため対象外: %d 冊", st.duplicates)
     end
+    if st.folders_skipped and st.folders_skipped > 0 then
+        lines[#lines + 1] = string.format(
+            "フォルダが多すぎるため省略: %d 件", st.folders_skipped)
+    end
     if st.date_restore_failed and st.date_restore_failed > 0 then
         lines[#lines + 1] = string.format(
             "最後に読んだ日付を戻せなかった: %d 冊",
@@ -1026,62 +1196,118 @@ function KoofrSync:_statusItems()
         }
     end
     items[#items + 1] = {
-        text = self._syncing and "更新中です (閉じても続きます)"
+        text = shared.syncing and "更新中です (閉じても続きます)"
             or "今すぐ更新する",
         callback = function()
-            if not self._syncing then self:sync() end
+            if not shared.syncing then self:sync() end
         end,
     }
     items[#items + 1] = {
         text = "閉じる",
         callback = function()
-            if self._status_menu then
-                UIManager:close(self._status_menu)
+            if shared.status_menu then
+                UIManager:close(shared.status_menu)
             end
         end,
     }
     return items
 end
 
-function KoofrSync:_refreshStatusMenu()
-    local menu = self._status_menu
-    if not menu then return end
-    if menu.switchItemTable then
-        pcall(menu.switchItemTable, menu,
-            "Koofrから書籍を更新: 状況", self:_statusItems(), 1)
+function KoofrSync:_statusSignature()
+    local ok, sig = pcall(function()
+        return table.concat(self:_statusLines(), "\n")
+            .. "|" .. tostring(shared.syncing)
+    end)
+    if ok then return sig end
+    return nil
+end
+
+-- 状況画面を刷新する。内容が変わっていない時は触らず
+-- (1秒ごとの無駄な再描画防止)、ページ位置は保持する。
+-- 表示側の例外で同期を止めないよう全体をpcallで包む。
+function KoofrSync:_refreshStatusMenu(force)
+    local ok, err = pcall(function()
+        local menu = shared.status_menu
+        if not menu or not menu.switchItemTable then return end
+        local sig = self:_statusSignature()
+        if not force and sig and sig == shared.status_sig then
+            return
+        end
+        local items = self:_statusItems()
+        -- switchItemTableの第3引数は項目番号。現在のページ
+        -- 先頭の項目番号を渡してページを保持する。
+        local index = 1
+        if type(menu.itemnumber) == "number"
+                and menu.itemnumber >= 1 then
+            index = menu.itemnumber
+        elseif type(menu.page) == "number"
+                and type(menu.perpage) == "number"
+                and menu.perpage > 0 then
+            index = (menu.page - 1) * menu.perpage + 1
+        end
+        if index > #items then index = math.max(1, #items) end
+        menu:switchItemTable("Koofrから書籍を更新: 状況",
+            items, index)
+        shared.status_sig = sig
+    end)
+    if not ok then
+        logger.warn("KoofrSync: status menu refresh failed:",
+            tostring(err))
     end
 end
 
--- 状況タブを開く。開いている間は1秒ごとに表示を更新し、
--- 閉じても更新処理は続く。
+-- 状況タブを開く。開いている間は1秒ごとに表示を確認し、
+-- 内容が変わった時だけ刷新する。閉じても更新処理は続く。
 function KoofrSync:showStatusTab()
-    if self._status_menu then
-        self:_refreshStatusMenu()
+    if shared.status_menu then
+        self:_refreshStatusMenu(true)
         return
     end
-    local menu
-    menu = Menu:new{
-        title = "Koofrから書籍を更新: 状況",
-        item_table = self:_statusItems(),
-        is_popout = false,
-        close_callback = function()
-            if self._status_menu == menu then
-                self._status_menu = nil
+    local ok, err = pcall(function()
+        local menu
+        menu = Menu:new{
+            title = "Koofrから書籍を更新: 状況",
+            item_table = self:_statusItems(),
+            is_popout = false,
+            close_callback = function()
+                if shared.status_menu == menu then
+                    shared.status_menu = nil
+                    shared.status_sig = nil
+                end
+            end,
+            onMenuSelect = function(_, item)
+                if item.callback then
+                    local ok_cb, cb_err = pcall(item.callback)
+                    if not ok_cb then
+                        logger.warn(
+                            "KoofrSync: status item failed:",
+                            tostring(cb_err))
+                    end
+                end
+                return true
+            end,
+        }
+        shared.status_menu = menu
+        shared.status_sig = self:_statusSignature()
+        UIManager:show(menu)
+        local function tick()
+            if shared.status_menu ~= menu then return end
+            self:_refreshStatusMenu()
+            if not schedule(1, tick) then
+                logger.warn(
+                    "KoofrSync: status tick schedule failed")
             end
-        end,
-        onMenuSelect = function(_, item)
-            if item.callback then item.callback() end
-            return true
-        end,
-    }
-    self._status_menu = menu
-    UIManager:show(menu)
-    local function tick()
-        if self._status_menu ~= menu then return end
-        self:_refreshStatusMenu()
+        end
         schedule(1, tick)
+    end)
+    if not ok then
+        shared.status_menu = nil
+        shared.status_sig = nil
+        logger.warn("KoofrSync: showStatusTab failed:",
+            tostring(err))
+        self:showMessage("状況画面を開けませんでした:\n"
+            .. tostring(err))
     end
-    schedule(1, tick)
 end
 
 ----------------------------------------------------------------------
@@ -1132,14 +1358,81 @@ local function wifi_state()
     return nil
 end
 
+local function ffi_realpath(path)
+    local ok, ffiUtil = pcall(require, "ffi/util")
+    if ok and ffiUtil and type(ffiUtil.realpath) == "function" then
+        local ok2, real = pcall(ffiUtil.realpath, path)
+        if ok2 and type(real) == "string" and real ~= "" then
+            return real
+        end
+    end
+    return nil
+end
+
+-- パスを正規化する (シンボリックリンク・相対表記の違いを吸収)。
+-- ファイルがまだ無い場合は親フォルダを正規化してつなぐ。
+local function normalized_path(path)
+    if not path then return nil end
+    local real = ffi_realpath(path)
+    if real then return real end
+    local dir, name = path:match("^(.*)/([^/]+)$")
+    if dir and dir ~= "" then
+        local rdir = ffi_realpath(dir)
+        if rdir then return rdir .. "/" .. name end
+    end
+    return (path:gsub("/+$", ""):gsub("//+", "/"))
+end
+
+-- local_path が現在開いている本かどうか。読書画面のインスタンス
+-- (shared.open_path) と自インスタンスの両方を見る。
+function KoofrSync:_isOpenBook(local_path)
+    local open_path = shared.open_path
+        or (self.ui and self.ui.document and self.ui.document.file)
+    if not open_path or not local_path then return false end
+    if shared._open_norm_raw ~= open_path then
+        shared._open_norm_raw = open_path
+        shared._open_norm = normalized_path(open_path)
+    end
+    return shared._open_norm == normalized_path(local_path)
+end
+
 function KoofrSync:showMessage(text, timeout)
-    UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
+    local ok, err = pcall(function()
+        UIManager:show(InfoMessage:new{
+            text = text, timeout = timeout })
+    end)
+    if not ok then
+        logger.warn("KoofrSync: showMessage failed:", tostring(err))
+    end
 end
 
 function KoofrSync:sync(opts)
+    local ok, err = pcall(self._syncImpl, self, opts)
+    if not ok then
+        logger.warn("KoofrSync: sync failed to start:",
+            tostring(err))
+        if shared.syncing and shared.sync_state
+                and not shared.sync_state.finished then
+            self:_abortSync(shared.sync_state, err)
+        elseif not (opts and opts.quiet) then
+            self:showMessage("Koofrから書籍を更新:\n"
+                .. "開始できませんでした: " .. tostring(err))
+        end
+    end
+end
+
+function KoofrSync:_syncImpl(opts)
     opts = opts or {}
-    if self._syncing then
+    if shared.syncing then
         if not opts.quiet then self:showStatusTab() end
+        return
+    end
+    if shared.aux_busy then
+        if not opts.quiet then
+            self:showMessage("Koofrから書籍を更新:\n"
+                .. "フォルダ一覧などを取得中です。"
+                .. "終わってからもう一度実行してください。")
+        end
         return
     end
     if wifi_state() == false then
@@ -1191,21 +1484,65 @@ function KoofrSync:sync(opts)
         last_activity = os.time(),
         folders_done = 0,
         bytes = 0,
+        folders_seen = {},
+        folders_queued = 1,
+        folders_skipped = 0,
+        current_req = nil,
+        current_part = nil,
+        finished = false,
     }
-    if not ensure_dir(state.local_root) then
+    state.folders_seen[state.remote_root] = true
+    local ok_dir, dir_result = pcall(ensure_dir, state.local_root)
+    if not ok_dir or not dir_result then
         if not opts.quiet then
             self:showMessage("Koofrから書籍を更新:\n"
-                .. "保存先フォルダを作れません: " .. state.local_root)
+                .. "保存先フォルダを作れません: " .. state.local_root
+                .. (not ok_dir
+                    and ("\n" .. tostring(dir_result)) or ""))
         end
         return
     end
-    self._syncing = true
-    self._sync_state = state
+    shared.syncing = true
+    shared.sync_state = state
     self:_setStatus(state)
     if not state.background then
         self:showStatusTab()
     end
-    defer(function() self:_scanStep(state) end)
+    self:_deferStep(state, function() self:_scanStep(state) end)
+end
+
+-- 同期ステップを遅延実行する。ステップ内の例外と予約失敗の
+-- どちらでも、後片付けと終了処理を必ず通す。
+function KoofrSync:_deferStep(state, fn)
+    if state.finished then return end
+    local ok = schedule(POLL_DELAY, function()
+        if state.finished then return end
+        local ok_step, err = pcall(fn)
+        if not ok_step then
+            self:_abortSync(state, err)
+        end
+    end)
+    if not ok then
+        self:_abortSync(state,
+            "処理の再予約に失敗しました (scheduleIn)")
+    end
+end
+
+-- 例外等で同期を中断する。通信と一時ファイルを片付け、
+-- 実際のエラー文を状況画面に残して終了処理を通す。
+function KoofrSync:_abortSync(state, err)
+    if state.finished then return end
+    logger.warn("KoofrSync: sync aborted:", tostring(err))
+    if state.current_req and state.current_req.abort then
+        pcall(state.current_req.abort)
+    end
+    state.current_req = nil
+    if state.current_part then
+        os.remove(state.current_part)
+        state.current_part = nil
+    end
+    self:_fail(state, "内部エラーで中断", tostring(err))
+    self:_finish(state, true)
 end
 
 function KoofrSync:_fail(state, reason, err)
@@ -1218,6 +1555,7 @@ end
 
 -- ウォッチドッグ: 180秒以上進んでいなければ中断する
 function KoofrSync:_watchdog(state)
+    if state.finished then return true end
     if os.time() - (state.last_activity or 0) > 180 then
         if state.current_req and state.current_req.abort then
             pcall(state.current_req.abort)
@@ -1233,6 +1571,7 @@ end
 -- 実行途中でWi-Fiが切れたら安全に中断する。済んだ分の記録は
 -- _finish で保存され、残りは次回同期で再試行される。
 function KoofrSync:_wifiLost(state)
+    if state.finished then return true end
     if wifi_state() ~= false then return false end
     if state.current_req and state.current_req.abort then
         pcall(state.current_req.abort)
@@ -1248,6 +1587,7 @@ end
 
 -- フォルダを1つずつ走査してEPUB一覧を作る (非同期+ディレイ)
 function KoofrSync:_scanStep(state)
+    if state.finished then return end
     if self:_watchdog(state) then return end
     if self:_wifiLost(state) then return end
     local folder = table.remove(state.folders, 1)
@@ -1256,49 +1596,83 @@ function KoofrSync:_scanStep(state)
     end
     state.current_req = self:listFolderAsync(folder.rel,
         function(entries, err)
-            state.current_req = nil
-            state.folders_done = state.folders_done + 1
-            state.last_activity = os.time()
-            if not entries then
-                self:_fail(state, "フォルダ一覧の取得失敗", err)
-            else
-                for _, e in ipairs(entries) do
-                    if e.is_dir then
-                        if folder.depth < MAX_DEPTH then
-                            state.folders[#state.folders + 1] =
-                                { rel = e.rel,
-                                  depth = folder.depth + 1 }
-                        end
-                    elseif e.name:lower():match("%.epub$") then
-                        if #state.files < MAX_FILES then
-                            local rel_local = e.rel
-                            if state.remote_root ~= ""
-                                    and rel_local:sub(1,
-                                        #state.remote_root + 1)
-                                        == state.remote_root .. "/" then
-                                rel_local = rel_local:sub(
-                                    #state.remote_root + 2)
+            if state.finished then return end
+            local ok_cb, cb_err = pcall(function()
+                state.current_req = nil
+                state.folders_done = state.folders_done + 1
+                state.last_activity = os.time()
+                if not entries then
+                    self:_fail(state, "フォルダ一覧の取得失敗", err)
+                else
+                    for _, e in ipairs(entries) do
+                        if e.is_dir then
+                            if folder.depth < MAX_DEPTH then
+                                -- 訪問済み集合で循環と重複を防ぎ、
+                                -- フォルダ総数にも上限を付ける。
+                                local key = e.rel:gsub("/+$", "")
+                                if not state.folders_seen[key] then
+                                    if state.folders_queued
+                                            < MAX_FOLDERS then
+                                        state.folders_seen[key] = true
+                                        state.folders_queued =
+                                            state.folders_queued + 1
+                                        state.folders[
+                                            #state.folders + 1] =
+                                            { rel = e.rel,
+                                              depth = folder.depth + 1 }
+                                    else
+                                        state.folders_skipped =
+                                            state.folders_skipped + 1
+                                        if not state
+                                                .folder_limit_noted then
+                                            state.folder_limit_noted =
+                                                true
+                                            self:_fail(state,
+                                                "フォルダが多すぎるため"
+                                                .. "一部を省略",
+                                                "フォルダ数が上限 "
+                                                .. MAX_FOLDERS
+                                                .. " 件を超えたため、"
+                                                .. "残りのフォルダは"
+                                                .. "対象外にしました")
+                                        end
+                                    end
+                                end
                             end
-                            e.rel_local = rel_local
-                            state.files[#state.files + 1] = e
+                        elseif e.name:lower():match("%.epub$") then
+                            if #state.files < MAX_FILES then
+                                local rel_local = e.rel
+                                if state.remote_root ~= ""
+                                        and rel_local:sub(1,
+                                            #state.remote_root + 1)
+                                            == state.remote_root .. "/" then
+                                    rel_local = rel_local:sub(
+                                        #state.remote_root + 2)
+                                end
+                                e.rel_local = rel_local
+                                state.files[#state.files + 1] = e
+                            end
                         end
                     end
+                    state.found = #state.files
                 end
-                state.found = #state.files
+                self:_setStatus(state)
+                self:_deferStep(state,
+                    function() self:_scanStep(state) end)
+            end)
+            if not ok_cb then
+                self:_abortSync(state, cb_err)
             end
-            self:_setStatus(state)
-            defer(function() self:_scanStep(state) end)
         end)
 end
 
 -- 更新対象の絞り込み。冊数が多くても止まらないよう刻む。
 function KoofrSync:_filterStep(state, index)
+    if state.finished then return end
     if self:_watchdog(state) then return end
     state.queue = state.queue or {}
     state.seen_local = state.seen_local or {}
     local slice_start = now_seconds()
-    local open_path = self.ui and self.ui.document
-        and self.ui.document.file
     while index <= #state.files do
         local f = state.files[index]
         index = index + 1
@@ -1321,7 +1695,7 @@ function KoofrSync:_filterStep(state, index)
         local attr = lfs.attributes(local_path)
         local need = needs_update(f, attr, state.records[f.rel])
         state.checked = state.checked + 1
-        if need and open_path and open_path == local_path then
+        if need and self:_isOpenBook(local_path) then
             -- 開いている本は後回し。記録も更新しないので、
             -- 本を閉じた後の次回同期で取り込まれる。
             state.deferred = state.deferred + 1
@@ -1342,7 +1716,8 @@ function KoofrSync:_filterStep(state, index)
     end
     state.last_activity = os.time()
     if index <= #state.files then
-        return defer(function() self:_filterStep(state, index) end)
+        return self:_deferStep(state,
+            function() self:_filterStep(state, index) end)
     end
     state.total = #state.queue
     state.done = 0
@@ -1351,53 +1726,74 @@ function KoofrSync:_filterStep(state, index)
     if state.total == 0 then
         return self:_finish(state, false)
     end
-    defer(function() self:_downloadStep(state) end)
+    self:_deferStep(state,
+        function() self:_downloadStep(state) end)
 end
 
 -- 1冊ずつ非同期ダウンロードする。受信自体がスライス分割+
 -- ディレイで進むため、大きな本でも画面は止まらない。
 function KoofrSync:_downloadStep(state)
+    if state.finished then return end
     if self:_watchdog(state) then return end
     if self:_wifiLost(state) then return end
     local f = table.remove(state.queue, 1)
     if not f then return self:_finish(state, false) end
+    -- 絞り込み後に開かれた本も後回しにする (開始直前に再確認)。
+    if self:_isOpenBook(f.local_path) then
+        state.deferred = state.deferred + 1
+        state.done = state.done + 1
+        self:_setStatus(state)
+        return self:_deferStep(state,
+            function() self:_downloadStep(state) end)
+    end
     local dir = f.local_path:match("^(.*)/[^/]+$")
     if dir and not ensure_dir(dir) then
         self:_fail(state, "保存先フォルダ作成失敗", dir)
         state.done = state.done + 1
         self:_setStatus(state)
-        return defer(function() self:_downloadStep(state) end)
+        return self:_deferStep(state,
+            function() self:_downloadStep(state) end)
     end
     local part = f.local_path .. ".part"
     os.remove(part)
+    state.current_part = part
     local url = self:baseUrl() .. encode_path(f.rel)
     state.current_req = async_http_request{
         method = "GET",
         url = url,
         headers = self:authHeaders(),
         dest_path = part,
+        expected_size = f.size,
         on_bytes = function(n)
             state.bytes = (state.bytes or 0) + n
             state.last_activity = os.time()
         end,
         on_done = function(ok, code, err)
-            state.current_req = nil
-            state.last_activity = os.time()
-            if not ok then
-                os.remove(part)
-                self:_fail(state, "ダウンロード失敗 (HTTP "
-                    .. tostring(code or "?") .. ")", err)
-            else
-                self:_completeDownload(state, f, part)
+            if state.finished then return end
+            local ok_cb, cb_err = pcall(function()
+                state.current_req = nil
+                state.last_activity = os.time()
+                if not ok then
+                    os.remove(part)
+                    self:_fail(state, "ダウンロード失敗 (HTTP "
+                        .. tostring(code or "?") .. ")", err)
+                else
+                    self:_completeDownload(state, f, part)
+                end
+                state.current_part = nil
+                state.done = state.done + 1
+                -- 途中でアプリが落ちても、済んだ分を
+                -- 再ダウンロードしないよう記録を時々保存する
+                if state.done % 10 == 0 then
+                    self:saveRecords(state.records)
+                end
+                self:_setStatus(state)
+                self:_deferStep(state,
+                    function() self:_downloadStep(state) end)
+            end)
+            if not ok_cb then
+                self:_abortSync(state, cb_err)
             end
-            state.done = state.done + 1
-            -- 途中でアプリが落ちても、済んだ分を再ダウンロード
-            -- しないよう記録を時々保存する
-            if state.done % 10 == 0 then
-                self:saveRecords(state.records)
-            end
-            self:_setStatus(state)
-            defer(function() self:_downloadStep(state) end)
         end,
     }
 end
@@ -1414,11 +1810,7 @@ local function history_last_read_time(path)
             or type(ReadHistory.hist) ~= "table" then
         return nil
     end
-    local real = path
-    local ok_ffi, ffiUtil = pcall(require, "ffi/util")
-    if ok_ffi and ffiUtil and ffiUtil.realpath then
-        real = ffiUtil.realpath(path) or path
-    end
+    local real = ffi_realpath(path) or path
     for _, v in ipairs(ReadHistory.hist) do
         if v.file == path or v.file == real then
             return v.time
@@ -1430,11 +1822,24 @@ end
 -- .part のサイズ照合と置き換え、記録更新
 function KoofrSync:_completeDownload(state, f, part)
     local attr = lfs.attributes(part)
-    if f.size and attr and attr.size ~= f.size then
+    if not attr then
+        os.remove(part)
+        self:_fail(state, "ダウンロード失敗",
+            "一時ファイルがありません: " .. part)
+        return
+    end
+    if f.size and attr.size ~= f.size then
         os.remove(part)
         self:_fail(state, "サイズ不一致",
             string.format("期待 %d バイト、実際 %d バイト",
                 f.size, attr.size))
+        return
+    end
+    -- ダウンロード中に開かれた本は置き換え直前にも再確認し、
+    -- 後回しにする (記録も更新しないので次回取り込まれる)。
+    if self:_isOpenBook(f.local_path) then
+        os.remove(part)
+        state.deferred = state.deferred + 1
         return
     end
     -- .partは保存先と同じフォルダにあるため、renameで原子的に
@@ -1475,14 +1880,61 @@ function KoofrSync:_completeDownload(state, f, part)
 end
 
 function KoofrSync:_finish(state, timed_out)
-    self._syncing = false
-    self._sync_state = nil
+    if state.finished then return end
+    state.finished = true
+    shared.syncing = false
+    if shared.sync_state == state then
+        shared.sync_state = nil
+    end
+    if state.current_req and state.current_req.abort then
+        pcall(state.current_req.abort)
+    end
+    state.current_req = nil
+    if state.current_part then
+        os.remove(state.current_part)
+        state.current_part = nil
+    end
     state.phase = (timed_out or (state.failed > 0
         and state.downloaded == 0 and state.checked == 0))
         and "failed" or "done"
     state.finished_at = os.time()
-    self:saveRecords(state.records)
-    self:_setStatus(state)
+    local ok_save, save_err = pcall(
+        self.saveRecords, self, state.records)
+    if not ok_save then
+        logger.warn("KoofrSync: saveRecords failed:",
+            tostring(save_err))
+    end
+    -- 完了後は状態全体 (ファイル一覧・記録等) を保持せず、
+    -- 状況画面用の要約だけ残す。
+    shared.status = {
+        phase = state.phase,
+        folders_done = state.folders_done,
+        found = state.found,
+        total = state.total,
+        done = state.done,
+        bytes = state.bytes,
+        checked = state.checked,
+        downloaded = state.downloaded,
+        skipped = state.skipped,
+        failed = state.failed,
+        deferred = state.deferred,
+        duplicates = state.duplicates,
+        folders_skipped = state.folders_skipped,
+        date_restore_failed = state.date_restore_failed,
+        fail_reasons = state.fail_reasons,
+        first_error = state.first_error,
+        wifi_note = state.wifi_note,
+        finished_at = state.finished_at,
+    }
+    state.files = nil
+    state.queue = nil
+    state.folders = nil
+    state.folders_seen = nil
+    state.seen_local = nil
+    state.records = nil
+    if shared.status_menu then
+        self:_refreshStatusMenu()
+    end
     if state.downloaded > 0 and self.ui and self.ui.file_chooser then
         pcall(function()
             self.ui.file_chooser:refreshPath()
@@ -1490,7 +1942,7 @@ function KoofrSync:_finish(state, timed_out)
     end
     -- 状況画面を開いている場合はそこで結果が見えるため通知しない。
     -- 自動実行で変化が無ければ無表示。読書中は完了時だけ短く通知。
-    if self._status_menu then return end
+    if shared.status_menu then return end
     if state.quiet and state.downloaded == 0 and state.failed == 0 then
         return
     end
@@ -1533,6 +1985,18 @@ end
 ----------------------------------------------------------------------
 
 function KoofrSync:browseRemote(rel)
+    if shared.syncing then
+        self:showMessage("Koofrから書籍を更新:\n"
+            .. "更新中です。終わってから対象フォルダを"
+            .. "選んでください。")
+        return
+    end
+    if shared.aux_busy then
+        self:showMessage("Koofrから書籍を更新:\n"
+            .. "取得中です。少し待ってからもう一度"
+            .. "実行してください。")
+        return
+    end
     if wifi_state() == false then
         self:showMessage("Koofrから書籍を更新:\n"
             .. "Wi-FiがOFFのため取得しません。\n"
@@ -1540,72 +2004,106 @@ function KoofrSync:browseRemote(rel)
         return
     end
     rel = (rel or ""):gsub("^/+", ""):gsub("/+$", "")
+    shared.aux_busy = true
     self:showMessage("フォルダ一覧を取得しています…", 2)
-    self:listFolderAsync(rel, function(entries, err)
-        if not entries then
-            self:showMessage("フォルダ一覧を取得できませんでした:\n"
-                .. tostring(err))
-            return
-        end
-        local items = {}
-        items[#items + 1] = {
-            text = "✓ このフォルダを対象にする"
-                .. (rel == "" and " (ルート)" or ""),
-            callback = function()
-                self:setSetting("remote_folder", rel)
-                self:showMessage("対象フォルダを設定しました:\n/"
-                    .. rel)
-            end,
-        }
-        if rel ~= "" then
-            local parent = rel:match("^(.*)/[^/]+$") or ""
-            items[#items + 1] = {
-                text = "⬆ 上のフォルダへ",
-                callback = function() self:browseRemote(parent) end,
-            }
-        end
-        local dirs, epub_count = {}, 0
-        for _, e in ipairs(entries) do
-            if e.is_dir then
-                dirs[#dirs + 1] = e
-            elseif e.name:lower():match("%.epub$") then
-                epub_count = epub_count + 1
+    local ok_req, req_or_err = pcall(self.listFolderAsync, self, rel,
+        function(entries, err)
+        shared.aux_busy = false
+        shared.aux_req = nil
+        local ok_cb, cb_err = pcall(function()
+            if not entries then
+                self:showMessage("フォルダ一覧を取得できませんでした:\n"
+                    .. tostring(err))
+                return
             end
-        end
-        table.sort(dirs, function(a, b) return a.name < b.name end)
-        for _, e in ipairs(dirs) do
-            local target = e.rel:gsub("/+$", "")
+            local items = {}
             items[#items + 1] = {
-                text = "📁 " .. e.name,
-                callback = function() self:browseRemote(target) end,
+                text = "✓ このフォルダを対象にする"
+                    .. (rel == "" and " (ルート)" or ""),
+                callback = function()
+                    self:setSetting("remote_folder", rel)
+                    self:showMessage("対象フォルダを設定しました:\n/"
+                        .. rel)
+                end,
             }
-        end
-        if epub_count > 0 then
-            items[#items + 1] = {
-                text = string.format("(このフォルダ直下にEPUB %d 冊)",
-                    epub_count),
-                callback = function() end,
+            if rel ~= "" then
+                local parent = rel:match("^(.*)/[^/]+$") or ""
+                items[#items + 1] = {
+                    text = "⬆ 上のフォルダへ",
+                    callback = function() self:browseRemote(parent) end,
+                }
+            end
+            local dirs, epub_count = {}, 0
+            for _, e in ipairs(entries) do
+                if e.is_dir then
+                    dirs[#dirs + 1] = e
+                elseif e.name:lower():match("%.epub$") then
+                    epub_count = epub_count + 1
+                end
+            end
+            table.sort(dirs, function(a, b) return a.name < b.name end)
+            for _, e in ipairs(dirs) do
+                local target = e.rel:gsub("/+$", "")
+                items[#items + 1] = {
+                    text = "📁 " .. e.name,
+                    callback = function() self:browseRemote(target) end,
+                }
+            end
+            if epub_count > 0 then
+                items[#items + 1] = {
+                    text = string.format("(このフォルダ直下にEPUB %d 冊)",
+                        epub_count),
+                    callback = function() end,
+                }
+            end
+            if #dirs == 0 and epub_count == 0 then
+                items[#items + 1] = {
+                    text = "(フォルダもEPUBもありません)",
+                    callback = function() end,
+                }
+            end
+            local menu
+            menu = Menu:new{
+                title = "対象フォルダを選ぶ: /" .. rel,
+                item_table = items,
+                is_popout = false,
+                onMenuSelect = function(_, item)
+                    UIManager:close(menu)
+                    if item.callback then
+                        local ok_item, item_err = pcall(item.callback)
+                        if not ok_item then
+                            logger.warn(
+                                "KoofrSync: browse item failed:",
+                                tostring(item_err))
+                            self:showMessage(
+                                "処理に失敗しました:\n"
+                                .. tostring(item_err))
+                        end
+                    end
+                    return true
+                end,
             }
+            UIManager:show(menu)
+        end)
+        if not ok_cb then
+            logger.warn("KoofrSync: browseRemote failed:",
+                tostring(cb_err))
+            self:showMessage("フォルダ一覧の表示に失敗しました:\n"
+                .. tostring(cb_err))
         end
-        if #dirs == 0 and epub_count == 0 then
-            items[#items + 1] = {
-                text = "(フォルダもEPUBもありません)",
-                callback = function() end,
-            }
-        end
-        local menu
-        menu = Menu:new{
-            title = "対象フォルダを選ぶ: /" .. rel,
-            item_table = items,
-            is_popout = false,
-            onMenuSelect = function(_, item)
-                UIManager:close(menu)
-                if item.callback then item.callback() end
-                return true
-            end,
-        }
-        UIManager:show(menu)
-    end)
+        end)
+    if not ok_req then
+        shared.aux_busy = false
+        shared.aux_req = nil
+        logger.warn("KoofrSync: browseRemote failed:",
+            tostring(req_or_err))
+        self:showMessage("フォルダ一覧を取得できませんでした:\n"
+            .. tostring(req_or_err))
+        return
+    end
+    if shared.aux_busy then
+        shared.aux_req = req_or_err
+    end
 end
 
 ----------------------------------------------------------------------
@@ -1670,33 +2168,69 @@ function KoofrSync:chooseLocalFolder()
 end
 
 function KoofrSync:diagnose()
+    if shared.syncing then
+        self:showMessage("Koofrから書籍を更新: 診断\n"
+            .. "更新中です。終わってから診断してください。")
+        return
+    end
+    if shared.aux_busy then
+        self:showMessage("Koofrから書籍を更新: 診断\n"
+            .. "取得中です。少し待ってからもう一度"
+            .. "実行してください。")
+        return
+    end
     if wifi_state() == false then
         self:showMessage("Koofrから書籍を更新: 診断\n"
             .. "Wi-FiがOFFのため取得しません。\n"
             .. "Wi-Fiに接続してからもう一度実行してください。")
         return
     end
+    shared.aux_busy = true
     self:showMessage("接続を確認しています…", 2)
-    self:listFolderAsync("", function(entries, err)
-        if not entries then
+    local ok_req, req_or_err = pcall(self.listFolderAsync, self, "",
+        function(entries, err)
+        shared.aux_busy = false
+        shared.aux_req = nil
+        local ok_cb, cb_err = pcall(function()
+            if not entries then
+                self:showMessage("Koofrから書籍を更新: 診断\n"
+                    .. "ルート一覧の取得に失敗しました:\n"
+                    .. tostring(err))
+                return
+            end
+            local dirs, files = 0, 0
+            for _, e in ipairs(entries) do
+                if e.is_dir then dirs = dirs + 1 else files = files + 1 end
+            end
+            self:showMessage(string.format(
+                "Koofrから書籍を更新: 診断\n"
+                .. "接続できました。ルート直下: フォルダ %d 件 / "
+                .. "ファイル %d 件\n"
+                .. "対象フォルダ: /%s\n保存先: %s",
+                dirs, files,
+                trim(self:getSetting("remote_folder", "(未設定)")),
+                trim(self:getSetting("local_folder", "(未設定)"))))
+        end)
+        if not ok_cb then
+            logger.warn("KoofrSync: diagnose failed:",
+                tostring(cb_err))
             self:showMessage("Koofrから書籍を更新: 診断\n"
-                .. "ルート一覧の取得に失敗しました:\n"
-                .. tostring(err))
-            return
+                .. "診断に失敗しました:\n" .. tostring(cb_err))
         end
-        local dirs, files = 0, 0
-        for _, e in ipairs(entries) do
-            if e.is_dir then dirs = dirs + 1 else files = files + 1 end
-        end
-        self:showMessage(string.format(
-            "Koofrから書籍を更新: 診断\n"
-            .. "接続できました。ルート直下: フォルダ %d 件 / "
-            .. "ファイル %d 件\n"
-            .. "対象フォルダ: /%s\n保存先: %s",
-            dirs, files,
-            trim(self:getSetting("remote_folder", "(未設定)")),
-            trim(self:getSetting("local_folder", "(未設定)"))))
-    end)
+        end)
+    if not ok_req then
+        shared.aux_busy = false
+        shared.aux_req = nil
+        logger.warn("KoofrSync: diagnose failed:",
+            tostring(req_or_err))
+        self:showMessage("Koofrから書籍を更新: 診断\n"
+            .. "接続確認を開始できませんでした:\n"
+            .. tostring(req_or_err))
+        return
+    end
+    if shared.aux_busy then
+        shared.aux_req = req_or_err
+    end
 end
 
 
@@ -1738,6 +2272,8 @@ local TAB_ICON_SVG = [[<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 2
 -- 起動では拾えないことがある。その回は本体同梱の再読み込み
 -- アイコンで代用し、次回起動から⟲になる。
 local function install_tab_icon()
+    -- メニュー構築のたびに判定・書き直しをしない。
+    if shared.icon_name then return shared.icon_name end
     local ok, DataStorage = pcall(require, "datastorage")
     if not ok or not DataStorage or not DataStorage.getDataDir then
         return TAB_ICON_FALLBACK
@@ -1745,18 +2281,32 @@ local function install_tab_icon()
     local dir = DataStorage:getDataDir() .. "/icons"
     local path = dir .. "/" .. TAB_ICON .. ".svg"
     local existed = lfs.attributes(path, "mode") == "file"
+    if existed then
+        local f = io.open(path, "rb")
+        local content = f and f:read("*a")
+        if f then f:close() end
+        if content == TAB_ICON_SVG then
+            shared.icon_name = TAB_ICON
+            return TAB_ICON
+        end
+    end
+    -- 無い/内容が違う時だけ書き直す。
+    local written = false
     pcall(function()
         if lfs.attributes(dir, "mode") ~= "directory" then
             lfs.mkdir(dir)
         end
         local f = io.open(path, "wb")
         if f then
-            f:write(TAB_ICON_SVG)
+            written = f:write(TAB_ICON_SVG) ~= nil
             f:close()
         end
     end)
-    if existed then return TAB_ICON end
-    return TAB_ICON_FALLBACK
+    if not written then
+        return TAB_ICON_FALLBACK
+    end
+    shared.icon_name = existed and TAB_ICON or TAB_ICON_FALLBACK
+    return shared.icon_name
 end
 -- 更新タブにまとめる相手プラグインのメニューキー
 local GROUPED_KEYS = { "plugin_updater", "readest_bulk_sync" }
@@ -1868,8 +2418,8 @@ function KoofrSync:addToMainMenu(menu_items)
     }
     menu_items[STATUS_MENU_KEY] = {
         text_func = function()
-            if self._syncing and type(self._status) == "table" then
-                local st = self._status
+            if shared.syncing and type(shared.status) == "table" then
+                local st = shared.status
                 if st.total then
                     return string.format(
                         "Koofr更新の状況 (更新中 %d/%d冊)",
@@ -1884,20 +2434,20 @@ function KoofrSync:addToMainMenu(menu_items)
     }
     menu_items[SYNC_NOW_KEY] = {
         text_func = function()
-            if self._syncing then
+            if shared.syncing then
                 return "更新中です (閉じても続きます)"
             end
             return "今すぐ更新する"
         end,
         sorting_hint = TAB_KEY,
         callback = function()
-            if not self._syncing then self:sync() end
+            if not shared.syncing then self:sync() end
         end,
     }
     menu_items[MENU_KEY] = {
         text_func = function()
-            if self._syncing and type(self._status) == "table" then
-                local st = self._status
+            if shared.syncing and type(shared.status) == "table" then
+                local st = shared.status
                 if st.total then
                     return string.format(
                         "Koofrから書籍を更新 (更新中 %d/%d冊)",
@@ -1911,7 +2461,7 @@ function KoofrSync:addToMainMenu(menu_items)
         sub_item_table = {
             {
                 text_func = function()
-                    if self._syncing then
+                    if shared.syncing then
                         return "更新の状況を見る (更新中)"
                     end
                     return "更新の状況を見る"
@@ -2014,13 +2564,45 @@ end
 function KoofrSync:init()
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
-    self.ui.menu:registerToMainMenu(self)
-    if self:getSetting("auto_on_start", false) and self:isConfigured() then
-        if UIManager.scheduleIn then
-            pcall(UIManager.scheduleIn, UIManager, 20, function()
-                self:sync{ quiet = true }
-            end)
+    if self.ui and self.ui.document and self.ui.document.file then
+        shared.open_path = self.ui.document.file
+    elseif self.ui and self.ui.file_chooser then
+        -- ファイルマネージャ側のinitは本を閉じて戻った時なので、
+        -- 開いている本の記録を消す (古い記録で後回し続けない)。
+        shared.open_path = nil
+    end
+    if self.ui and self.ui.menu
+            and self.ui.menu.registerToMainMenu then
+        local ok, err = pcall(self.ui.menu.registerToMainMenu,
+            self.ui.menu, self)
+        if not ok then
+            logger.warn("KoofrSync: registerToMainMenu failed:",
+                tostring(err))
         end
+    end
+    -- 起動時自動更新は、ファイルマネージャと読書画面の両方で
+    -- initされても1起動につき1回だけ予約する。
+    if not shared.auto_scheduled
+            and self:getSetting("auto_on_start", false)
+            and self:isConfigured() then
+        if schedule(20, function()
+                local ok, err = pcall(
+                    self.sync, self, { quiet = true })
+                if not ok then
+                    logger.warn("KoofrSync: auto sync failed:",
+                        tostring(err))
+                end
+            end) then
+            shared.auto_scheduled = true
+        end
+    end
+end
+
+function KoofrSync:onCloseDocument()
+    local file = self.ui and self.ui.document
+        and self.ui.document.file
+    if file and shared.open_path == file then
+        shared.open_path = nil
     end
 end
 
@@ -2039,6 +2621,10 @@ KoofrSync._internals = {
     async_http_request = async_http_request,
     ensure_menu_order = ensure_menu_order,
     wifi_state = wifi_state,
+    shared = shared,
+    schedule = schedule,
+    normalized_path = normalized_path,
+    install_tab_icon = install_tab_icon,
 }
 
 return KoofrSync

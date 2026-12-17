@@ -98,6 +98,10 @@ local lfs = safe_require("libs/libkoreader-lfs", true)
 -- 進捗表示用。読めなくても検索自体は使えるので必須にはしない
 -- (その場合、進捗は「-」表示になる)。
 local DocSettings = safe_require("docsettings")
+-- 時間スライスの計測用。無くても os.clock で代替できるので必須にしない。
+local ok_socket, socket = pcall(require, "socket")
+local socket_gettime = ok_socket and type(socket) == "table"
+    and type(socket.gettime) == "function" and socket.gettime or nil
 if #load_errors > 0 then
     logger.warn("BookSearch: modules failed to load:",
         table.concat(load_errors, ", "))
@@ -133,12 +137,25 @@ local START_WITH_AUTHORS = "booksearch_authors"
 -- (本を閉じてファイルブラウザへ戻るたびに出さない)。
 local startup_authors_done = false
 
+-- 壁時計 (秒)。socket が無い環境では os.clock で代替する。
+local function now_seconds()
+    if socket_gettime then return socket_gettime() end
+    return os.clock()
+end
+
+-- 次の描画タイミングへ遅らせる。予約に失敗しても、その場で
+-- 同期実行はしない (重い処理や画面遷移がタップ処理の中で
+-- 走って固まる・壊れる経路を作らないため)。失敗はログに残し、
+-- 戻り値 false で呼び出し側にも知らせる。
 local function defer(fn)
     if UIManager.nextTick then
-        local ok = pcall(UIManager.nextTick, UIManager, fn)
-        if ok then return end
+        local ok, err = pcall(UIManager.nextTick, UIManager, fn)
+        if ok then return true end
+        logger.warn("BookSearch: nextTick failed", err)
+    else
+        logger.warn("BookSearch: nextTick unavailable")
     end
-    fn()
+    return false
 end
 
 -- Androidの描画スレッド (hwuiTask) が、ダイアログを閉じた直後の
@@ -147,10 +164,13 @@ end
 -- 無い環境では次の描画タイミングへ回す。
 local function defer_after(seconds, fn)
     if UIManager.scheduleIn then
-        local ok = pcall(UIManager.scheduleIn, UIManager, seconds, fn)
-        if ok then return end
+        local ok, err = pcall(UIManager.scheduleIn, UIManager, seconds, fn)
+        if ok then return true end
+        logger.warn("BookSearch: scheduleIn failed", err)
     end
-    defer(fn)
+    -- scheduleIn が使えない場合は次の描画タイミングへ回す。
+    -- それも失敗したら同期実行せず、ログだけ残す。
+    return defer(fn)
 end
 
 -- 入口は上部メニューの🔎 (検索) タブの一番上に置く。
@@ -761,23 +781,59 @@ function BookSearch.splitAuthors(authors)
     return list
 end
 
+-- 正規化キーを book へ1回だけ付けて保持する。一覧・検索・集計の
+-- たびに全書籍を再正規化しないため。索引ファイルへは保存しない
+-- (saveIndex が通常項目だけを書き出す)。
+local function attach_book_keys(book)
+    if type(book) ~= "table" then return book end
+    if book._title_key == nil then
+        book._title_key = BookSearch.normalize(book.title)
+    end
+    if book._authors_key == nil then
+        book._authors_key = BookSearch.normalize(book.authors)
+    end
+    if book._filename_key == nil and type(book.path) == "string" then
+        book._filename_key = BookSearch.normalize(filename_of(book.path))
+    end
+    if book._author_names == nil then
+        local names = BookSearch.splitAuthors(book.authors)
+        local keys = {}
+        for i, name in ipairs(names) do
+            keys[i] = BookSearch.normalize(name)
+        end
+        book._author_names = names
+        book._author_keys = keys
+    end
+    return book
+end
+
+local function title_key_of(book)
+    return book._title_key or BookSearch.normalize(book.title)
+end
+
+local function authors_key_of(book)
+    return book._authors_key or BookSearch.normalize(book.authors)
+end
+
 -- 索引 (books配列) から著者ごとの集計を作る。
 -- 戻り値: { {name=, books={...}}, ... } 著者名の正規化順、
 -- 著者不明は最後に「(著者不明)」としてまとめる。
 -- 異常な項目 (tableでない、pathが無い等) は読み飛ばす。
 function BookSearch.groupByAuthor(books)
     local by_key, order = {}, {}
-    local unknown = { name = "(著者不明)", books = {} }
+    local unknown = { name = "(著者不明)", books = {},
+        _key = BookSearch.normalize("(著者不明)") }
     if type(books) ~= "table" then return order end
     for _, book in ipairs(books) do
         if type(book) == "table" and type(book.path) == "string" then
-            local names = BookSearch.splitAuthors(book.authors)
+            attach_book_keys(book)
+            local names = book._author_names
             if #names == 0 then
                 unknown.books[#unknown.books + 1] = book
             else
                 local seen = {}
-                for _, name in ipairs(names) do
-                    local key = BookSearch.normalize(name)
+                for i, name in ipairs(names) do
+                    local key = book._author_keys[i]
                     if key ~= "" and not seen[key] then
                         seen[key] = true
                         if not by_key[key] then
@@ -792,7 +848,8 @@ function BookSearch.groupByAuthor(books)
         end
     end
     table.sort(order, function(a, b) return a._key < b._key end)
-    for _, group in ipairs(order) do group._key = nil end
+    -- group._key は並び替え・著者照合で再利用するので残す
+    -- (索引へ保存されるものではない)。
     if #unknown.books > 0 then
         order[#order + 1] = unknown
     end
@@ -822,21 +879,22 @@ function BookSearch.searchBooks(books, query, field)
     if needle == "" or type(books) ~= "table" then return results end
     for _, book in ipairs(books) do
         if type(book) == "table" and type(book.path) == "string" then
+            attach_book_keys(book)
             local hit = false
             if field == "title" or field == "all" then
-                hit = BookSearch.normalize(book.title):find(needle, 1, true) ~= nil
+                hit = book._title_key:find(needle, 1, true) ~= nil
             end
             if not hit and (field == "authors" or field == "all") then
-                hit = BookSearch.normalize(book.authors):find(needle, 1, true) ~= nil
+                hit = book._authors_key:find(needle, 1, true) ~= nil
             end
             if not hit and field == "all" then
-                hit = BookSearch.normalize(filename_of(book.path)):find(needle, 1, true) ~= nil
+                hit = book._filename_key:find(needle, 1, true) ~= nil
             end
             if hit then
                 results[#results + 1] = {
                     book = book,
-                    _title_key = BookSearch.normalize(book.title),
-                    _authors_key = BookSearch.normalize(book.authors),
+                    _title_key = book._title_key,
+                    _authors_key = book._authors_key,
                 }
             end
         end
@@ -897,7 +955,8 @@ ProgressReporter.__index = ProgressReporter
 function ProgressReporter:new(title, total, unit)
     local self = setmetatable({
         title = title, total = total, unit = unit or "冊",
-        done = 0, label = nil, dialog = nil, last_shown = 0,
+        done = 0, label = nil, dialog = nil,
+        last_shown = 0, last_percent = nil,
     }, ProgressReporter)
     self:render(true)
     return self
@@ -914,7 +973,9 @@ function ProgressReporter:text()
         lines[#lines + 1] = string.format("%d / %d %s（%d%%）",
             self.done, self.total, self.unit, self:percent() or 0)
     else
-        lines[#lines + 1] = string.format("%d %s 処理済み", self.done, self.unit)
+        -- 総数がまだ分からない走査中は、見つかった冊数を出す
+        lines[#lines + 1] = string.format("%d %s見つかりました",
+            self.done, self.unit)
     end
     if self.label and self.label ~= "" then
         lines[#lines + 1] = self.label
@@ -923,14 +984,23 @@ function ProgressReporter:text()
     return table.concat(lines, "\n")
 end
 
+-- 描画は間引く: %が変わったときか、前回から0.75秒以上
+-- 経ったときだけ描き直す (1冊ごとの再描画を避ける)。
 function ProgressReporter:render(force)
-    local now = os.time()
-    if not force and not ProgressbarDialog
-            and now == self.last_shown
-            and self.done ~= self.total then
-        return
+    local now = now_seconds()
+    local percent = self:percent()
+    if not force then
+        local percent_changed = percent ~= nil
+            and percent ~= self.last_percent
+        local finished = self.total ~= nil and self.total > 0
+            and self.done >= self.total
+        if not percent_changed and not finished
+                and now - self.last_shown < 0.75 then
+            return
+        end
     end
     self.last_shown = now
+    self.last_percent = percent
     if ProgressbarDialog and self.total and self.total > 0 then
         if not self.dialog then
             local ok, dialog = pcall(function()
@@ -966,23 +1036,42 @@ function ProgressReporter:render(force)
     UIManager:show(self.dialog)
 end
 
-function ProgressReporter:update(done, label)
-    if done == self.done and label == self.label then return end
+function ProgressReporter:update(done, label, force)
+    if not force and done == self.done and label == self.label then
+        return
+    end
     self.done = done
     self.label = label
-    self:render(false)
+    self:render(force)
 end
 
-function ProgressReporter:close()
+function ProgressReporter:_closeDialog()
     if self.dialog then
         if self.is_progressbar and self.dialog.close then
             pcall(function() self.dialog:close() end)
         else
-            UIManager:close(self.dialog)
+            pcall(function() UIManager:close(self.dialog) end)
         end
         self.dialog = nil
         self.is_progressbar = false
     end
+end
+
+-- 走査で総数が分かった時点で、総数入りの表示へ切り替える。
+-- ProgressbarDialog は生成時に progress_max が決まるため、
+-- ダイアログを作り直す。
+function ProgressReporter:setTotal(total, title)
+    self.total = total
+    if title then self.title = title end
+    self.done = 0
+    self.label = nil
+    self.last_percent = nil
+    self:_closeDialog()
+    self:render(true)
+end
+
+function ProgressReporter:close()
+    self:_closeDialog()
 end
 
 ----------------------------------------------------------------------
@@ -1015,7 +1104,8 @@ function BookSearch:roots()
     end
     add(G_reader_settings:readSetting("home_dir"))
     for _, dir in ipairs(self:customRoots()) do add(dir) end
-    local current_file = self.ui.document and self.ui.document.file
+    local current_file = self.ui and self.ui.document
+        and self.ui.document.file
     if current_file then add(current_file:match("^(.*)/[^/]+$")) end
     return roots
 end
@@ -1148,13 +1238,14 @@ function BookSearch:loadIndex()
             seen_paths[raw.path] = true
             local title = sanitize_text(raw.title, 200)
             if title == "" then title = sanitize_text(stem_of(raw.path), 200) end
-            books[#books + 1] = {
+            -- 正規化キーは読み込み時に1回だけ付けて保持する
+            books[#books + 1] = attach_book_keys({
                 path = raw.path,
                 title = title,
                 authors = sanitize_text(raw.authors, 1000, true),
                 size = type(raw.size) == "number" and raw.size or nil,
                 mtime = type(raw.mtime) == "number" and raw.mtime or nil,
-            }
+            })
         end
     end
     if #books == 0 then
@@ -1177,18 +1268,47 @@ function BookSearch:loadIndex()
         scanned_at = type(scanned_at) == "number" and scanned_at or nil,
         roots = type(roots) == "table" and roots or nil,
     }
+    self._author_groups_cache = nil
     return self._index
 end
 
 function BookSearch:saveIndex(books, roots)
     local settings = LuaSettings:open(self:indexPath())
     if not settings then error("索引ファイルを開けませんでした") end
-    settings:saveSetting("books", books)
+    -- 正規化キー等の内部項目は索引ファイルへ保存しない
+    local clean_books = {}
+    for _, book in ipairs(books) do
+        clean_books[#clean_books + 1] = {
+            path = book.path,
+            title = book.title,
+            authors = book.authors,
+            size = book.size,
+            mtime = book.mtime,
+        }
+    end
+    settings:saveSetting("books", clean_books)
     settings:saveSetting("scanned_at", os.time())
     settings:saveSetting("roots", roots)
     settings:flush()
     self._index_corrupt = false
     self._index = { books = books, scanned_at = os.time(), roots = roots }
+    self._author_groups_cache = nil
+end
+
+-- 著者グループは索引単位でキャッシュする。一覧を開くたびに
+-- 全書籍を再集計しない。索引が差し替われば (スキャン完了・
+-- 再読み込み) キャッシュは自動で無効になる。
+function BookSearch:authorGroups(index)
+    if type(index) ~= "table" or type(index.books) ~= "table" then
+        return {}
+    end
+    local cache = self._author_groups_cache
+    if cache and cache.index == index then
+        return cache.groups
+    end
+    local groups = BookSearch.groupByAuthor(index.books)
+    self._author_groups_cache = { index = index, groups = groups }
+    return groups
 end
 
 -- 索引ファイルを削除して、まっさらな状態から作り直す。
@@ -1209,6 +1329,7 @@ function BookSearch:confirmRebuildIndex()
             safe_call(function()
                 local path = self:indexPath()
                 self._index = nil
+                self._author_groups_cache = nil
                 self._index_corrupt = false
                 if os.remove then
                     local ok_remove, err = os.remove(path)
@@ -1231,6 +1352,7 @@ function BookSearch:withIndex(callback)
     if not ok then
         logger.warn("BookSearch: loadIndex failed", index)
         self._index = nil
+        self._author_groups_cache = nil
         self._index_corrupt = true
         index = nil
     end
@@ -1305,47 +1427,70 @@ local BOOK_EXTENSIONS = {
     xps = true, md = true,
 }
 
+-- DocumentRegistry の取得は1回だけにし、対応可否は拡張子ごとに
+-- キャッシュする (走査のたび・ファイルごとに require しない)。
+local document_registry_checked = false
+local document_registry = nil
+local extension_supported_cache = {}
+
 function BookSearch:isBookFile(path)
     local ext = filename_of(path):match("%.([^%.]+)$")
-    if not ext or not BOOK_EXTENSIONS[ext:lower()] then
+    if not ext then return false end
+    ext = ext:lower()
+    if not BOOK_EXTENSIONS[ext] then
         return false
     end
-    -- DocumentRegistry が使える環境では、対応形式かも確認する
-    local ok, DocumentRegistry = pcall(require, "document/documentregistry")
-    if ok and DocumentRegistry and DocumentRegistry.hasProvider then
-        local ok2, has = pcall(DocumentRegistry.hasProvider,
-            DocumentRegistry, path)
-        if ok2 and not has then return false end
+    local cached = extension_supported_cache[ext]
+    if cached ~= nil then return cached end
+    local supported = true
+    if not document_registry_checked then
+        document_registry_checked = true
+        local ok, registry = pcall(require, "document/documentregistry")
+        if ok and type(registry) == "table"
+                and type(registry.hasProvider) == "function" then
+            document_registry = registry
+        end
     end
-    return true
+    if document_registry then
+        local ok, has = pcall(document_registry.hasProvider,
+            document_registry, path)
+        if ok and not has then supported = false end
+    end
+    extension_supported_cache[ext] = supported
+    return supported
 end
 
 -- 1冊分の題名・著者を取得する。取れなければファイル名で代替。
--- 戻り値: title, authors, source ("cache"|"sidecar"|"document"|"filename")
+-- 戻り値: title, authors, source ("cache"|"sidecar"|"document"|"filename"),
+--         opened_document (本を開く取得を試みたか。スキャンの
+--         時間スライスをそこで区切るための判定用)
 function BookSearch:fetchMetadata(path)
     local title, authors, source
+    local opened_document = false
+    local ui = self.ui or {}
     -- 1. CoverBrowser キャッシュ
-    if self.ui.coverbrowser and self.ui.coverbrowser.getBookInfo then
-        local ok, info = pcall(self.ui.coverbrowser.getBookInfo,
-            self.ui.coverbrowser, path)
+    if ui.coverbrowser and ui.coverbrowser.getBookInfo then
+        local ok, info = pcall(ui.coverbrowser.getBookInfo,
+            ui.coverbrowser, path)
         if ok and type(info) == "table" and (info.title or info.authors) then
             title, authors, source = info.title, info.authors, "cache"
         end
     end
     -- 2. 書籍設定の doc_props (本を開かない)
     if not title and not authors
-            and self.ui.bookinfo and self.ui.bookinfo.getDocProps then
-        local ok, props = pcall(self.ui.bookinfo.getDocProps,
-            self.ui.bookinfo, path, nil, true)
+            and ui.bookinfo and ui.bookinfo.getDocProps then
+        local ok, props = pcall(ui.bookinfo.getDocProps,
+            ui.bookinfo, path, nil, true)
         if ok and type(props) == "table" and (props.title or props.authors) then
             title, authors, source = props.title, props.authors, "sidecar"
         end
     end
     -- 3. 本をメタデータだけ開いて取得
     if not title and not authors
-            and self.ui.bookinfo and self.ui.bookinfo.getDocProps then
-        local ok, props = pcall(self.ui.bookinfo.getDocProps,
-            self.ui.bookinfo, path)
+            and ui.bookinfo and ui.bookinfo.getDocProps then
+        opened_document = true
+        local ok, props = pcall(ui.bookinfo.getDocProps,
+            ui.bookinfo, path)
         if ok and type(props) == "table" and (props.title or props.authors) then
             title, authors, source = props.title, props.authors, "document"
         end
@@ -1357,7 +1502,7 @@ function BookSearch:fetchMetadata(path)
     end
     -- 著者は改行区切りを保ったまま無害化する
     authors = sanitize_text(authors, 1000, true)
-    return title, authors, source
+    return title, authors, source, opened_document
 end
 
 ----------------------------------------------------------------------
@@ -1366,172 +1511,319 @@ end
 
 local MAX_SCAN = 30000
 local MAX_DEPTH = 12
+-- 1スライスの時間予算 (秒)。走査もメタデータ取得もこの予算で
+-- 区切り、合間にUIへ制御を戻す (「応答していません」対策)。
+local SCAN_SLICE_SECONDS = 0.05
 
+-- スキャン全体を pcall で守り、どの段階で例外が出ても
+-- _running と入力シールド・進捗表示を必ず後始末する。
+-- エラー時は実際のエラー文を表示する。
 function BookSearch:runScan(on_done)
     if self._running then
         showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
-        if on_done then on_done(false) end
-        return
-    end
-    local roots = self:roots()
-    if #roots == 0 then
-        showInfo("対象フォルダが決まっていません。\n"
-            .. "ホームフォルダを設定するか、\n"
-            .. "「対象フォルダを追加」で指定してください。", 6)
-        if on_done then on_done(false) end
+        if on_done then
+            local ok_done, err_done = pcall(on_done, false)
+            if not ok_done then
+                logger.warn("BookSearch: scan on_done failed", err_done)
+            end
+        end
         return
     end
     self._running = true
-    self:showInputShield()
     local finished = false
     local progress = nil
-    local function finish(text, ok)
+    local old_index = nil
+    local scan_cleanup = nil
+    local function finish(text, ok, timeout)
         if finished then return end
         finished = true
         self._running = false
+        if scan_cleanup then
+            pcall(scan_cleanup)
+            scan_cleanup = nil
+        end
         if progress then
             pcall(function() progress:close() end)
             progress = nil
         end
-        self:hideInputShield()
-        if text then pcall(showInfo, text) end
-        if on_done then on_done(ok) end
-    end
-    local function guard(fn)
-        return function(...)
-            local ok, err = pcall(fn, ...)
-            if not ok then
-                logger.warn("BookSearch: scan error", err)
-                finish("スキャン中にエラーが発生しました。\n"
-                    .. truncate_middle(tostring(err), 300) .. "\n"
-                    .. "もう一度実行してください。", false)
+        pcall(function() self:hideInputShield() end)
+        if text then pcall(showInfo, text, timeout) end
+        if on_done then
+            local ok_done, err_done = pcall(on_done, ok)
+            if not ok_done then
+                logger.warn("BookSearch: scan on_done failed", err_done)
             end
         end
     end
-
-    -- 前回の索引 (パス → 項目)。サイズと更新日時が同じなら再利用。
-    -- 壊れた索引は再利用せず、まっさらな状態から作り直す。
-    local previous = {}
-    local ok_old, old_index = pcall(function() return self:loadIndex() end)
-    if not ok_old then
-        logger.warn("BookSearch: old index unreadable", old_index)
-        old_index = nil
+    local function fail(err)
+        logger.warn("BookSearch: scan error", err)
+        -- 失敗しても前回の索引はそのまま使えるように戻す
+        -- (索引ファイル自体は保存成功まで書き換えていない)。
+        if old_index and not self._index then
+            self._index = old_index
+        end
+        finish("スキャン中にエラーが発生しました。\n"
+            .. truncate_middle(tostring(err), 300) .. "\n"
+            .. "もう一度実行してください。", false, 10)
     end
-    self._index = nil
-    if old_index then
-        for _, book in ipairs(old_index.books) do
-            previous[book.path] = book
+    local function guard(fn)
+        return function(...)
+            if finished then return end
+            local ok, err = pcall(fn, ...)
+            if not ok then fail(err) end
         end
     end
 
-    -- まずファイル一覧を集める
-    local files, truncated = {}, false
-    local seen_files, seen_dirs = {}, {}
-    local stack = {}
-    for i = #roots, 1, -1 do
-        table.insert(stack, { dir = roots[i], depth = 0 })
-    end
-    while #stack > 0 do
-        local entry = table.remove(stack)
-        local dir_key = canonical(entry.dir)
-        if not seen_dirs[dir_key] then
-            seen_dirs[dir_key] = true
-            local ok, iter, dir_obj = pcall(lfs.dir, entry.dir)
-            if ok then
-                for entry_name in iter, dir_obj do
-                    if entry_name ~= "." and entry_name ~= ".."
-                            and not entry_name:match("^%.") then
-                        local path = entry.dir .. "/" .. entry_name
-                        local mode = lfs.attributes(path, "mode")
+    local ok_setup, setup_err = pcall(function()
+        local roots = self:roots()
+        if #roots == 0 then
+            finish("対象フォルダが決まっていません。\n"
+                .. "ホームフォルダを設定するか、\n"
+                .. "「対象フォルダを追加」で指定してください。", false, 6)
+            return
+        end
+        self._author_groups_cache = nil
+        self:showInputShield()
+        -- 総数は走査が終わるまで分からないので、まず総数なしで出す
+        progress = ProgressReporter:new("本の索引を作成中…", nil, "冊")
+        progress:update(0, "対象フォルダを走査中…", true)
+
+        local phase = "prepare"
+        -- 前回の索引 (パス → 項目)。サイズと更新日時が同じなら再利用。
+        -- 壊れた索引は再利用せず、まっさらな状態から作り直す。
+        local previous = {}
+        local files, truncated = {}, false
+        local seen_files, seen_dirs = {}, {}
+        local pending_dirs = {}
+        for i = #roots, 1, -1 do
+            pending_dirs[#pending_dirs + 1] = { dir = roots[i], depth = 0 }
+        end
+        local current = nil -- 走査中の {dir, depth, iter, dir_obj}
+        local books, reused, fetched, filename_only = {}, 0, 0, 0
+        local index = 1
+        local step -- 前方宣言 (schedule から参照する)
+
+        local function close_current_dir()
+            if current and current.dir_obj
+                    and type(current.dir_obj.close) == "function" then
+                pcall(function() current.dir_obj:close() end)
+            end
+            current = nil
+        end
+        scan_cleanup = close_current_dir
+
+        local function schedule()
+            if finished then return end
+            if not defer(guard(step)) then
+                fail("次の処理を予約できませんでした。")
+            end
+        end
+
+        -- フォルダ走査を時間予算まで進める。終わったら true。
+        -- canonical (realpath) はディレクトリの重複判定だけに使い、
+        -- ファイルはパス文字列で重複判定する (重なった対象フォルダは
+        -- ディレクトリ側で弾ける)。サイズ・更新日時は走査時の
+        -- attributes 1回で一緒に取る。
+        local function walk_slice(deadline)
+            local checked = 0
+            while not truncated do
+                checked = checked + 1
+                if checked >= 32 then
+                    checked = 0
+                    if now_seconds() >= deadline then return false end
+                end
+                if not current then
+                    local entry = table.remove(pending_dirs)
+                    if not entry then return true end
+                    local dir_key = canonical(entry.dir)
+                    if not seen_dirs[dir_key] then
+                        seen_dirs[dir_key] = true
+                        local ok, iter, dir_obj = pcall(lfs.dir, entry.dir)
+                        if ok and type(iter) == "function" then
+                            current = {
+                                dir = entry.dir, depth = entry.depth,
+                                iter = iter, dir_obj = dir_obj,
+                            }
+                        end
+                    end
+                else
+                    local ok_name, entry_name = pcall(current.iter,
+                        current.dir_obj)
+                    if not ok_name then
+                        -- 読めないフォルダはそのフォルダだけ飛ばす
+                        logger.warn("BookSearch: cannot list folder",
+                            current.dir, entry_name)
+                        close_current_dir()
+                    elseif entry_name == nil then
+                        current = nil
+                    elseif entry_name ~= "." and entry_name ~= ".."
+                            and entry_name:sub(1, 1) ~= "." then
+                        local path = current.dir .. "/" .. entry_name
+                        local attr = lfs.attributes(path)
+                        local mode = attr and attr.mode
                         if mode == "directory" then
-                            if entry.depth < MAX_DEPTH
-                                    and not entry_name:match("%.sdr$") then
-                                table.insert(stack,
-                                    { dir = path, depth = entry.depth + 1 })
+                            if current.depth < MAX_DEPTH
+                                    and entry_name:sub(-4) ~= ".sdr" then
+                                pending_dirs[#pending_dirs + 1] = {
+                                    dir = path,
+                                    depth = current.depth + 1,
+                                }
                             end
                         elseif mode == "file" and self:isBookFile(path) then
-                            local key = canonical(path)
-                            if not seen_files[key] then
-                                seen_files[key] = true
-                                table.insert(files, path)
+                            if not seen_files[path] then
+                                seen_files[path] = true
+                                files[#files + 1] = {
+                                    path = path,
+                                    size = attr.size,
+                                    mtime = attr.modification,
+                                }
                                 if #files >= MAX_SCAN then
                                     truncated = true
                                 end
                             end
                         end
                     end
-                    if truncated then break end
                 end
             end
+            return true
         end
-        if truncated then break end
-    end
-    table.sort(files)
 
-    progress = ProgressReporter:new("本の索引を作成中…", #files, "冊")
-    local books, reused, fetched, filename_only = {}, 0, 0, 0
-    local index = 1
-    local function step()
-        local budget = 10
-        while index <= #files and budget > 0 do
-            local path = files[index]
-            progress:update(index - 1, filename_of(path))
-            local size = lfs.attributes(path, "size")
-            local mtime = lfs.attributes(path, "modification")
-            local old = previous[path]
-            if old and old.size == size and old.mtime == mtime
-                    and old.title then
-                books[#books + 1] = old
-                reused = reused + 1
-            else
-                local title, authors, source = self:fetchMetadata(path)
-                if source == "filename" then
-                    filename_only = filename_only + 1
-                else
-                    fetched = fetched + 1
+        -- メタデータ取得を時間予算まで進める。終わったら true。
+        -- 本を開く取得 (文書オープン) をした冊の後は、予算が
+        -- 残っていてもそこで区切る (1ティック1冊まで)。
+        local function metadata_slice(deadline)
+            local processed = 0
+            while index <= #files do
+                if processed > 0 and now_seconds() >= deadline then
+                    return false
                 end
-                books[#books + 1] = {
-                    path = path,
-                    title = title,
-                    authors = authors,
-                    size = size,
-                    mtime = mtime,
-                }
+                local file = files[index]
+                local old = previous[file.path]
+                local opened_document = false
+                if old and old.size == file.size
+                        and old.mtime == file.mtime and old.title then
+                    books[#books + 1] = attach_book_keys(old)
+                    reused = reused + 1
+                else
+                    local title, authors, source, opened =
+                        self:fetchMetadata(file.path)
+                    opened_document = opened
+                    if source == "filename" then
+                        filename_only = filename_only + 1
+                    else
+                        fetched = fetched + 1
+                    end
+                    books[#books + 1] = attach_book_keys({
+                        path = file.path,
+                        title = title,
+                        authors = authors,
+                        size = file.size,
+                        mtime = file.mtime,
+                    })
+                end
+                index = index + 1
+                processed = processed + 1
+                if opened_document then
+                    return index > #files
+                end
             end
-            index = index + 1
-            budget = budget - 1
+            return true
         end
-        progress:update(index - 1, files[index] and filename_of(files[index]))
-        if index <= #files then
-            UIManager:nextTick(guard(step))
-            return
+
+        step = function()
+            if phase == "prepare" then
+                -- 前回索引の読み込みも、進捗を出してから1ティック
+                -- 置いて行う (runScan の中で同期実行しない)。
+                local ok_old, loaded = pcall(function()
+                    return self:loadIndex()
+                end)
+                if not ok_old then
+                    logger.warn("BookSearch: old index unreadable", loaded)
+                    loaded = nil
+                end
+                old_index = loaded
+                self._index = nil
+                self._author_groups_cache = nil
+                if old_index then
+                    for _, book in ipairs(old_index.books) do
+                        previous[book.path] = book
+                    end
+                end
+                phase = "walk"
+                schedule()
+            elseif phase == "walk" then
+                local done = walk_slice(
+                    now_seconds() + SCAN_SLICE_SECONDS)
+                progress:update(#files, current
+                    and ("走査中: " .. truncate_middle(current.dir, 40))
+                    or "対象フォルダを走査中…")
+                if not done then
+                    schedule()
+                    return
+                end
+                close_current_dir()
+                phase = "sort"
+                schedule()
+            elseif phase == "sort" then
+                table.sort(files, function(a, b) return a.path < b.path end)
+                progress:setTotal(#files, "本の索引を作成中…")
+                if #files > 0 then
+                    progress:update(0, filename_of(files[1].path), true)
+                end
+                phase = "metadata"
+                schedule()
+            elseif phase == "metadata" then
+                if index <= #files then
+                    progress:update(index - 1,
+                        filename_of(files[index].path))
+                end
+                local done = metadata_slice(
+                    now_seconds() + SCAN_SLICE_SECONDS)
+                progress:update(index - 1, files[index]
+                    and filename_of(files[index].path) or nil)
+                if not done then
+                    schedule()
+                    return
+                end
+                phase = "save"
+                progress:update(#files, "索引を保存中…", true)
+                schedule()
+            elseif phase == "save" then
+                local ok_save, save_err = pcall(function()
+                    self:saveIndex(books, roots)
+                end)
+                if not ok_save then
+                    logger.warn("BookSearch: saveIndex failed", save_err)
+                    if old_index and not self._index then
+                        self._index = old_index
+                    end
+                    finish("索引の保存に失敗しました。\n"
+                        .. truncate_middle(tostring(save_err), 300),
+                        false, 10)
+                    return
+                end
+                local lines = {
+                    string.format("索引を作りました: %d 冊", #books),
+                    string.format("前回の索引を再利用: %d 冊", reused),
+                    string.format("メタデータを取得: %d 冊", fetched),
+                }
+                if filename_only > 0 then
+                    table.insert(lines, string.format(
+                        "メタデータが取れずファイル名で表示: %d 冊",
+                        filename_only))
+                end
+                if truncated then
+                    table.insert(lines,
+                        "※ 件数が多いため途中で打ち切りました。")
+                end
+                finish(table.concat(lines, "\n"), true)
+            end
         end
-        progress:close()
-        progress = nil
-        local ok_save, save_err = pcall(function()
-            self:saveIndex(books, roots)
-        end)
-        if not ok_save then
-            logger.warn("BookSearch: saveIndex failed", save_err)
-            finish("索引の保存に失敗しました。\n"
-                .. truncate_middle(tostring(save_err), 300), false)
-            return
-        end
-        local lines = {
-            string.format("索引を作りました: %d 冊", #books),
-            string.format("前回の索引を再利用: %d 冊", reused),
-            string.format("メタデータを取得: %d 冊", fetched),
-        }
-        if filename_only > 0 then
-            table.insert(lines, string.format(
-                "メタデータが取れずファイル名で表示: %d 冊", filename_only))
-        end
-        if truncated then
-            table.insert(lines, "※ 件数が多いため途中で打ち切りました。")
-        end
-        finish(table.concat(lines, "\n"), true)
+        schedule()
+    end)
+    if not ok_setup then
+        fail(setup_err)
     end
-    guard(step)()
 end
 
 ----------------------------------------------------------------------
@@ -1601,11 +1893,16 @@ function BookSearch.displayTitle(book)
 end
 
 -- 進捗 (0〜1) を取得する。未読・取得不能なら nil。
+-- 一覧表示のたびに表示分の sidecar を開き直さないよう、
+-- パス＋sidecar の更新日時・サイズをキーにキャッシュする。
+-- sidecar の有無と更新日時は毎回確認するので、読んだ後に
+-- 表示し直せば新しい進捗になる。
+local PROGRESS_CACHE_MAX = 2000
 function BookSearch:progressOf(book)
     if type(book) ~= "table" or type(book.path) ~= "string" then
         return nil
     end
-    -- 開いている本は現在の書籍設定を優先する
+    -- 開いている本は現在の書籍設定を優先する (キャッシュしない)
     if self.ui and self.ui.document and self.ui.document.file == book.path
             and self.ui.doc_settings
             and type(self.ui.doc_settings.readSetting) == "function" then
@@ -1617,31 +1914,84 @@ function BookSearch:progressOf(book)
             or type(DocSettings.open) ~= "function" then
         return nil
     end
+    -- sidecar ファイルの場所と更新日時・サイズを取る。
+    -- findSidecarFile が無い環境ではキャッシュせず従来どおり開く。
+    local sidecar_file, sidecar_mtime, sidecar_size
+    local can_cache = type(DocSettings.findSidecarFile) == "function"
+    if can_cache then
+        local ok_file, found = pcall(DocSettings.findSidecarFile,
+            DocSettings, book.path)
+        if ok_file and type(found) == "string" and found ~= "" then
+            sidecar_file = found
+            sidecar_mtime = lfs.attributes(found, "modification")
+            sidecar_size = lfs.attributes(found, "size")
+        end
+        if type(self._progress_cache) ~= "table" then
+            self._progress_cache = {}
+            self._progress_cache_count = 0
+        end
+        local cached = self._progress_cache[book.path]
+        if cached and cached.sidecar_file == sidecar_file
+                and cached.mtime == sidecar_mtime
+                and cached.size == sidecar_size then
+            if cached.percent == false then return nil end
+            return cached.percent
+        end
+    end
+    local percent = nil
     -- sidecarが無い本は未読。DocSettings:open は無い場合でも
     -- 空の設定を返すため、先に有無を確認する (ファイルブラウザと同じ)。
-    if type(DocSettings.hasSidecarFile) == "function" then
+    local has_sidecar = sidecar_file ~= nil
+    if not can_cache
+            and type(DocSettings.hasSidecarFile) == "function" then
         local ok_has, has = pcall(DocSettings.hasSidecarFile,
             DocSettings, book.path)
-        if not ok_has or not has then return nil end
+        has_sidecar = ok_has and has or false
+    elseif not can_cache then
+        has_sidecar = true
     end
-    local ok, doc_settings = pcall(DocSettings.open, DocSettings, book.path)
-    if not ok or type(doc_settings) ~= "table"
-            or type(doc_settings.readSetting) ~= "function" then
-        return nil
+    if has_sidecar then
+        local ok, doc_settings = pcall(DocSettings.open, DocSettings,
+            book.path)
+        if ok and type(doc_settings) == "table"
+                and type(doc_settings.readSetting) == "function" then
+            local ok_summary, summary = pcall(doc_settings.readSetting,
+                doc_settings, "summary")
+            if ok_summary and type(summary) == "table"
+                    and summary.status == "complete" then
+                percent = 1
+            else
+                local ok_percent, value = pcall(
+                    doc_settings.readSetting, doc_settings,
+                    "percent_finished")
+                if ok_percent and type(value) == "number" then
+                    percent = value
+                else
+                    -- 開いたことはあるが進捗が記録されていない本は0%扱い
+                    percent = 0
+                end
+            end
+        end
     end
-    local ok_summary, summary = pcall(doc_settings.readSetting,
-        doc_settings, "summary")
-    if ok_summary and type(summary) == "table"
-            and summary.status == "complete" then
-        return 1
+    if can_cache then
+        if self._progress_cache[book.path] == nil then
+            self._progress_cache_count =
+                (self._progress_cache_count or 0) + 1
+            if self._progress_cache_count > PROGRESS_CACHE_MAX then
+                -- 際限なく溜めない。いっぱいになったら丸ごと捨てる
+                -- (表示中の50冊分は次回表示で取り直すだけ)。
+                self._progress_cache = {}
+                self._progress_cache_count = 1
+            end
+        end
+        self._progress_cache[book.path] = {
+            sidecar_file = sidecar_file,
+            mtime = sidecar_mtime,
+            size = sidecar_size,
+            percent = percent == nil and false or percent,
+        }
     end
-    local ok_percent, percent = pcall(doc_settings.readSetting,
-        doc_settings, "percent_finished")
-    if ok_percent and type(percent) == "number" then
-        return percent
-    end
-    -- 開いたことはあるが進捗が記録されていない本は0%扱い
-    return 0
+    return percent
 end
 
 
@@ -1747,11 +2097,11 @@ function BookSearch.sortAuthorGroups(groups, mode, history)
     local sorted = {}
     for _, group in ipairs(groups or {}) do
         if type(group) == "table" and type(group.name) == "string" then
-            local opened, seq = author_history_values(
-                history[BookSearch.normalize(group.name)])
+            local key = group._key or BookSearch.normalize(group.name)
+            local opened, seq = author_history_values(history[key])
             sorted[#sorted + 1] = {
                 group = group,
-                _key = BookSearch.normalize(group.name),
+                _key = key,
                 _unknown = group.name == BookSearch.UNKNOWN_AUTHOR_NAME,
                 _opened = opened,
                 _seq = seq,
@@ -1824,7 +2174,7 @@ function BookSearch.sortBooksByName(books)
         if type(book) == "table" and type(book.path) == "string" then
             sorted[#sorted + 1] = {
                 book = book,
-                _key = BookSearch.normalize(book.title),
+                _key = title_key_of(book),
             }
         end
     end
@@ -1855,7 +2205,7 @@ function BookSearch.sortBooksByUpdated(books, mtime_of)
             sorted[#sorted + 1] = {
                 book = book,
                 _mtime = mtime or 0,
-                _key = BookSearch.normalize(book.title),
+                _key = title_key_of(book),
             }
         end
     end
@@ -1880,8 +2230,7 @@ function BookSearch.applySavedOrder(books, entries)
     local by_path, by_title_author = {}, {}
     for _, book in ipairs(by_name) do
         by_path[book.path] = book
-        local key = BookSearch.normalize(book.title) .. "\n"
-            .. BookSearch.normalize(book.authors)
+        local key = title_key_of(book) .. "\n" .. authors_key_of(book)
         if by_title_author[key] == nil then
             by_title_author[key] = book
         else
@@ -2057,6 +2406,10 @@ end
 function BookSearch:authorSortMode(author_name, has_manual_order)
     local mode = self:loadSortModes()[BookSearch.authorOrderKey(author_name)]
     if BookSearch.isSortMode(mode) then return mode end
+    -- has_manual_order は判定関数でもよい (必要なときだけ判定する)
+    if type(has_manual_order) == "function" then
+        has_manual_order = has_manual_order()
+    end
     return has_manual_order and "manual" or "name"
 end
 
@@ -2143,22 +2496,27 @@ function BookSearch:showStartupAuthorsIfSelected()
     end
     startup_authors_done = true
     if not self:startWithAuthorsSelected() then return end
-    if not essential_ok() then return end
-    local ok, index = pcall(function() return self:loadIndex() end)
-    if not ok or not index or type(index.books) ~= "table"
-            or #index.books == 0 then
-        if not ok then
-            logger.warn("BookSearch: startup authors loadIndex failed",
-                index)
-        end
-        return
-    end
-    local groups = BookSearch.filterAuthorGroups(
-        BookSearch.groupByAuthor(index.books), 2)
-    if #groups == 0 then return end
-    -- 起動直後のファイルブラウザが落ち着いてから表示する。
+    -- 索引の読み込み・著者集計は起動直後の init の中で同期実行
+    -- せず、次の描画タイミングへ回す。予約に失敗したら表示
+    -- しない (同期実行へは戻さない)。
     defer(function()
         safe_call(function()
+            if not essential_ok() then return end
+            local ok, index = pcall(function()
+                return self:loadIndex()
+            end)
+            if not ok or not index or type(index.books) ~= "table"
+                    or #index.books == 0 then
+                if not ok then
+                    logger.warn(
+                        "BookSearch: startup authors loadIndex failed",
+                        index)
+                end
+                return
+            end
+            local groups = BookSearch.filterAuthorGroups(
+                self:authorGroups(index), 2)
+            if #groups == 0 then return end
             self:showAuthors(1, false, { min_books = 2 })
         end, "起動時の著者一覧の表示")
     end)
@@ -2681,26 +3039,72 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
     end
     local author_name = opts.author_name
     local reorder = opts.reorder and author_name ~= nil or false
-    -- 自由順 (手動順) は表示順にかかわらず常に用意する。
-    -- 名前順・更新順で表示中でも、長押し移動はこの順序を編集する。
-    local manual_ordered, has_manual_order
-    if author_name then
-        manual_ordered, has_manual_order = BookSearch.applySavedOrder(books,
-            self:savedOrderEntries(author_name))
-    else
-        manual_ordered, has_manual_order = nil, false
+    -- 自由順 (手動順) は必要なときだけ構築する。自由順表示・
+    -- 並び替え・長押し移動のときだけ applySavedOrder を走らせ、
+    -- 名前順・更新順の表示では作らない。
+    local saved_entries = author_name
+        and self:savedOrderEntries(author_name) or nil
+    local manual_ordered, manual_built = nil, false
+    local has_manual_order = nil -- nil は未判定
+    local function get_manual_order()
+        if not manual_built then
+            manual_built = true
+            manual_ordered, has_manual_order =
+                BookSearch.applySavedOrder(books, saved_entries)
+        end
+        return manual_ordered
+    end
+    -- 保存済み自由順が1冊でも当たるかだけを、順序を作らずに判定する
+    -- (既定の並び順と「自由順を編集／作る」表示用)。
+    local function check_has_manual_order()
+        if has_manual_order ~= nil then return has_manual_order end
+        if not saved_entries or #saved_entries == 0 then
+            has_manual_order = false
+            return false
+        end
+        local by_path, by_title_author = {}, {}
+        for _, book in ipairs(books) do
+            if type(book) == "table" and type(book.path) == "string" then
+                by_path[book.path] = true
+                local key = title_key_of(book) .. "\n"
+                    .. authors_key_of(book)
+                if by_title_author[key] == nil then
+                    by_title_author[key] = true
+                else
+                    by_title_author[key] = false
+                end
+            end
+        end
+        has_manual_order = false
+        for _, entry in ipairs(saved_entries) do
+            if type(entry) == "table" then
+                if type(entry.path) == "string"
+                        and by_path[entry.path] then
+                    has_manual_order = true
+                    break
+                end
+                local key = BookSearch.normalize(entry.title) .. "\n"
+                    .. BookSearch.normalize(entry.authors)
+                if by_title_author[key] then
+                    has_manual_order = true
+                    break
+                end
+            end
+        end
+        return has_manual_order
     end
     local sort_mode
     if reorder then
         sort_mode = "manual"
     elseif author_name then
-        sort_mode = self:authorSortMode(author_name, has_manual_order)
+        sort_mode = self:authorSortMode(author_name,
+            check_has_manual_order)
     else
         sort_mode = self:searchSortMode()
     end
     local ordered
     if sort_mode == "manual" then
-        ordered = manual_ordered
+        ordered = get_manual_order()
     elseif sort_mode == "updated" then
         ordered = BookSearch.sortBooksByUpdated(books, function(book)
             local ok, value = pcall(lfs.attributes, book.path, "modification")
@@ -2728,7 +3132,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
     -- 移動先が今のページ範囲外なら、その本が見えるページへ移る。
     local function do_move(from, to)
         local moved, new_position = BookSearch.moveInList(
-            manual_ordered, from, to)
+            get_manual_order(), from, to)
         if not moved then return end
         self:saveAuthorOrder(author_name, moved)
         -- 並び替えを始めたら表示は自由順にする (状態も記憶する)
@@ -2744,7 +3148,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
     -- book の自由順での位置で移動ダイアログを開く。
     -- 名前順・更新順で表示中でも、編集対象は自由順。
     local function open_move_dialog(book)
-        for i, candidate in ipairs(manual_ordered) do
+        for i, candidate in ipairs(get_manual_order()) do
             if candidate == book then
                 self:showMoveDialog(book, i, total, function(to)
                     do_move(i, to)
@@ -2798,8 +3202,8 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
             if author_name then
                 items[#items + 1] = {
                     text = "⇅ 並び替える",
-                    mandatory = has_manual_order and "自由順を編集"
-                        or "自由順を作る",
+                    mandatory = check_has_manual_order()
+                        and "自由順を編集" or "自由順を作る",
                     callback = function()
                         defer(function()
                             safe_call(function()
@@ -2841,7 +3245,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
             chain_author = (author_name and sort_mode == "manual"
                 and not reorder) and author_name or nil,
             chain_books = (author_name and sort_mode == "manual"
-                and not reorder) and manual_ordered or nil,
+                and not reorder) and get_manual_order() or nil,
         })
     end
     if last < total then
@@ -2892,12 +3296,13 @@ function BookSearch:_buildAuthorsList(offset, opts)
     if not index then
         return nil, "index"
     end
-    local groups = BookSearch.groupByAuthor(index.books)
+    local groups = self:authorGroups(index)
     if opts.only_author_name then
         local only_key = BookSearch.normalize(opts.only_author_name)
         local only_groups = {}
         for _, group in ipairs(groups) do
-            if BookSearch.normalize(group.name) == only_key then
+            if (group._key or BookSearch.normalize(group.name))
+                    == only_key then
                 only_groups[#only_groups + 1] = group
                 break
             end
@@ -2908,6 +3313,7 @@ function BookSearch:_buildAuthorsList(offset, opts)
             only_groups[1] = {
                 name = opts.only_author_name,
                 books = opts.only_author_books,
+                _key = only_key,
             }
         end
         groups = only_groups
@@ -3079,9 +3485,14 @@ function BookSearch:findInIndex(index, file)
     if type(index) ~= "table" or type(index.books) ~= "table" then
         return nil
     end
+    -- まずパス文字列の一致で探し、無ければ実パスで比べる
+    -- (canonical を全書籍に掛けない)。
+    for _, book in ipairs(index.books) do
+        if book.path == file then return book end
+    end
     local target = canonical(file)
     for _, book in ipairs(index.books) do
-        if book.path == file or canonical(book.path) == target then
+        if canonical(book.path) == target then
             return book
         end
     end
@@ -3094,11 +3505,11 @@ end
 -- 長押しした本だけを持つその作者の項目を表示する。
 function BookSearch:openAuthorBookList(index, author_name, fallback_book,
         replace_authors)
-    local groups = BookSearch.groupByAuthor(index and index.books)
+    local groups = self:authorGroups(index)
     local key = BookSearch.normalize(author_name)
     local target_name, target_books
     for _, group in ipairs(groups) do
-        if BookSearch.normalize(group.name) == key then
+        if (group._key or BookSearch.normalize(group.name)) == key then
             target_name, target_books = group.name, group.books
             break
         end

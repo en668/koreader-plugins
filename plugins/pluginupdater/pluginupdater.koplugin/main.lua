@@ -27,7 +27,7 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
      旧コードが動き続けるため)。
 
 起動時の自動確認 (既定オン、1日1回):
-  KOReader起動の少し後 (5秒後) に、画面表示なしで更新を確認し、
+  KOReader起動の少し後 (20秒後) に、画面表示なしで更新を確認し、
   導入済みプラグインに更新がある場合だけ「N件の更新があります。
   まとめて更新しますか？」と尋ねる。更新が無い場合と、オフライン
   等で確認に失敗した場合は何も表示しない (失敗時は1時間後に再試行
@@ -179,10 +179,29 @@ local AUTO_CHECK_INTERVALS = {
     daily = 86400,      -- 1日1回
     weekly = 604800,    -- 1週間1回
 }
-local AUTO_CHECK_DELAY_SECONDS = 5
+-- 他プラグインの起動処理と重ならないよう、起動直後ではなく
+-- 少し空けてから確認する。
+local AUTO_CHECK_DELAY_SECONDS = 20
 -- 自動確認に失敗したら、次回起動時にこの秒数だけ空けて再試行する
 -- (オフラインのたびに確認を繰り返して起動を重くしないため)。
 local AUTO_CHECK_RETRY_SECONDS = 3600
+-- 通信は同期処理で画面が止まるため、リダイレクトを通算した
+-- 全体デッドラインを必ず設ける。自動確認は進捗表示も出さない
+-- ので特に短くする。手動側も通算で打ち切る。
+local AUTO_CHECK_DEADLINE_SECONDS = 15
+local AUTO_CHECK_BLOCK_TIMEOUT_SECONDS = 5
+local MANUAL_MANIFEST_DEADLINE_SECONDS = 30
+local MANUAL_MANIFEST_BLOCK_TIMEOUT_SECONDS = 10
+local ZIP_DOWNLOAD_DEADLINE_SECONDS = 120
+local ZIP_DOWNLOAD_BLOCK_TIMEOUT_SECONDS = 15
+-- 取得・展開するデータの上限。プラグインは通常数十KB程度なので、
+-- 壊れた・想定外に大きい応答でメモリやストレージを圧迫しない
+-- 範囲で十分に余裕を持たせる。
+local MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+local MAX_ZIP_BYTES = 16 * 1024 * 1024
+local MAX_EXTRACT_ENTRIES = 512
+local MAX_EXTRACT_BYTES = 32 * 1024 * 1024
+local MAX_MANIFEST_PLUGINS = 512
 
 -- ファイルマネージャと読書画面の両方でinitが呼ばれても、
 -- 自動確認は1回の起動で1度だけにするための共有状態。
@@ -193,12 +212,16 @@ local auto_check_state = { scheduled = false, done = false }
 local DEFAULT_MANIFEST_URL =
     "https://raw.githubusercontent.com/en668/koreader-plugins/main/manifest.json"
 
+-- 次の描画機会へ処理を回す。予約できなかった場合は false を返し、
+-- 呼び出し側で見送る (同期実行へ倒すと、自動確認がinit内で即実行
+-- されて起動を止めたり、進捗表示が出る前に重い処理が走ったりする)。
 local function defer(fn)
     if UIManager.nextTick then
-        local ok = pcall(UIManager.nextTick, UIManager, fn)
-        if ok then return end
+        local ok, err = pcall(UIManager.nextTick, UIManager, fn)
+        if ok then return true end
+        logger.warn("PluginUpdater: nextTick failed:", err)
     end
-    fn()
+    return false
 end
 
 local function showInfo(text, timeout)
@@ -211,12 +234,25 @@ end
 -- 入口はツール配下。順序テーブルへの差し込みは、ユーザー設定で
 -- 順序が置き換えられていても消えないよう、メニュー構築のたびに
 -- 入れ直す (booksearch v1.1.0 と同じ対策)。
+local insert_into_tools
 do
-    local function insert_into_tools(order)
-        if type(order) ~= "table" or type(order.tools) ~= "table" then return end
-        for _, key in ipairs(order.tools) do
-            if key == "plugin_updater" then return end
+    -- 順序テーブルのどのタブ (tools以外、例えば他プラグインが
+    -- 用意したタブ) にも既に入っていれば、toolsへ重ねて足さない。
+    local function order_contains(order, target)
+        for _, tab in pairs(order) do
+            if type(tab) == "table" then
+                for _, key in ipairs(tab) do
+                    if key == target then return true end
+                end
+            end
         end
+        return false
+    end
+    insert_into_tools = function(order)
+        if type(order) ~= "table" or type(order.tools) ~= "table" then
+            return
+        end
+        if order_contains(order, "plugin_updater") then return end
         table.insert(order.tools, "plugin_updater")
     end
     local ok_r, reader_order = pcall(require, "ui/elements/reader_menu_order")
@@ -229,9 +265,13 @@ do
             and not MenuSorter._pluginupdater_patched then
         MenuSorter._pluginupdater_patched = true
         local orig_sort = MenuSorter.sort
-        MenuSorter.sort = function(sorter, menu_items, order)
-            pcall(insert_into_tools, order)
-            return orig_sort(sorter, menu_items, order)
+        MenuSorter.sort = function(sorter, menu_items, order, ...)
+            -- このプラグインの項目があるメニューの時だけ触る。
+            if type(menu_items) == "table"
+                    and menu_items.plugin_updater ~= nil then
+                pcall(insert_into_tools, order)
+            end
+            return orig_sort(sorter, menu_items, order, ...)
         end
     end
 end
@@ -317,6 +357,9 @@ local function validate_manifest(data)
     end
     if type(data.plugins) ~= "table" then
         return nil, "マニフェストに plugins がありません。"
+    end
+    if #data.plugins > MAX_MANIFEST_PLUGINS then
+        return nil, "マニフェストのプラグイン数が多すぎます。"
     end
     local entries = {}
     local order = {}
@@ -649,17 +692,32 @@ local function move_tree(src, dest)
     return false
 end
 
-local function read_file(path)
+-- limit を渡すと先頭 limit バイトだけ読む (巨大なファイルを
+-- 丸ごとメモリへ載せないため)。
+local function read_file(path, limit)
     local file = io.open(path, "rb")
     if not file then return nil end
-    local data = file:read("*a")
+    local data
+    if type(limit) == "number" and limit >= 0 then
+        data = file:read(limit)
+    else
+        data = file:read("*a")
+    end
     file:close()
     return data
 end
 
+local function file_size(path)
+    local attr = path and lfs.attributes(path) or nil
+    if attr and attr.mode == "file" and type(attr.size) == "number" then
+        return attr.size
+    end
+    return nil
+end
+
 -- _meta.lua は実行せず、文字列として version / name を読む。
 local function read_meta_field(meta_path, field)
-    local content = read_file(meta_path)
+    local content = read_file(meta_path, 256 * 1024)
     if not content then return nil end
     return content:match(field .. "%s*=%s*\"([^\"]+)\"")
         or content:match(field .. "%s*=%s*'([^']+)'")
@@ -738,27 +796,58 @@ local function http_modules()
     local ok_https, https = pcall(require, "ssl.https")
     local ok_ltn12, ltn12 = pcall(require, "ltn12")
     local ok_socketutil, socketutil = pcall(require, "socketutil")
+    local ok_socket, socket = pcall(require, "socket")
     if not ok_ltn12 then return nil end
     return {
         http = ok_http and http or nil,
         https = ok_https and https or nil,
         ltn12 = ltn12,
         socketutil = ok_socketutil and socketutil or nil,
+        -- デッドライン計測用の壁時計 (秒、小数可)。無ければ os.time。
+        now = (ok_socket and type(socket) == "table"
+            and type(socket.gettime) == "function")
+            and socket.gettime or os.time,
     }
 end
 
 -- URLを取得する。dest_path があればファイルへ、無ければ文字列で返す。
 -- リダイレクト (GitHub Releases等) は最大5回まで手動で追う。
--- opts.block_timeout / opts.total_timeout でタイムアウトを短くできる
--- (起動時の自動確認で、オフライン時に画面を長く止めないため)。
+-- opts:
+--   block_timeout     1回の送受信で待つ上限 (秒)
+--   deadline_seconds  リダイレクトを通算した全体の上限 (秒)。
+--                     受信中もシンクで確認して打ち切るため、
+--                     遅い応答やリダイレクトの積み重ねで画面が
+--                     長く止まらない (旧 total_timeout も同義)。
+--   max_bytes         応答本文の上限。超えたら打ち切る。
 -- 戻り値: data_or_true, error_message
 local function fetch_url(url, dest_path, opts)
+    opts = opts or {}
     local mods = http_modules()
     if not mods then
         return nil, "通信用モジュール (ltn12) が読み込めません。"
     end
+    local deadline_seconds = opts.deadline_seconds
+        or opts.total_timeout or 60
+    local max_bytes = opts.max_bytes or MAX_ZIP_BYTES
+    local started_at = mods.now()
+    local function remaining_seconds()
+        return deadline_seconds - (mods.now() - started_at)
+    end
+    local function reset_timeout()
+        if mods.socketutil and mods.socketutil.reset_timeout then
+            pcall(mods.socketutil.reset_timeout, mods.socketutil)
+        end
+    end
     local current = url
     for _ = 1, 6 do
+        if type(current) ~= "string" then
+            return nil, "URLの形式が正しくありません: " .. tostring(url)
+        end
+        if remaining_seconds() <= 0 then
+            if dest_path then os.remove(dest_path) end
+            return nil, "通信が時間内に終わりませんでした ("
+                .. tostring(deadline_seconds) .. "秒): " .. url
+        end
         local scheme = current:match("^(https?)://")
         if not scheme then
             return nil, "URLの形式が正しくありません: " .. current
@@ -767,36 +856,85 @@ local function fetch_url(url, dest_path, opts)
         if not client then
             return nil, scheme .. " 通信用モジュールが読み込めません。"
         end
-        if mods.socketutil and mods.socketutil.set_timeout then
-            local block_timeout = (opts and opts.block_timeout)
-                or mods.socketutil.FILE_BLOCK_TIMEOUT or 15
-            local total_timeout = (opts and opts.total_timeout) or 120
-            pcall(mods.socketutil.set_timeout, mods.socketutil,
-                block_timeout, total_timeout)
-        end
+        -- 保存先はタイムアウト設定より先に開く。開けない場合に
+        -- set_timeout だけ残る状態を作らない。
         local chunks = {}
-        local file, sink
+        local file, file_closed
         if dest_path then
             file = io.open(dest_path, "wb")
             if not file then
                 return nil, "保存先ファイルを開けません: " .. dest_path
             end
-            sink = mods.ltn12.sink.file(file)
-        else
-            sink = mods.ltn12.sink.table(chunks)
         end
-        local ok, _, code, headers = pcall(client.request, {
+        local function close_file()
+            if file and not file_closed then
+                file_closed = true
+                pcall(function() file:close() end)
+            end
+        end
+        -- 本文の受信シンク。サイズ上限と全体デッドラインを
+        -- チャンクごとに確認し、超えたら受信を打ち切る。
+        local received = 0
+        local sink_err
+        local function sink(chunk)
+            if chunk then
+                received = received + #chunk
+                if received > max_bytes then
+                    sink_err = "取得したデータが大きすぎます (上限 "
+                        .. tostring(max_bytes) .. " バイト): " .. current
+                    return nil, sink_err
+                end
+                if remaining_seconds() <= 0 then
+                    sink_err = "通信が時間内に終わりませんでした ("
+                        .. tostring(deadline_seconds) .. "秒): " .. url
+                    return nil, sink_err
+                end
+                if file then
+                    local written, write_err = file:write(chunk)
+                    if not written then
+                        sink_err = "保存先へ書き込めません: "
+                            .. tostring(write_err)
+                        return nil, sink_err
+                    end
+                else
+                    chunks[#chunks + 1] = chunk
+                end
+                return 1
+            end
+            close_file()
+            return 1
+        end
+        if mods.socketutil and mods.socketutil.set_timeout then
+            local block_timeout = opts.block_timeout
+                or mods.socketutil.FILE_BLOCK_TIMEOUT or 15
+            -- 残り時間より長く待たないよう、通算デッドラインで絞る。
+            local remaining = math.max(1,
+                math.ceil(remaining_seconds()))
+            block_timeout = math.min(block_timeout, remaining)
+            pcall(mods.socketutil.set_timeout, mods.socketutil,
+                block_timeout, remaining)
+        end
+        local ok, result, code, headers = pcall(client.request, {
             url = current,
             method = "GET",
             headers = { ["User-Agent"] = "KOReader-PluginUpdater/1.2" },
             sink = sink,
             redirect = false,
         })
-        if mods.socketutil and mods.socketutil.reset_timeout then
-            pcall(mods.socketutil.reset_timeout, mods.socketutil)
+        -- どの経路でも必ずタイムアウト設定を戻し、ファイルを閉じる。
+        reset_timeout()
+        close_file()
+        if sink_err then
+            if dest_path then os.remove(dest_path) end
+            return nil, sink_err
         end
         if not ok then
-            if file then pcall(function() file:close() end) end
+            if dest_path then os.remove(dest_path) end
+            return nil, "通信に失敗しました: " .. tostring(result)
+        end
+        if result == nil then
+            -- LuaSocket側のエラー (timeout / closed 等) は code に入る。
+            if dest_path then os.remove(dest_path) end
             return nil, "通信に失敗しました: " .. tostring(code)
         end
         code = tonumber(code)
@@ -809,7 +947,7 @@ local function fetch_url(url, dest_path, opts)
         else
             local body
             if dest_path then
-                body = read_file(dest_path)
+                body = read_file(dest_path, 4096)
                 os.remove(dest_path)
             else
                 body = table.concat(chunks)
@@ -823,6 +961,7 @@ local function fetch_url(url, dest_path, opts)
                 .. (detail and ("\n" .. detail) or "")
         end
     end
+    if dest_path then os.remove(dest_path) end
     return nil, "リダイレクトが多すぎます: " .. url
 end
 
@@ -865,7 +1004,38 @@ local function safe_entry_relpath(entry_path, plugin_name)
     return nil
 end
 
--- zipを staging_dir へ展開する。戻り値: true / nil, error
+-- 展開済みフォルダの件数と合計サイズが上限内か確認する
+-- (事前検証できないフォールバック展開の後始末用)。
+-- 戻り値: true / nil, error
+local function check_extracted_limits(dir)
+    local state = { count = 0, bytes = 0 }
+    local function walk(path)
+        local attr = lfs.attributes(path)
+        if not attr then return true end
+        if attr.mode ~= "directory" then
+            state.count = state.count + 1
+            state.bytes = state.bytes + (attr.size or 0)
+            return state.count <= MAX_EXTRACT_ENTRIES
+                and state.bytes <= MAX_EXTRACT_BYTES
+        end
+        local ok, iter, dir_obj = pcall(lfs.dir, path)
+        if not ok or not iter then return false end
+        for entry in iter, dir_obj do
+            if entry ~= "." and entry ~= ".." then
+                if not walk(path .. "/" .. entry) then return false end
+            end
+        end
+        return true
+    end
+    if walk(dir) then return true end
+    return nil, "zipの展開結果が大きすぎます (上限 "
+        .. tostring(MAX_EXTRACT_ENTRIES) .. "件 / "
+        .. tostring(MAX_EXTRACT_BYTES) .. " バイト)。"
+end
+
+-- zipを staging_dir へ展開する。件数と展開後サイズに上限を設け、
+-- 超えたら途中まで展開した分も消して中止する。
+-- 戻り値: true / nil, error
 local function extract_zip(zip_path, staging_dir, plugin_name)
     remove_tree(staging_dir)
     if not ensure_dir(staging_dir) then
@@ -878,10 +1048,19 @@ local function extract_zip(zip_path, staging_dir, plugin_name)
         if not opened then
             local err = arc.err or open_err
             pcall(function() arc:close() end)
+            remove_tree(staging_dir)
             return nil, "zipを開けません: " .. tostring(err)
         end
         local extract_err
+        local entry_count = 0
+        local extracted_bytes = 0
         for entry in arc:iterate() do
+            entry_count = entry_count + 1
+            if entry_count > MAX_EXTRACT_ENTRIES then
+                extract_err = "zip内のファイル数が多すぎます (上限 "
+                    .. tostring(MAX_EXTRACT_ENTRIES) .. "件)。"
+                break
+            end
             local rel = safe_entry_relpath(entry.path, plugin_name)
             if not rel then
                 extract_err = "zip内に想定外のパスがあります: "
@@ -894,6 +1073,17 @@ local function extract_zip(zip_path, staging_dir, plugin_name)
                         .. tostring(entry.path)
                     break
                 end
+                -- 展開前に申告サイズで上限を確認する。サイズが
+                -- 読めない場合は展開後に実サイズで確認する。
+                local declared_size = tonumber(entry.size)
+                if declared_size then
+                    extracted_bytes = extracted_bytes + declared_size
+                    if extracted_bytes > MAX_EXTRACT_BYTES then
+                        extract_err = "zipの展開結果が大きすぎます (上限 "
+                            .. tostring(MAX_EXTRACT_BYTES) .. " バイト)。"
+                        break
+                    end
+                end
                 local dest = staging_dir .. "/" .. rel
                 local parent = dest:match("^(.*)/[^/]+$")
                 if parent then ensure_dir(parent) end
@@ -903,21 +1093,43 @@ local function extract_zip(zip_path, staging_dir, plugin_name)
                         .. " (" .. tostring(arc.err) .. ")"
                     break
                 end
+                if not declared_size then
+                    extracted_bytes = extracted_bytes
+                        + (file_size(dest) or 0)
+                    if extracted_bytes > MAX_EXTRACT_BYTES then
+                        extract_err = "zipの展開結果が大きすぎます (上限 "
+                            .. tostring(MAX_EXTRACT_BYTES) .. " バイト)。"
+                        break
+                    end
+                end
             end
         end
         pcall(function() arc:close() end)
-        if extract_err then return nil, extract_err end
+        if extract_err then
+            remove_tree(staging_dir)
+            return nil, extract_err
+        end
         return true
     end
     -- 古いKOReader (2025.08より前) 向けフォールバック。
     -- この経路ではzip内パスの事前検証ができないため、
     -- 展開後の検証 (main.lua / _meta.lua / 名前 / バージョン) で守る。
+    -- 件数・サイズは展開後に確認し、超えていれば消して中止する。
     if Device and type(Device.unpackArchive) == "function" then
         local ok, result = pcall(Device.unpackArchive, Device,
             zip_path, staging_dir, false)
-        if ok and result then return true end
-        return nil, "zipの展開に失敗しました。"
+        if not (ok and result) then
+            remove_tree(staging_dir)
+            return nil, "zipの展開に失敗しました。"
+        end
+        local within, limit_err = check_extracted_limits(staging_dir)
+        if not within then
+            remove_tree(staging_dir)
+            return nil, limit_err
+        end
+        return true
     end
+    remove_tree(staging_dir)
     return nil, "このKOReaderにはzip展開の手段がありません。"
 end
 
@@ -968,24 +1180,37 @@ function PluginUpdater:installUpdate(entry, source, progress)
 
     local zip_url = resolve_url(source.manifest_url, entry.zip_url)
     progress(entry.fullname .. " をダウンロード中…")
-    local fetched, fetch_err = fetch_url(zip_url, zip_path)
+    local fetched, fetch_err = fetch_url(zip_url, zip_path, {
+        block_timeout = ZIP_DOWNLOAD_BLOCK_TIMEOUT_SECONDS,
+        deadline_seconds = ZIP_DOWNLOAD_DEADLINE_SECONDS,
+        max_bytes = MAX_ZIP_BYTES,
+    })
     if not fetched then return nil, fetch_err end
-    local head = read_file(zip_path)
-    if head and looks_like_html(head) then
+    -- zipは1回だけ読み、先頭確認とsha256照合で共用する。
+    -- サイズ上限はダウンロード時にも掛けているが、念のため
+    -- 読む前にも確認する。
+    local zip_size = file_size(zip_path)
+    if not zip_size or zip_size > MAX_ZIP_BYTES then
+        os.remove(zip_path)
+        return nil, "ダウンロードしたzipが大きすぎます (上限 "
+            .. tostring(MAX_ZIP_BYTES) .. " バイト)。"
+    end
+    local data = read_file(zip_path)
+    if not data then
+        os.remove(zip_path)
+        return nil, "ダウンロードしたzipが読めません。"
+    end
+    if looks_like_html(data) then
         os.remove(zip_path)
         return nil, "zipではなくWebページが返りました: " .. zip_url
     end
-    if not head or head:sub(1, 2) ~= "PK" then
+    if data:sub(1, 2) ~= "PK" then
         os.remove(zip_path)
         return nil, "ダウンロードしたファイルがzipではありません。"
     end
 
     if entry.sha256 then
         progress(entry.fullname .. " のハッシュを照合中…")
-        local data = read_file(zip_path)
-        if not data then
-            return nil, "ダウンロードしたzipが読めません。"
-        end
         local digest = sha256_hex(data)
         if digest ~= entry.sha256 then
             os.remove(zip_path)
@@ -994,13 +1219,18 @@ function PluginUpdater:installUpdate(entry, source, progress)
                 .. "実際: " .. digest
         end
     end
+    data = nil
 
     progress(entry.fullname .. " を展開・検証中…")
     local extracted, extract_err = extract_zip(zip_path, staging_dir, entry.name)
-    if not extracted then return nil, extract_err end
+    if not extracted then
+        os.remove(zip_path)
+        return nil, extract_err
+    end
     local valid, valid_err = validate_staged(staging_dir, entry)
     if not valid then
         remove_tree(staging_dir)
+        os.remove(zip_path)
         return nil, valid_err
     end
 
@@ -1081,19 +1311,33 @@ if InputContainer then
     end
 end
 
+-- 実行中状態はインスタンスではなくモジュールで共有する。
+-- ファイルマネージャと読書画面で別インスタンスになっても、
+-- 二重実行やシールド・進捗の取り残しが起きないようにするため。
+local run_state = {
+    running = false,
+    input_shield = nil,
+    progress_dialog = nil,
+}
+
 function PluginUpdater:showInputShield()
-    if self._input_shield or not InputShield then return end
+    if run_state.input_shield or not InputShield then return end
     local ok, shield = pcall(function() return InputShield:new{} end)
     if ok and shield then
-        self._input_shield = shield
-        UIManager:show(shield)
+        run_state.input_shield = shield
+        local shown, show_err = pcall(UIManager.show, UIManager, shield)
+        if not shown then
+            run_state.input_shield = nil
+            logger.warn("PluginUpdater: show input shield failed:",
+                show_err)
+        end
     end
 end
 
 function PluginUpdater:hideInputShield()
-    if self._input_shield then
-        local shield = self._input_shield
-        self._input_shield = nil
+    if run_state.input_shield then
+        local shield = run_state.input_shield
+        run_state.input_shield = nil
         pcall(function() UIManager:close(shield) end)
     end
 end
@@ -1101,19 +1345,24 @@ end
 -- 進捗ダイアログ。同期処理の合間にラベルを差し替えて描き直す。
 function PluginUpdater:showProgress(label)
     self:hideProgress()
-    self._progress_dialog = InfoMessage:new{
+    local dialog = InfoMessage:new{
         text = label .. "\n終わるまで画面は操作できません。",
         dismissable = false,
         modal = true,
     }
-    UIManager:show(self._progress_dialog)
+    run_state.progress_dialog = dialog
+    local shown, show_err = pcall(UIManager.show, UIManager, dialog)
+    if not shown then
+        run_state.progress_dialog = nil
+        error(show_err)
+    end
     pcall(function() UIManager:forceRePaint() end)
 end
 
 function PluginUpdater:hideProgress()
-    if self._progress_dialog then
-        local dialog = self._progress_dialog
-        self._progress_dialog = nil
+    if run_state.progress_dialog then
+        local dialog = run_state.progress_dialog
+        run_state.progress_dialog = nil
         pcall(function() UIManager:close(dialog) end)
     end
 end
@@ -1121,27 +1370,48 @@ end
 -- モーダル＋進捗付きで同期処理を実行する。
 -- work(progress_fn) は結果文字列を返すか、nil, error を返す。
 -- done(result, error) が終了時に呼ばれる。
+-- 例外が起きてもロック・シールド・進捗は必ず解除する。
 function PluginUpdater:runWithProgress(title, work, done)
-    if self._running then
+    if run_state.running then
         showInfo("すでに実行中です。", 3)
         return
     end
-    self._running = true
-    self:showInputShield()
-    self:showProgress(title)
-    defer(function()
+    run_state.running = true
+    local function cleanup()
+        pcall(function() self:hideProgress() end)
+        pcall(function() self:hideInputShield() end)
+        run_state.running = false
+    end
+    local function finish(result, err)
+        cleanup()
+        local ok_done, done_err = pcall(done, result, err)
+        if not ok_done then
+            logger.warn("PluginUpdater: completion handler failed:",
+                done_err)
+        end
+    end
+    local ok_setup, setup_err = pcall(function()
+        self:showInputShield()
+        self:showProgress(title)
+    end)
+    if not ok_setup then
+        finish(nil, tostring(setup_err))
+        return
+    end
+    local scheduled = defer(function()
         local ok, result, err = pcall(work, function(label)
             self:showProgress(label)
         end)
-        self:hideProgress()
-        self:hideInputShield()
-        self._running = false
         if not ok then
-            done(nil, tostring(result))
+            finish(nil, tostring(result))
         else
-            done(result, err)
+            finish(result, err)
         end
     end)
+    if not scheduled then
+        -- 予約できなければ同期実行へ倒さず、見送って知らせる。
+        finish(nil, "処理を開始できませんでした。もう一度お試しください。")
+    end
 end
 
 function PluginUpdater:essentialErrorText()
@@ -1196,7 +1466,16 @@ end
 -- 戻り値: text / nil, error_message
 function PluginUpdater:fetchManifestText(source, progress, fetch_opts)
     progress("マニフェストを取得中…")
-    local text, fetch_err = fetch_url(source.manifest_url, nil, fetch_opts)
+    -- 既定は手動確認向け。自動確認側で短い値を渡して上書きする。
+    local opts = {
+        block_timeout = MANUAL_MANIFEST_BLOCK_TIMEOUT_SECONDS,
+        deadline_seconds = MANUAL_MANIFEST_DEADLINE_SECONDS,
+        max_bytes = MAX_MANIFEST_BYTES,
+    }
+    if type(fetch_opts) == "table" then
+        for key, value in pairs(fetch_opts) do opts[key] = value end
+    end
+    local text, fetch_err = fetch_url(source.manifest_url, nil, opts)
     if not text then return nil, fetch_err end
     if looks_like_html(text) then
         return nil, "マニフェストではなくWebページが返りました: "
@@ -1532,19 +1811,21 @@ function PluginUpdater:scheduleAutoCheck()
             logger.warn("PluginUpdater: auto check failed", err)
         end
     end
+    -- 遅延予約できない場合は、起動直後に同期実行せず見送る
+    -- (次回起動時に改めて予約する)。
     if UIManager.scheduleIn then
-        local ok = pcall(UIManager.scheduleIn, UIManager,
+        local ok, err = pcall(UIManager.scheduleIn, UIManager,
             AUTO_CHECK_DELAY_SECONDS, run)
         if ok then return end
+        logger.warn("PluginUpdater: scheduleIn failed:", err)
     end
     auto_check_state.scheduled = false
-    defer(run)
 end
 
 -- 起動時の自動確認本体。更新がある場合だけ確認ダイアログを出し、
 -- それ以外 (更新なし・オフライン・設定不足) は何も表示しない。
 function PluginUpdater:runAutoCheck()
-    if auto_check_state.done or self._running then return end
+    if auto_check_state.done or run_state.running then return end
     if #essential_errors > 0 then return end
     local now = os.time()
     if not should_auto_check(self:autoCheckEnabled(),
@@ -1557,9 +1838,14 @@ function PluginUpdater:runAutoCheck()
         return
     end
     auto_check_state.done = true
-    -- 進捗表示は出さず、短いタイムアウトで静かに確認する
+    -- 進捗表示は出さず、リダイレクト通算の短いデッドラインで
+    -- 静かに確認する (画面が止まる時間を最大でもこの程度に抑える)。
     local text, fetch_err = self:fetchManifestText(source,
-        function() end, { block_timeout = 5, total_timeout = 15 })
+        function() end, {
+            block_timeout = AUTO_CHECK_BLOCK_TIMEOUT_SECONDS,
+            deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
+            max_bytes = MAX_MANIFEST_BYTES,
+        })
     local entries, validate_err, order
     if text then
         local data, decode_err = decode_json(text)
@@ -1903,6 +2189,20 @@ PluginUpdater._test = {
     auto_check_intervals = AUTO_CHECK_INTERVALS,
     default_auto_check_enabled = DEFAULT_AUTO_CHECK_ENABLED,
     default_auto_check_interval = DEFAULT_AUTO_CHECK_INTERVAL,
+    auto_check_delay_seconds = AUTO_CHECK_DELAY_SECONDS,
+    auto_check_deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
+    manual_manifest_deadline_seconds =
+        MANUAL_MANIFEST_DEADLINE_SECONDS,
+    zip_download_deadline_seconds = ZIP_DOWNLOAD_DEADLINE_SECONDS,
+    max_manifest_bytes = MAX_MANIFEST_BYTES,
+    max_zip_bytes = MAX_ZIP_BYTES,
+    max_extract_entries = MAX_EXTRACT_ENTRIES,
+    max_extract_bytes = MAX_EXTRACT_BYTES,
+    fetch_url = fetch_url,
+    extract_zip = extract_zip,
+    defer = defer,
+    insert_into_tools = insert_into_tools,
+    is_running = function() return run_state.running end,
 }
 
 return PluginUpdater

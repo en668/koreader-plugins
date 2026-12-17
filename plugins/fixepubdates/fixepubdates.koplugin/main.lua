@@ -97,19 +97,29 @@ do
     if ok_f then insert_into_tools(fm_order) end
 end
 
+-- パッチ再試行タイマーはインスタンスごと (ファイルブラウザ側と
+-- 読書画面側) に重ねて張らない
+local display_patch_retry_scheduled = false
+
 function FixEpubDates:init()
     self.ui.menu:registerToMainMenu(self)
     -- ファイルブラウザの進捗表示 (話数表示) の差し替え。
     -- CoverBrowser 等が後から読み込まれる場合に備えて少し遅らせても試す。
     self:installProgressDisplayPatch()
-    UIManager:scheduleIn(0.5, function()
-        self:installProgressDisplayPatch()
-    end)
-    UIManager:scheduleIn(3, function()
-        self:installProgressDisplayPatch()
-    end)
-    -- 古い話数キャッシュがあれば、少し待ってから自動で数え直す
-    self:maybeAutoEpisodeRecount(6, true)
+    if not display_patch_retry_scheduled then
+        display_patch_retry_scheduled = true
+        UIManager:scheduleIn(0.5, function()
+            self:installProgressDisplayPatch()
+        end)
+        UIManager:scheduleIn(3, function()
+            self:installProgressDisplayPatch()
+        end)
+    end
+    -- 古い話数キャッシュがあれば自動で数え直す。起動直後は
+    -- 他プラグインの更新確認・同期・自動バックアップ等と重なる
+    -- ため、起動時日時チェック (15秒) より後へずらす。走査中・
+    -- 読書中ならさらに延期する (tryAutoEpisodeRecount)。
+    self:maybeAutoEpisodeRecount(50, true)
     self:maybeStartupDateCheck()
 end
 
@@ -313,14 +323,31 @@ local function now_seconds()
     return os.clock()
 end
 
+-- 再スケジュールに全部失敗した時の通知先 (実行中ロックの解除用)。
+-- 走査・掃除の開始時に設定し、終了時に消す。
+local schedule_fail_handler = nil
+
 local function schedule_next(fn)
     -- nextTick 直後再開だと入力イベントが挟まりにくいため、
     -- わずかに間を空けてUIへ制御を戻す。
     if UIManager.scheduleIn then
         local ok = pcall(UIManager.scheduleIn, UIManager, 0.02, fn)
-        if ok then return end
+        if ok then return true end
     end
-    UIManager:nextTick(fn)
+    if UIManager.nextTick then
+        local ok = pcall(UIManager.nextTick, UIManager, fn)
+        if ok then return true end
+    end
+    -- ここで fn() を即時実行すると、スライス分割が崩れて
+    -- 再帰的に全件を一気に処理しかねないため実行しない。
+    -- 代わりに実行中ロックを解除できるよう通知する。
+    logger.warn("FixEpubDates: schedule_next failed")
+    if schedule_fail_handler then
+        local handler = schedule_fail_handler
+        schedule_fail_handler = nil
+        pcall(handler)
+    end
+    return false
 end
 
 -- 1スライスの上限 (秒)。Androidの「応答していない」を避けるため
@@ -336,10 +363,23 @@ local function is_dir(path)
     return path and lfs.attributes(path, "mode") == "directory"
 end
 
+-- realpath は表示・走査のたびに同じパスへ繰り返し呼ばれるため
+-- 覚える。上限を超えたら丸ごと捨てる (単純で十分)。
+local canonical_cache = {}
+local canonical_cache_count = 0
 local function canonical(path)
-    if not path then return nil end
+    if type(path) ~= "string" then return path end
+    local cached = canonical_cache[path]
+    if cached then return cached end
     local real = ffiutil.realpath and ffiutil.realpath(path)
-    return real or path
+    local result = real or path
+    if canonical_cache_count >= 4000 then
+        canonical_cache = {}
+        canonical_cache_count = 0
+    end
+    canonical_cache[path] = result
+    canonical_cache_count = canonical_cache_count + 1
+    return result
 end
 
 ----------------------------------------------------------------------
@@ -1507,6 +1547,9 @@ local episode_cache_file_mtime = nil
 local episode_cache_by_basename = nil -- basename -> {record,...}
 -- 古い版のキャッシュを検出したら {version=旧版, count=冊数} が入る
 local episode_cache_stale = nil
+-- 表示のたびにキャッシュファイルの更新確認 (パス組み立て＋stat)
+-- をしないよう、確認は数秒に1回までにする
+local episode_cache_checked_at = 0
 local episode_recount_scheduled = false
 -- ユーザーが数え直しを中止したら、その起動中は自動で再開しない
 -- (次回起動時にまた自動で数え直す)
@@ -1545,14 +1588,21 @@ local function episode_cache_path()
 end
 
 local function load_episode_cache(force)
-    local path = episode_cache_path()
     if episode_cache and not force then
+        local now = now_seconds()
+        if now - episode_cache_checked_at < 2 then
+            return episode_cache
+        end
+        episode_cache_checked_at = now
         -- 別インスタンス (読書画面側等) が更新していたら読み直す
+        local path = episode_cache_path()
         local mtime = path and lfs.attributes(path, "modification")
         if mtime == episode_cache_file_mtime then
             return episode_cache
         end
     end
+    local path = episode_cache_path()
+    episode_cache_checked_at = now_seconds()
     local records = {}
     episode_cache = records
     episode_cache_by_basename = nil
@@ -1777,7 +1827,7 @@ local function update_episode_cache(path, name, mtime, size, info)
             and #old.episodes == #info.episodes then
         return false
     end
-    records[key] = {
+    local new_record = {
         mtime = mtime,
         size = size,
         total = info.total,
@@ -1788,8 +1838,28 @@ local function update_episode_cache(path, name, mtime, size, info)
         diag = info.diag,
         updated_at = os.time(),
     }
+    records[key] = new_record
     episode_cache_dirty = true
-    episode_cache_by_basename = nil
+    -- 索引を丸ごと捨てると次の照合で全件分を作り直すため、
+    -- この1冊分だけ差し替える
+    if episode_cache_by_basename then
+        local name = basename(key)
+        local list = name and episode_cache_by_basename[name]
+        if list then
+            for i, r in ipairs(list) do
+                if r == old then
+                    list[i] = new_record
+                    old = nil
+                    break
+                end
+            end
+            if old ~= nil or not name then
+                table.insert(list, new_record)
+            end
+        elseif name then
+            episode_cache_by_basename[name] = { new_record }
+        end
+    end
     if episode_stats then
         episode_stats.cached = episode_stats.cached + 1
         if info.method == "spine" then
@@ -2209,14 +2279,15 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
             -- ただし親でも本文ファイルが話並みに大きいものは、
             -- 章が無く各話が親になっている本とみなして数える
             -- (直後の子と同じファイルなら二重に数えない)。
+            -- 所属判定は集合で引く (目次が数千件の本で
+            -- 二重ループになると1冊で画面が長く固まるため)。
+            local body_set, leaf_set = {}, {}
+            for _, b in ipairs(body) do body_set[b] = true end
+            for _, leaf in ipairs(leaves) do leaf_set[leaf] = true end
             selected = {}
             for pos, entry in ipairs(toc_entries) do
-                if entry.index and body and entry.is_parent then
-                    local in_body = false
-                    for _, b in ipairs(body) do
-                        if b == entry then in_body = true break end
-                    end
-                    if in_body then
+                if entry.index and entry.is_parent then
+                    if body_set[entry] then
                         local nxt = toc_entries[pos + 1]
                         if is_heading_page(entry) == false
                                 and not (nxt
@@ -2229,11 +2300,8 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
                         end
                     end
                 elseif entry.index and not entry.is_parent then
-                    for _, leaf in ipairs(leaves) do
-                        if leaf == entry then
-                            table.insert(selected, entry)
-                            break
-                        end
+                    if leaf_set[entry] then
+                        table.insert(selected, entry)
                     end
                 end
             end
@@ -2381,6 +2449,14 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
     local function extract(name)
         local entry_path = find_entry(name)
         if not entry_path then return nil end
+        -- 異常に大きいエントリを丸ごとメモリへ読まない
+        -- (目次・OPF・対象章が32MBを超える本は概算/対象外へ)
+        local size_key = normalize_entry_name(entry_path)
+        local entry_size = size_key
+            and entry_sizes[size_key:lower()] or nil
+        if entry_size and entry_size > 32 * 1024 * 1024 then
+            return nil
+        end
         local ok, content = pcall(function()
             return arc:extractToMemory(entry_path)
         end)
@@ -2885,13 +2961,19 @@ end
 -- 本体表示のままになる (冪等・pcall)。
 ----------------------------------------------------------------------
 
+-- 表示項目ごとに設定を読まないよう覚える (変更はメニュー経由のみ)
+local progress_display_mode_cache = nil
 local function progress_display_mode()
+    if progress_display_mode_cache then
+        return progress_display_mode_cache
+    end
     local mode = G_reader_settings:readSetting(
         "fixepubdates_progress_display")
-    if mode == "percent" or mode == "both" or mode == "original" then
-        return mode
+    if mode ~= "percent" and mode ~= "both" and mode ~= "original" then
+        mode = "episode" -- 既定は話数のみ
     end
-    return "episode" -- 既定は話数のみ
+    progress_display_mode_cache = mode
+    return mode
 end
 
 function FixEpubDates:progressDisplayMode()
@@ -2913,13 +2995,25 @@ local function note_display_attempt(path, result, reason)
     display_diag.last_result = result
     display_diag.last_reason = reason
     if reason then
-        display_diag.reasons[reason] =
-            (display_diag.reasons[reason] or 0) + 1
+        -- エラー文字列入りの理由で際限なく増えないようにする
+        if display_diag.reasons[reason] then
+            display_diag.reasons[reason] =
+                display_diag.reasons[reason] + 1
+        else
+            local kinds = 0
+            for _ in pairs(display_diag.reasons) do
+                kinds = kinds + 1
+            end
+            if kinds < 50 then
+                display_diag.reasons[reason] = 1
+            end
+        end
     end
 end
 
 function FixEpubDates:setProgressDisplayMode(mode)
     G_reader_settings:saveSetting("fixepubdates_progress_display", mode)
+    progress_display_mode_cache = mode
     self:installProgressDisplayPatch()
     self:refreshFileBrowser()
     local labels = {
@@ -2934,17 +3028,59 @@ function FixEpubDates:setProgressDisplayMode(mode)
         .. "検出して修正する」を実行して情報を集めてください。", 6)
 end
 
--- 表示用に sidecar の読書位置と進捗を覚える (sidecar の更新で無効化)
+-- 表示用に sidecar の読書位置と進捗を覚える (sidecar の更新で無効化)。
+-- 一覧描画のたびに findSidecarFile や sidecar オープンを繰り返さない:
+-- sidecar の場所も覚え、無い本は少しの間だけ「無い」ことを覚える。
 local sidecar_display_cache = {}
+local sidecar_display_cache_count = 0
 local function sidecar_display_info(path)
     if not DocSettings or type(path) ~= "string" then return nil end
-    local ok_file, sidecar_file = pcall(function()
-        return DocSettings:findSidecarFile(path)
-    end)
-    if not ok_file or not sidecar_file then return nil end
-    local sidecar_mtime = lfs.attributes(sidecar_file, "modification")
     local cached = sidecar_display_cache[path]
-    if cached and cached.sidecar_mtime == sidecar_mtime then
+    if cached then
+        if cached.missing then
+            if os.time() - cached.checked_at < 30 then
+                return nil
+            end
+        elseif cached.sidecar_file then
+            local mtime = lfs.attributes(
+                cached.sidecar_file, "modification")
+            if mtime and mtime == cached.sidecar_mtime then
+                return cached
+            end
+            if not mtime then
+                -- 消えた/移動した場合は場所から探し直す
+                sidecar_display_cache[path] = nil
+                sidecar_display_cache_count = math.max(0,
+                    sidecar_display_cache_count - 1)
+                cached = nil
+            end
+            -- mtime が変わった場合は下で読み直す
+        end
+    end
+    local sidecar_file = cached and cached.sidecar_file or nil
+    if not sidecar_file then
+        local ok_file, found = pcall(function()
+            return DocSettings:findSidecarFile(path)
+        end)
+        if not ok_file or not found then
+            if sidecar_display_cache_count >= 2000 then
+                sidecar_display_cache = {}
+                sidecar_display_cache_count = 0
+            end
+            if not sidecar_display_cache[path] then
+                sidecar_display_cache_count =
+                    sidecar_display_cache_count + 1
+            end
+            sidecar_display_cache[path] = {
+                missing = true, checked_at = os.time(),
+            }
+            return nil
+        end
+        sidecar_file = found
+    end
+    local sidecar_mtime = lfs.attributes(sidecar_file, "modification")
+    if cached and cached.sidecar_mtime == sidecar_mtime
+            and not cached.missing then
         return cached
     end
     local ok, doc_settings = pcall(function()
@@ -2953,11 +3089,20 @@ local function sidecar_display_info(path)
     if not ok or not doc_settings then return nil end
     local data = doc_settings.data or {}
     local info = {
+        sidecar_file = sidecar_file,
         sidecar_mtime = sidecar_mtime,
         xpointer = type(data.last_xpointer) == "string"
             and data.last_xpointer or nil,
         percent = tonumber(data.percent_finished),
     }
+    if sidecar_display_cache_count >= 2000
+            and not sidecar_display_cache[path] then
+        sidecar_display_cache = {}
+        sidecar_display_cache_count = 0
+    end
+    if not sidecar_display_cache[path] then
+        sidecar_display_cache_count = sidecar_display_cache_count + 1
+    end
     sidecar_display_cache[path] = info
     return info
 end
@@ -2965,12 +3110,12 @@ end
 -- 差し替え文字列。nil なら本体表示のまま。
 -- 戻り値: 文字列 or nil, 理由コード (診断用)
 local function episode_display_string(path)
-    local mode = progress_display_mode()
-    if mode == "original" then return nil, "本体通り設定" end
     if type(path) ~= "string"
             or not path:lower():match("%.epub$") then
         return nil, "EPUB以外"
     end
+    local mode = progress_display_mode()
+    if mode == "original" then return nil, "本体通り設定" end
     local info = sidecar_display_info(path)
     if not info or (not info.xpointer and not info.percent) then
         return nil, "未読・位置情報なし"
@@ -3452,7 +3597,7 @@ function FixEpubDates:confirmDateFix(fix_mode, opts)
     opts = opts or {}
     local do_dates = opts.do_dates ~= false
     local do_progress = opts.do_progress and true or false
-    if self._running then
+    if self._running or date_fix_running then
         showInfo("日時・進捗の検出・修正を実行中です。終わるまでお待ちください。", 3)
         return
     end
@@ -3535,9 +3680,24 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     self._running = true
     -- ファイルブラウザ側と読書画面側で別インスタンスが動くため、
     -- 走査のたびに記録を読み直して古いキャッシュで上書きしない。
-    self:loadDateRecords(true)
-    self:buildDateRecordIndexes()
-    load_episode_cache(true)
+    -- ここで例外が出てもロックを残さない。
+    local ok_setup, setup_err = pcall(function()
+        self:loadDateRecords(true)
+        self:buildDateRecordIndexes()
+        load_episode_cache(true)
+    end)
+    if not ok_setup then
+        logger.warn("FixEpubDates: date fix setup error", setup_err)
+        self._running = false
+        date_fix_running = false
+        self._hash_cache = nil
+        if not opts.quiet_scan and not opts.episode_recount then
+            showInfo("検出を開始できませんでした。\n"
+                .. "もう一度実行してください。\n"
+                .. tostring(setup_err))
+        end
+        return false
+    end
     episode_stats = { cached = 0, toc = 0, spine = 0, failed = 0,
         example = nil }
     local cancelled = false
@@ -3550,29 +3710,42 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     local function finish(text)
         if finished then return end
         finished = true
+        schedule_fail_handler = nil
         -- 中止・エラー経路でも、走査中に記録した正常な日時は保存する。
-        if self._date_records_dirty and not self:saveDateRecords() then
-            record_save_failed = true
-        end
-        if not save_episode_cache() then
-            record_save_failed = true
-        end
+        -- 保存や表示で例外が出てもロック解除は必ず行う。
+        local ok_save = pcall(function()
+            if self._date_records_dirty
+                    and not self:saveDateRecords() then
+                record_save_failed = true
+            end
+            if not save_episode_cache() then
+                record_save_failed = true
+            end
+        end)
+        if not ok_save then record_save_failed = true end
         self._running = false
         date_fix_running = false
-        if not opts.quiet_scan then
-            -- 走査で増えた話数キャッシュを既存の一覧へ反映する
-            self:installProgressDisplayPatch()
-            self:refreshFileBrowser()
-        end
-        if self._input_shield then
-            self._input_shield.on_cancel = nil
-        end
-        self:hideInputShield()
+        self._hash_cache = nil
+        pcall(function()
+            if not opts.quiet_scan then
+                -- 走査で増えた話数キャッシュを既存の一覧へ反映する
+                self:installProgressDisplayPatch()
+                self:refreshFileBrowser()
+            end
+            if self._input_shield then
+                self._input_shield.on_cancel = nil
+            end
+            self:hideInputShield()
+        end)
         if text and record_save_failed then
             text = text .. "\n\n※ 日時の記録または話数表示の情報を"
                 .. "保存できませんでした。"
         end
-        if text then showInfo(text) end
+        if text then pcall(showInfo, text) end
+    end
+    schedule_fail_handler = function()
+        finish("処理の再開予約に失敗したため中止しました。\n"
+            .. "もう一度実行してください。")
     end
     local function guard(fn)
         return function(...)
@@ -3718,7 +3891,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             if episode_stats.failed > 0 then
                 table.insert(lines, string.format(
                     "　話数を数えられなかった本: %d 冊"
-                    .. "（%表示のままになります）",
+                    .. "（%%表示のままになります）",
                     episode_stats.failed))
             end
         end
@@ -3903,7 +4076,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             if failed > 0 then
                 table.insert(done_lines, string.format(
                     "話数を数えられなかった本: %d 冊"
-                    .. "（%表示のままになります）", failed))
+                    .. "（%%表示のままになります）", failed))
             end
             if truncated then
                 table.insert(done_lines,
@@ -4173,8 +4346,10 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                         episode_stats.failed =
                             episode_stats.failed + 1
                     end
-                    did = did + 1
                 end
+                -- キャッシュ済みで飛ばす分もスライスに数える
+                -- (数えないと大量の照合を1回で回し切ってしまう)
+                did = did + 1
                 ep_index = ep_index + 1
             end
             if ep_progress then
@@ -4463,7 +4638,7 @@ FixEpubDates._cleanup_conflict_base = cleanup_conflict_base
 FixEpubDates._cleanup_duplicate_base = cleanup_duplicate_base
 
 function FixEpubDates:confirmCleanup()
-    if self._running then
+    if self._running or date_fix_running then
         showInfo("日時・進捗の検出・修正を実行中です。終わるまでお待ちください。", 3)
         return
     end
@@ -4503,6 +4678,14 @@ function FixEpubDates:confirmCleanup()
 end
 
 function FixEpubDates:runCleanup(roots)
+    -- 日時・進捗の走査とは全体ロックを共有し、別インスタンス
+    -- 同士でも重ならないようにする
+    if date_fix_running then
+        showInfo("日時・進捗の検出・修正を実行中です。"
+            .. "終わるまでお待ちください。", 3)
+        return false
+    end
+    date_fix_running = true
     self._running = true
     local cancelled = false
     local function request_cancel() cancelled = true end
@@ -4511,13 +4694,21 @@ function FixEpubDates:runCleanup(roots)
     local function finish(text)
         if finished then return end
         finished = true
+        schedule_fail_handler = nil
         self._running = false
-        if self._input_shield then
-            self._input_shield.on_cancel = nil
-        end
-        self:hideInputShield()
-        self:refreshFileBrowser()
-        if text then showInfo(text) end
+        date_fix_running = false
+        pcall(function()
+            if self._input_shield then
+                self._input_shield.on_cancel = nil
+            end
+            self:hideInputShield()
+            self:refreshFileBrowser()
+        end)
+        if text then pcall(showInfo, text) end
+    end
+    schedule_fail_handler = function()
+        finish("処理の再開予約に失敗したため中止しました。\n"
+            .. "もう一度実行してください。")
     end
     local function guard(fn)
         return function(...)
@@ -4847,13 +5038,13 @@ function FixEpubDates:tryAutoEpisodeRecount()
         return
     end
     if self._running or date_fix_running then
-        self:maybeAutoEpisodeRecount(30, true)
+        self:maybeAutoEpisodeRecount(60, true)
         return
     end
     -- 読書中は邪魔しない。ファイルブラウザへ戻った時
     -- (onPathChanged) か、30秒ごとの再確認で走らせる。
     if self.ui and self.ui.document and self.ui.document.file then
-        self:maybeAutoEpisodeRecount(30, true)
+        self:maybeAutoEpisodeRecount(60, true)
         return
     end
     local roots = self:dateFixRoots()
@@ -4881,7 +5072,7 @@ function FixEpubDates:maybeStartupDateCheck()
     local function check()
         if self._running or date_fix_running then
             -- 話数の数え直し等が走っている間は後回しにする
-            UIManager:scheduleIn(30, check)
+            UIManager:scheduleIn(60, check)
             return
         end
         local mode = self:dateCheckMode()
