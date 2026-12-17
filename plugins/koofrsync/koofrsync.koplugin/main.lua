@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.7
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.8
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -15,6 +15,19 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 進捗ポップアップを廃止し、「更新の状況」画面を作った。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
+
+v0.6.8 の変更 (バックアップと重なって落ちた可能性への対応。
+ローカルバックアップ自体は凍結中のため変更していない):
+  - 起動時自動更新は、ローカルバックアップの自動バックアップ
+    (起動20秒後・1日1回) が未実施ならそちらを優先し、完了を
+    確認してから20秒待って開始する。実施済みの日は従来どおり
+    起動20秒後に開始する。判定は設定の最終バックアップ日時・
+    自動試行日と、バックアップ作成中の一時ファイルの有無で行い、
+    判定できない場合は待つ側に倒す (最大30分で開始する)。
+  - 更新の途中でバックアップが始まった場合も、フォルダ/書籍の
+    区切りで一時ファイルを見て待機し、重い処理同士が重ならない
+    ようにする (最大15分)。手動実行は待たせないが、実行中の
+    区切りでの待機は同じく効く。
 
 v0.6.7 の変更 (フォルダ一覧の取得で落ちていそう、という実機報告への対応):
   - フォルダ一覧 (PROPFIND) の応答を、全部受け取ってから一度に
@@ -235,6 +248,9 @@ local shared = {
     icon_name = nil, -- ⟲アイコンの判定結果 (メニュー構築で再判定しない)
     checkpoint_loaded = false, -- 前回記録の読み込みは1起動1回
     last_status_refresh = 0,
+    backup_installed = nil, -- ローカルバックアップ有無の判定結果
+    backup_tmp_checked_at = 0,
+    backup_tmp_active = false,
 }
 
 local unpack = unpack or table.unpack
@@ -1396,7 +1412,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.7",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.8",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -1631,6 +1647,7 @@ function KoofrSync:_statusLines()
         failed = "失敗・中断",
         skipped_wifi = "Wi-FiがOFFのため取得しませんでした",
         crashed = "前回途中で終了しました (落ちた可能性)",
+        waiting_backup = "バックアップ完了待ち",
     }
     lines[#lines + 1] = "状態: "
         .. (phase_label[st.phase] or tostring(st.phase))
@@ -1915,6 +1932,127 @@ local function wifi_state()
     return nil
 end
 
+----------------------------------------------------------------------
+-- ローカルバックアップとの重なり回避
+--
+-- ローカルバックアップ (凍結中・変更しない) の自動バックアップは
+-- 起動20秒後・1日1回で、zip作成は同期処理のため、Koofr更新と
+-- 重なると画面停止・I/O競合・通信停滞の原因になり得る。
+-- Koofr側で譲る: 自動更新はバックアップ未実施なら完了後20秒
+-- 待って開始し、更新途中でも区切りで待機する。
+-- 判定材料 (相手の設定キーと一時ファイル。無ければ判定不能として
+-- 待つ側に倒す):
+--   localbackup_auto_daily       自動バックアップのオン/オフ
+--                                (未設定時は既定オン)
+--   localbackup_last_backup      最終バックアップ時刻 (epoch)
+--   localbackup_last_auto_attempt 自動試行日 (YYYY-MM-DD。
+--                                実行開始前に記録される)
+--   <保存先>/localbackup-*.zip.tmp 作成中の一時ファイル
+----------------------------------------------------------------------
+
+local function backup_plugin_installed()
+    if shared.backup_installed ~= nil then
+        return shared.backup_installed
+    end
+    local installed = false
+    local ok, DataStorage = pcall(require, "datastorage")
+    if ok and DataStorage and DataStorage.getDataDir then
+        local ok_dir, dir = pcall(DataStorage.getDataDir, DataStorage)
+        if ok_dir and type(dir) == "string" then
+            local attr = lfs.attributes(
+                dir .. "/plugins/localbackup.koplugin/main.lua")
+            installed = attr ~= nil
+        end
+    end
+    shared.backup_installed = installed
+    return installed
+end
+
+-- バックアップ作成中の一時ファイルがあるか。戻り値:
+-- true=作成中, false=無い, nil=判定できない。5秒間キャッシュ。
+local function backup_tmp_active()
+    local now = now_seconds()
+    if now - (shared.backup_tmp_checked_at or 0) < 5 then
+        return shared.backup_tmp_active
+    end
+    shared.backup_tmp_checked_at = now
+    local folder = nil
+    local ok_set, saved = pcall(function()
+        return G_reader_settings:readSetting("localbackup_folder")
+    end)
+    if ok_set and type(saved) == "string" and saved ~= "" then
+        folder = saved:gsub("/+$", "")
+    else
+        local ok, DataStorage = pcall(require, "datastorage")
+        if ok and DataStorage and DataStorage.getDataDir then
+            local ok_dir, dir = pcall(
+                DataStorage.getDataDir, DataStorage)
+            if ok_dir and type(dir) == "string" then
+                folder = dir .. "/backups"
+            end
+        end
+    end
+    if not folder or not lfs.dir then
+        shared.backup_tmp_active = nil
+        return nil
+    end
+    local active = false
+    local ok_dir = pcall(function()
+        for name in lfs.dir(folder) do
+            if type(name) == "string"
+                    and name:match("^localbackup%-.*%.zip%.tmp$")
+                    or (type(name) == "string"
+                        and name:match("^snapshot%-.*%.zip%.tmp$")) then
+                local attr = lfs.attributes(folder .. "/" .. name)
+                -- 30分以上前の残骸は作成中とみなさない
+                if not attr or not attr.modification
+                        or os.time() - attr.modification < 1800 then
+                    active = true
+                    break
+                end
+            end
+        end
+    end)
+    if not ok_dir then
+        -- フォルダが無い等。作成中ではないとみなす
+        shared.backup_tmp_active = false
+        return false
+    end
+    shared.backup_tmp_active = active
+    return active
+end
+
+-- 自動バックアップの状態。戻り値:
+-- "absent"   ローカルバックアップ未導入 (待たない)
+-- "disabled" 自動バックアップがオフ (待たない)
+-- "done"     今日実施済み (待たない)
+-- "pending"  今日未実施で、まだ始まっていない
+-- "attempted" 今日の試行記録あり (実行中か、失敗/見送りで終了)
+-- "unknown"  判定できない (待つ側に倒す)
+local function backup_auto_state()
+    if not backup_plugin_installed() then return "absent" end
+    local ok, enabled = pcall(function()
+        return G_reader_settings:readSetting("localbackup_auto_daily")
+    end)
+    if not ok then return "unknown" end
+    if enabled == false then return "disabled" end
+    local today = os.date("%Y-%m-%d")
+    local ok_last, last = pcall(function()
+        return G_reader_settings:readSetting("localbackup_last_backup")
+    end)
+    if ok_last and tonumber(last)
+            and os.date("%Y-%m-%d", tonumber(last)) == today then
+        return "done"
+    end
+    local ok_att, attempt = pcall(function()
+        return G_reader_settings:readSetting(
+            "localbackup_last_auto_attempt")
+    end)
+    if ok_att and attempt == today then return "attempted" end
+    if not ok_last and not ok_att then return "unknown" end
+    return "pending"
+end
+
 local function ffi_realpath(path)
     local ok, ffiUtil = pcall(require, "ffi/util")
     if ok and ffiUtil and type(ffiUtil.realpath) == "function" then
@@ -2079,6 +2217,28 @@ end
 -- どちらでも、後片付けと終了処理を必ず通す。
 function KoofrSync:_deferStep(state, fn)
     if state.finished then return end
+    -- バックアップ作成中はフォルダ/書籍の区切りで待機し、
+    -- 重い処理同士を重ねない。通信中の1件分はそのまま進む
+    -- (相手のzip作成は同期処理で、その間はこちらも止まるため、
+    -- 終わった後の再試行で続きから取得する)。最大15分で再開。
+    if backup_tmp_active() == true then
+        state.backup_wait_since = state.backup_wait_since
+            or now_seconds()
+        if now_seconds() - state.backup_wait_since < 900 then
+            state.detail = "バックアップと重ならないよう待機中"
+            state.last_activity = os.time()
+            self:_checkpoint(state, false)
+            self:_setStatus(state)
+            if not schedule(10, function()
+                    self:_deferStep(state, fn)
+                end) then
+                self:_abortSync(state,
+                    "処理の再予約に失敗しました (scheduleIn)")
+            end
+            return
+        end
+    end
+    state.backup_wait_since = nil
     local ok = schedule(POLL_DELAY, function()
         if state.finished then return end
         local ok_step, err = pcall(fn)
@@ -3244,17 +3404,82 @@ function KoofrSync:init()
     end
     -- 起動時自動更新は、ファイルマネージャと読書画面の両方で
     -- initされても1起動につき1回だけ予約する。
+    -- ローカルバックアップの自動バックアップ (起動20秒後) が
+    -- 未実施ならそちらを優先し、完了を確認してから20秒待って
+    -- 開始する。実施済み/オフ/未導入なら起動20秒後に開始する。
     if not shared.auto_scheduled
             and self:getSetting("auto_on_start", false)
             and self:isConfigured() then
-        if schedule(20, function()
-                local ok, err = pcall(
-                    self.sync, self, { quiet = true })
-                if not ok then
-                    logger.warn("KoofrSync: auto sync failed:",
-                        tostring(err))
+        local function start_sync()
+            local ok, err = pcall(
+                self.sync, self, { quiet = true })
+            if not ok then
+                logger.warn("KoofrSync: auto sync failed:",
+                    tostring(err))
+            end
+        end
+        local waited = false
+        local wait_since = nil
+        local idle_checks = 0
+        local function check_backup()
+            local state = backup_auto_state()
+            local tmp = backup_tmp_active()
+            if state == "done" or state == "disabled"
+                    or state == "absent" then
+                if tmp == true then
+                    -- 手動バックアップ作成中も重ねない
+                    state = "pending"
+                else
+                    if waited then
+                        -- バックアップ完了後20秒待って開始
+                        if not schedule(20, start_sync) then
+                            start_sync()
+                        end
+                    else
+                        start_sync()
+                    end
+                    return
                 end
-            end) then
+            end
+            -- pending / attempted / unknown: バックアップ優先で待つ
+            if not waited then
+                waited = true
+                wait_since = now_seconds()
+                if not shared.syncing then
+                    self:_setStatus({
+                        phase = "waiting_backup",
+                        detail = "バックアップを優先して待機中",
+                        checked = 0, downloaded = 0, skipped = 0,
+                        failed = 0, fail_reasons = {},
+                    })
+                end
+            end
+            if state == "attempted" and tmp ~= true then
+                -- 試行記録があり作成中でもない: 失敗/見送りで
+                -- 終わったとみなす前に、少し様子を見る
+                idle_checks = idle_checks + 1
+                if idle_checks >= 3 then
+                    if not schedule(20, start_sync) then
+                        start_sync()
+                    end
+                    return
+                end
+            else
+                idle_checks = 0
+            end
+            if wait_since
+                    and now_seconds() - wait_since > 1800 then
+                -- 判定できないまま30分待ったら開始する
+                logger.warn("KoofrSync: backup wait timed out,"
+                    .. " starting auto sync")
+                start_sync()
+                return
+            end
+            if not schedule(5, check_backup) then
+                start_sync()
+            end
+        end
+        if schedule(20, check_backup) then
             shared.auto_scheduled = true
         end
     end
@@ -3285,6 +3510,8 @@ KoofrSync._internals = {
     async_http_request = async_http_request,
     ensure_menu_order = ensure_menu_order,
     wifi_state = wifi_state,
+    backup_auto_state = backup_auto_state,
+    backup_tmp_active = backup_tmp_active,
     shared = shared,
     schedule = schedule,
     normalized_path = normalized_path,
