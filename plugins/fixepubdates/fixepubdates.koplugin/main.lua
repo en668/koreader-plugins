@@ -384,7 +384,191 @@ end
 local SLICE_SECONDS = 0.03
 local SLICE_SECONDS_QUIET = 0.012 -- 起動時等のバックグラウンド用
 local GAP_SECONDS = 0.03
+
 local GAP_SECONDS_QUIET = 0.09
+
+----------------------------------------------------------------------
+-- 処理チェックポイントと停滞ウォッチドッグ
+--
+-- 走査・話数数え直し・掃除が途中で止まっても、次に開いた時に
+-- 「どの段階で・何冊まで進んで・何のエラーで止まったか」が
+-- 分かるよう、小さな記録を settings/fixepubdates_checkpoint.txt
+-- へ原子的に残す (題名・パスは記録しない)。あわせて、再開
+-- タイマーが何らかの理由で発火しなかった場合に備え、予約した
+-- 次の区切りが25秒以上始まらなければウォッチドッグが予約し
+-- 直す (古いタイマーが後から発火しても世代番号で無効化する
+-- ため二重には走らない)。予約も実行も無いまま25秒止まった
+-- 場合は、無言で止まり続けず段階と件数を表示して終了する。
+----------------------------------------------------------------------
+
+local checkpoint_state = nil
+local checkpoint_written_at = 0
+
+local function checkpoint_path()
+    if not DataStorage
+            or type(DataStorage.getSettingsDir) ~= "function" then
+        return nil
+    end
+    local ok, dir = pcall(function()
+        return DataStorage:getSettingsDir()
+    end)
+    if not ok or type(dir) ~= "string" or dir == "" then
+        return nil
+    end
+    return dir:gsub("/+$", "") .. "/fixepubdates_checkpoint.txt"
+end
+
+local function checkpoint_sanitize(value)
+    local text = tostring(value or "")
+    text = text:gsub("[\r\n]+", " ")
+    if #text > 300 then text = text:sub(1, 300) .. "…" end
+    return text
+end
+
+local function write_checkpoint(force)
+    if not checkpoint_state then return false end
+    local now = now_seconds()
+    if not force and now - checkpoint_written_at < 5 then
+        return false
+    end
+    local path = checkpoint_path()
+    if not path or not io or not io.open then return false end
+    checkpoint_state.updated = os.time()
+    local lines = {}
+    for _, key in ipairs({ "state", "stage", "scanned", "total",
+            "index", "entries", "recovered", "started",
+            "updated", "error" }) do
+        local value = checkpoint_state[key]
+        if value ~= nil then
+            lines[#lines + 1] = key .. "="
+                .. checkpoint_sanitize(value)
+        end
+    end
+    local tmp = path .. ".tmp"
+    local ok = pcall(function()
+        local file = assert(io.open(tmp, "w"))
+        file:write(table.concat(lines, "\n"), "\n")
+        file:close()
+        assert(os.rename(tmp, path))
+    end)
+    if ok then
+        checkpoint_written_at = now
+    else
+        pcall(os.remove, tmp)
+    end
+    return ok
+end
+
+local function set_checkpoint(fields, force)
+    if not checkpoint_state then
+        checkpoint_state = { started = os.time() }
+    end
+    for key, value in pairs(fields or {}) do
+        checkpoint_state[key] = value
+    end
+    return write_checkpoint(force)
+end
+
+local function read_checkpoint()
+    local path = checkpoint_path()
+    if not path or not io or not io.open then return nil end
+    local ok, result = pcall(function()
+        local file = io.open(path, "r")
+        if not file then return nil end
+        local out = {}
+        for line in file:lines() do
+            local key, value = line:match("^([%w_]+)=(.*)$")
+            if key then out[key] = value end
+        end
+        file:close()
+        return out
+    end)
+    if ok and type(result) == "table" and result.stage then
+        return result
+    end
+    return nil
+end
+
+-- 区切り実行の予約と停滞復旧をまとめたスケジューラ。
+-- get_state() は finished, stage を返す。on_stall(stage) は
+-- 予約も実行も無い停滞を検出した時に呼ばれる (終了処理用)。
+local function make_step_scheduler(get_state, on_stall)
+    local scheduler = {
+        generation = 0,
+        pending = nil, -- { fn, generation, since, stage }
+        last_step_at = now_seconds(),
+        waiting = false, -- 確認画面待ち等、意図的に止まる間
+        recovered = 0,
+        watchdog_started = false,
+    }
+    function scheduler:schedule(fn, delay, stage)
+        self.generation = self.generation + 1
+        local generation = self.generation
+        self.pending = {
+            fn = fn, generation = generation,
+            since = now_seconds(), stage = stage,
+        }
+        return schedule_next(function()
+            if generation ~= self.generation then return end
+            self.pending = nil
+            self.last_step_at = now_seconds()
+            fn()
+        end, delay)
+    end
+    function scheduler:touch(stage, fields)
+        self.last_step_at = now_seconds()
+        local update = { state = "running", stage = stage,
+            recovered = self.recovered }
+        for key, value in pairs(fields or {}) do
+            update[key] = value
+        end
+        set_checkpoint(update)
+    end
+    function scheduler:start_watchdog()
+        if self.watchdog_started then return end
+        self.watchdog_started = true
+        local function watchdog()
+            local finished, stage = get_state()
+            if finished then return end
+            local now = now_seconds()
+            if not self.waiting then
+                if self.pending
+                        and now - self.pending.since > 25 then
+                    -- 再開タイマーが発火しなかった形として
+                    -- 予約し直す。世代を進めるので、古い
+                    -- タイマーが後から来ても二重に走らない。
+                    self.recovered = self.recovered + 1
+                    logger.warn("FixEpubDates: step timer stalled,"
+                        .. " rescheduling",
+                        self.pending.stage or stage)
+                    set_checkpoint({
+                        state = "running",
+                        stage = (self.pending.stage or stage
+                            or "処理中") .. "（再開を復旧）",
+                        recovered = self.recovered,
+                    }, true)
+                    self:schedule(self.pending.fn, 0.05,
+                        self.pending.stage)
+                elseif not self.pending
+                        and now - self.last_step_at > 25 then
+                    logger.warn("FixEpubDates: no step scheduled,"
+                        .. " giving up", stage)
+                    set_checkpoint({
+                        state = "stalled", stage = stage,
+                        recovered = self.recovered,
+                        error = "次の処理が予約されないまま"
+                            .. "25秒以上止まりました",
+                    }, true)
+                    if on_stall then on_stall(stage) end
+                    return
+                end
+            end
+            UIManager:scheduleIn(10, watchdog)
+        end
+        UIManager:scheduleIn(10, watchdog)
+    end
+    return scheduler
+end
 
 local function is_file(path)
     return path and lfs.attributes(path, "mode") == "file"
@@ -488,7 +672,11 @@ local function try_acquire_serial_lock()
     local path = serial_lock_path()
     if not path then return true end
     local mtime = lfs.attributes(path, "modification")
+    -- 未来日時のロックは、保持中なら heartbeat で現在時刻へ
+    -- 戻るはずなので、5分以上未来のものは残骸として奪う
+    -- (日時異常の端末で待ち続ける形を防ぐ)。
     if type(mtime) == "number"
+            and mtime - os.time() <= 300
             and os.time() - mtime < SERIAL_LOCK_STALE then
         local owner = serial_lock_owner(path)
         if owner ~= SERIAL_LOCK_OWNER then
@@ -570,7 +758,8 @@ local function backup_tmp_active()
                 local mtime = lfs.attributes(
                     folder .. "/" .. name, "modification")
                 if type(mtime) ~= "number"
-                        or os.time() - mtime < 1800 then
+                        or (mtime - os.time() <= 300
+                            and os.time() - mtime < 1800) then
                     active = true
                     break
                 end
@@ -587,11 +776,21 @@ end
 local function acquire_serial_slot(deadline, on_ready, on_giveup)
     local function attempt()
         if os.time() > deadline then
+            set_checkpoint({ state = "gave_up",
+                stage = "順番待ち（上限を超えたため見送り）" }, true)
             if on_giveup then on_giveup() end
             return
         end
         if backup_tmp_active()
                 or not try_acquire_serial_lock() then
+            local path = serial_lock_path()
+            local owner = path and serial_lock_owner(path) or nil
+            set_checkpoint({ state = "waiting",
+                stage = "順番待ち（"
+                    .. (backup_tmp_active()
+                        and "バックアップ作成中"
+                        or ("保持中: " .. tostring(owner or "不明")))
+                    .. "）" })
             UIManager:scheduleIn(10, attempt)
             return
         end
@@ -720,6 +919,8 @@ function ProgressReporter:new(title, total, unit)
         done = 0, dialog = nil, last_shown = 0,
         cancelable = false, on_render = nil,
     }, ProgressReporter)
+    self.detail = nil
+    self.started_at = now_seconds()
     self:render(true)
     return self
 end
@@ -737,6 +938,11 @@ function ProgressReporter:text()
     else
         lines[#lines + 1] = string.format("%d %s 処理済み", self.done, self.unit)
     end
+    if self.detail then
+        lines[#lines + 1] = self.detail
+    end
+    lines[#lines + 1] = string.format("経過 %d 秒",
+        math.max(0, math.floor(now_seconds() - self.started_at)))
     if self.cancelable then
         lines[#lines + 1] = "画面をタップすると中止できます"
     end
@@ -792,9 +998,15 @@ function ProgressReporter:render(force)
 end
 
 -- done 件まで終わったことだけを伝える (題名は表示しない)
-function ProgressReporter:update(done)
-    if done == self.done then return end
+function ProgressReporter:update(done, detail)
+    local elapsed = math.floor(now_seconds() - self.started_at)
+    if done == self.done and detail == self.detail
+            and elapsed == self._elapsed_shown then
+        return
+    end
     self.done = done
+    self.detail = detail
+    self._elapsed_shown = elapsed
     self:render(false)
 end
 
@@ -3704,6 +3916,30 @@ function FixEpubDates:showEpisodeDisplayDiagnostics()
         string.format("差し替え試行: %d 回／成功: %d 回",
             display_diag.attempts, display_diag.replaced),
     }
+    local checkpoint = read_checkpoint()
+    if checkpoint then
+        table.insert(lines, string.format(
+            "最後の処理: %s（状態: %s）",
+            checkpoint.stage or "-", checkpoint.state or "-"))
+        table.insert(lines, string.format(
+            "　調べた冊数: %s／対象: %s／位置: %s／復旧: %s 回",
+            checkpoint.scanned or "-", checkpoint.total or "-",
+            checkpoint.index or "-", checkpoint.recovered or "0"))
+        if checkpoint.updated then
+            table.insert(lines, "　記録時刻: "
+                .. os.date("%Y-%m-%d %H:%M:%S",
+                    tonumber(checkpoint.updated) or 0))
+        end
+        if checkpoint.error and checkpoint.error ~= "" then
+            table.insert(lines, "　エラー: " .. checkpoint.error)
+        end
+        if checkpoint.state == "running"
+                or checkpoint.state == "waiting" then
+            table.insert(lines,
+                "　※ 実行中のはずなのに進まない場合は、"
+                .. "この段階と冊数を教えてください。")
+        end
+    end
     load_episode_cache()
     if episode_cache_stale then
         table.insert(lines, string.format(
@@ -4009,9 +4245,22 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     end
     local finished = false
     local record_save_failed = false
-    local function finish(text)
+    local current_stage = "走査開始"
+    local finish
+    local scheduler = make_step_scheduler(function()
+        return finished, current_stage
+    end, function(stage)
+        finish("処理が途中で止まったため終了しました。\n"
+            .. "段階: " .. tostring(stage) .. "\n"
+            .. "もう一度実行してください。\n"
+            .. "詳しくは「話数表示の診断」を見てください。")
+    end)
+    finish = function(text, state)
         if finished then return end
         finished = true
+        set_checkpoint({ state = state or "finished",
+            stage = current_stage,
+            recovered = scheduler.recovered }, true)
         schedule_fail_handler = nil
         -- 中止・エラー経路でも、走査中に記録した正常な日時は保存する。
         -- 保存や表示で例外が出てもロック解除は必ず行う。
@@ -4048,20 +4297,31 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         if text then pcall(showInfo, text) end
     end
     schedule_fail_handler = function()
+        set_checkpoint({ state = "error", stage = current_stage,
+            error = "処理の再開予約に失敗しました" }, true)
         finish("処理の再開予約に失敗したため中止しました。\n"
-            .. "もう一度実行してください。")
+            .. "段階: " .. current_stage .. "\n"
+            .. "もう一度実行してください。", "error")
     end
     local function guard(fn)
         return function(...)
             local ok, err = pcall(fn, ...)
             if not ok then
                 logger.warn("FixEpubDates: date fix error", err)
+                set_checkpoint({ state = "error",
+                    stage = current_stage,
+                    error = tostring(err) }, true)
                 finish("日時・進捗の検出・修正中にエラーが発生しました。\n"
+                    .. "段階: " .. current_stage .. "\n"
                     .. "もう一度実行してください。\n"
-                    .. tostring(err))
+                    .. tostring(err), "error")
             end
         end
     end
+    checkpoint_state = { started = os.time() }
+    set_checkpoint({ state = "running", stage = current_stage,
+        scanned = 0, recovered = 0 }, true)
+    scheduler:start_watchdog()
 
     local now = os.time()
     local scanned, abnormal, truncated = 0, {}, false
@@ -4225,6 +4485,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local fixed_recorded, fixed_now, failed = 0, 0, 0
         local progress_fixed, progress_fix_failed = 0, {}
         local function step()
+            current_stage = "修正中"
+            scheduler:touch(current_stage, { scanned = scanned,
+                total = total_fix, index = index })
             serial_lock_heartbeat()
             local slice_start = now_seconds()
             local did = 0
@@ -4263,7 +4526,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             progress:update(index - 1)
             if index <= #abnormal and not cancelled then
-                schedule_next(guard(step))
+                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
                 return
             end
             -- 続けて進捗の書き換え (同じポップアップのまま)
@@ -4287,7 +4550,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             progress:update(#abnormal + pindex - 1)
             if pindex <= #progress_candidates and not cancelled then
-                schedule_next(guard(step))
+                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
                 return
             end
             progress:close()
@@ -4344,6 +4607,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     end
 
     local function afterScan()
+        current_stage = "集計中"
+        scheduler:touch(current_stage, { scanned = scanned })
         recorded_candidates, now_candidates =
             self:resolveRecordedDates(abnormal, now)
         local protected_keys = {}
@@ -4420,7 +4685,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         if opts.auto_fix and fixable > 0 then
             self:showInputShield(request_cancel)
-            schedule_next(guard(fixPhase))
+            scheduler:schedule(guard(fixPhase), GAP_SECONDS, "修正")
             return
         end
         if not fix_mode then
@@ -4451,6 +4716,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         -- 確認待ちの間は共通ロックを解放し、他を待たせない。
         release_serial_lock()
         self:hideInputShield()
+        current_stage = "修正の確認待ち"
+        scheduler.waiting = true
+        scheduler:touch(current_stage, { scanned = scanned })
         UIManager:show(ConfirmBox:new{
             dismissable = false,
             text = (opts.startup
@@ -4469,6 +4737,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 {
                     text = "検出のみで終了",
                     callback = function()
+                        scheduler.waiting = false
                         finish(table.concat(lines, "\n")
                             .. "\n\n検出のみのため、修正はしていません。"
                             .. (do_dates
@@ -4478,12 +4747,14 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 },
             } },
             ok_callback = guard(function()
+                scheduler.waiting = false
                 try_acquire_serial_lock()
                 self:showInputShield(request_cancel)
-                schedule_next(guard(fixPhase))
+                scheduler:schedule(guard(fixPhase), GAP_SECONDS, "修正")
             end),
             cancel_callback = function()
-                finish("中止しました。修正はしていません。")
+                scheduler.waiting = false
+                finish("中止しました。修正はしていません。", "cancelled")
             end,
         })
     end
@@ -4502,6 +4773,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         self:raiseInputShield()
     end
     local function scanStep()
+        current_stage = "走査中"
+        scheduler:touch(current_stage, { scanned = scanned,
+            entries = #stack })
         serial_lock_heartbeat()
         -- 時間スライスで区切り、UIへ定期的に制御を戻す。
         -- 重い1冊 (ハッシュ計算・EPUB再計算) は1スライスに
@@ -4645,9 +4919,12 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 end
             end
         end
-        if progress then progress:update(scanned) end
+        if progress then
+            progress:update(scanned, string.format(
+                "確認中のフォルダ: %d 件", #stack))
+        end
         if #stack > 0 and not cancelled then
-            schedule_next(guard(scanStep), gap)
+            scheduler:schedule(guard(scanStep), gap, "走査中")
             return
         end
         if progress then progress:close() end
@@ -4689,6 +4966,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             self:raiseInputShield()
         end
         local function episodeStep()
+            current_stage = "話数を数えています"
+            scheduler:touch(current_stage, { scanned = scanned,
+                total = #episode_pending, index = ep_index })
             serial_lock_heartbeat()
             local slice = opts.quiet_scan and SLICE_SECONDS_QUIET
                 or SLICE_SECONDS
@@ -4724,7 +5004,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 ep_progress:update(ep_index - 1)
             end
             if ep_index <= #episode_pending and not cancelled then
-                schedule_next(guard(episodeStep), gap)
+                scheduler:schedule(guard(episodeStep), gap, "話数を数えています")
                 return
             end
             if ep_progress then ep_progress:close() end
@@ -4750,10 +5030,12 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 return
             end
             -- 集計・記録保存で画面が固まらないよう1回UIへ戻す
-            schedule_next(guard(afterScan), gap)
+            scheduler:schedule(guard(afterScan), gap, "集計中")
         end
-        schedule_next(guard(episodeStep), gap)
+        scheduler:schedule(guard(episodeStep), gap, "話数を数えています")
     end
+    current_stage = "走査中"
+    scheduler:touch(current_stage, { scanned = 0 })
     local ok_dispatch, dispatch_err = pcall(guard(scanStep))
     if not ok_dispatch then
         logger.warn("FixEpubDates: date fix dispatch error", dispatch_err)
@@ -5001,6 +5283,9 @@ local function cleanup_classify(files, dirs, now, hash_fn, current_file)
 end
 
 -- スタブ検証用に判定だけ公開する (通常の動作には影響しない)
+FixEpubDates._make_step_scheduler = make_step_scheduler
+FixEpubDates._read_checkpoint = read_checkpoint
+FixEpubDates._set_checkpoint = set_checkpoint
 FixEpubDates._cleanup_classify = cleanup_classify
 FixEpubDates._cleanup_conflict_base = cleanup_conflict_base
 FixEpubDates._cleanup_duplicate_base = cleanup_duplicate_base
@@ -5061,9 +5346,21 @@ function FixEpubDates:runCleanup(roots)
     local function request_cancel() cancelled = true end
     self:showInputShield(request_cancel)
     local finished = false
-    local function finish(text)
+    local current_stage = "掃除の走査中"
+    local finish
+    local scheduler = make_step_scheduler(function()
+        return finished, current_stage
+    end, function(stage)
+        finish("掃除が途中で止まったため終了しました。\n"
+            .. "段階: " .. tostring(stage) .. "\n"
+            .. "もう一度実行してください。")
+    end)
+    finish = function(text, state)
         if finished then return end
         finished = true
+        set_checkpoint({ state = state or "finished",
+            stage = current_stage,
+            recovered = scheduler.recovered }, true)
         schedule_fail_handler = nil
         release_serial_lock()
         self._running = false
@@ -5078,17 +5375,24 @@ function FixEpubDates:runCleanup(roots)
         if text then pcall(showInfo, text) end
     end
     schedule_fail_handler = function()
+        set_checkpoint({ state = "error", stage = current_stage,
+            error = "処理の再開予約に失敗しました" }, true)
         finish("処理の再開予約に失敗したため中止しました。\n"
-            .. "もう一度実行してください。")
+            .. "段階: " .. current_stage .. "\n"
+            .. "もう一度実行してください。", "error")
     end
     local function guard(fn)
         return function(...)
             local ok, err = pcall(fn, ...)
             if not ok then
                 logger.warn("FixEpubDates: cleanup error", err)
+                set_checkpoint({ state = "error",
+                    stage = current_stage,
+                    error = tostring(err) }, true)
                 finish("掃除中にエラーが発生しました。\n"
+                    .. "段階: " .. current_stage .. "\n"
                     .. "もう一度実行してください。\n"
-                    .. tostring(err))
+                    .. tostring(err), "error")
             end
         end
     end
@@ -5151,6 +5455,9 @@ function FixEpubDates:runCleanup(roots)
         local index, deleted, failed, skipped = 1, 0, 0, 0
         local first_error
         local function step()
+            current_stage = "掃除の削除中"
+            scheduler:touch(current_stage,
+                { total = #candidates, index = index })
             serial_lock_heartbeat()
             local slice_start = now_seconds()
             local did = 0
@@ -5192,7 +5499,7 @@ function FixEpubDates:runCleanup(roots)
             end
             del_progress:update(index - 1)
             if index <= #candidates and not cancelled then
-                schedule_next(guard(step))
+                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
                 return
             end
             del_progress:close()
@@ -5226,6 +5533,8 @@ function FixEpubDates:runCleanup(roots)
     end
 
     local function afterScan()
+        current_stage = "掃除の集計中"
+        scheduler:touch(current_stage, { entries = entries_seen })
         local current_file = self.ui.document
             and self.ui.document.file
         local function hash_fn(path)
@@ -5246,6 +5555,9 @@ function FixEpubDates:runCleanup(roots)
         -- 確認待ちの間は共通ロックを解放する
         release_serial_lock()
         self:hideInputShield()
+        current_stage = "掃除の確認待ち"
+        scheduler.waiting = true
+        scheduler:touch(current_stage, { entries = entries_seen })
         local lines = {
             string.format("消すもの: %d 件", #candidates),
             "",
@@ -5265,17 +5577,21 @@ function FixEpubDates:runCleanup(roots)
             cancel_text = "中止",
             ok_callback = guard(function()
                 try_acquire_serial_lock()
-                schedule_next(guard(function()
+                scheduler.waiting = false
+                scheduler:schedule(guard(function()
                     deletePhase(candidates, ambiguous)
-                end))
+                end), GAP_SECONDS, "掃除の削除中")
             end),
             cancel_callback = function()
-                finish("中止しました。消していません。")
+                scheduler.waiting = false
+                finish("中止しました。消していません。", "cancelled")
             end,
         })
     end
 
     local function scanStep()
+        current_stage = "掃除の走査中"
+        scheduler:touch(current_stage, { entries = entries_seen })
         serial_lock_heartbeat()
         local slice_start = now_seconds()
         local done = 0
@@ -5343,7 +5659,7 @@ function FixEpubDates:runCleanup(roots)
         end
         progress:update(entries_seen)
         if #stack > 0 and not cancelled then
-            schedule_next(guard(scanStep))
+            scheduler:schedule(guard(scanStep), GAP_SECONDS, "掃除の走査中")
             return
         end
         progress:close()
@@ -5351,8 +5667,12 @@ function FixEpubDates:runCleanup(roots)
             finish("中止しました。消していません。")
             return
         end
-        schedule_next(guard(afterScan))
+        scheduler:schedule(guard(afterScan), GAP_SECONDS, "掃除の集計中")
     end
+    checkpoint_state = { started = os.time() }
+    set_checkpoint({ state = "running", stage = current_stage,
+        entries = 0, recovered = 0 }, true)
+    scheduler:start_watchdog()
     local ok_dispatch, dispatch_err = pcall(guard(scanStep))
     if not ok_dispatch then
         logger.warn("FixEpubDates: cleanup dispatch error",
