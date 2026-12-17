@@ -1,0 +1,1 @@
+初版。KoofrのWebDAV経由で指定フォルダ内のEPUBの更新分だけをダウンロードする。Koofrに連携したGoogle DriveのフォルダがWebDAVに見える場合はそのフォルダも対象にできる。実機未確認
