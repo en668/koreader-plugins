@@ -35,7 +35,9 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 数えてキャッシュし、表示時はキャッシュと保存済み読書位置だけを読むため
 表示のたびにEPUBは開かない。キャッシュが無い本・未読本は
 従来表示または%表示にフォールバックする。表示の差し替えに
-失敗しても本体表示のままになる。
+失敗しても本体表示のままになる。数え方を変えて古いキャッシュを
+捨てた場合は、起動後に自動で数え直しの走査を走らせる
+（読書中は延期し、画面タップで中止できる）。
 
 あわせて、本のフォルダに残る余計なキャッシュ・残骸・同期
 コンフリクトを、確認してから消す掃除もできる。書籍設定本体
@@ -106,6 +108,8 @@ function FixEpubDates:init()
     UIManager:scheduleIn(3, function()
         self:installProgressDisplayPatch()
     end)
+    -- 古い話数キャッシュがあれば、少し待ってから自動で数え直す
+    self:maybeAutoEpisodeRecount(6, true)
     self:maybeStartupDateCheck()
 end
 
@@ -121,6 +125,9 @@ end
 -- PathChanged 等でもパッチ適用を試みる (冪等なので何度でもよい)。
 function FixEpubDates:onPathChanged()
     self:installProgressDisplayPatch()
+    -- 読書を終えてファイルブラウザへ戻った時等に、延期していた
+    -- 話数の数え直しを走らせる (古いキャッシュがある時だけ)
+    self:maybeAutoEpisodeRecount(2)
 end
 
 function FixEpubDates:onBookMetadataChanged()
@@ -1488,6 +1495,9 @@ end
 ----------------------------------------------------------------------
 
 local EPISODE_CACHE_FILE = "fixepubdates_episodes.lua"
+-- 話数の数え方を変えたらこの版を上げる。古い版の記録は捨て、
+-- 起動後に自動で数え直しの走査を走らせる (手動走査は不要)。
+local EPISODE_CACHE_VERSION = 4
 local EPISODE_CACHE_MAX = 60000
 local episode_cache = nil -- canonical path -> record
 local episode_cache_settings = nil
@@ -1495,8 +1505,35 @@ local episode_cache_dirty = false
 local episode_cache_load_failed = false
 local episode_cache_file_mtime = nil
 local episode_cache_by_basename = nil -- basename -> {record,...}
+-- 古い版のキャッシュを検出したら {version=旧版, count=冊数} が入る
+local episode_cache_stale = nil
+local episode_recount_scheduled = false
+-- ユーザーが数え直しを中止したら、その起動中は自動で再開しない
+-- (次回起動時にまた自動で数え直す)
+local episode_recount_cancelled = false
+-- ファイルブラウザ側と読書画面側の別インスタンスで走査が
+-- 重ならないようにする全体ロック
+local date_fix_running = false
 -- 走査ごとの集計 (結果表示用)
 local episode_stats = nil
+
+-- 数え直しが必要な状態を端末に残す。中止や途中終了で一部しか
+-- 数え直せなくても、次回起動時に続きを自動で走らせるため。
+local function episode_recount_pending()
+    local ok, value = pcall(function()
+        return G_reader_settings:readSetting(
+            "fixepubdates_episode_recount_pending")
+    end)
+    return ok and value == EPISODE_CACHE_VERSION
+end
+
+local function set_episode_recount_pending(on)
+    pcall(function()
+        G_reader_settings:saveSetting(
+            "fixepubdates_episode_recount_pending",
+            on and EPISODE_CACHE_VERSION or 0)
+    end)
+end
 
 local function episode_cache_path()
     if not DataStorage or type(DataStorage.getSettingsDir) ~= "function" then
@@ -1549,14 +1586,22 @@ local function load_episode_cache(force)
         end
         return records
     end
-    -- v3以前は話数の数え方が古く実話数とずれるため捨てる
-    -- (章が無い本で少なく数えた記録も含む)
-    -- (v1.5.0のラベル基準・v1.5.1の部分一致除外で数えた記録が
-    -- 残っていると、走査しても再集計されず古い総話数のままになる)。
-    -- 次の走査で作り直す。
-    if not ok_ver or cache_version ~= 4 then
+    -- 現在の版と違う記録は話数の数え方が古く実話数とずれるため
+    -- 捨てる (章が無い本で少なく数えた記録も含む)。
+    -- 捨てた分は起動後に自動で数え直す走査を走らせて作り直す。
+    if not ok_ver or cache_version ~= EPISODE_CACHE_VERSION then
+        local count = 0
+        for _ in pairs(raw) do count = count + 1 end
+        if count > 0 then
+            episode_cache_stale = {
+                version = ok_ver and cache_version or nil,
+                count = count,
+            }
+            set_episode_recount_pending(true)
+        end
         return records
     end
+    episode_cache_stale = nil
     for key, rec in pairs(raw) do
         if type(key) == "string" and key ~= ""
                 and type(rec) == "table"
@@ -1621,7 +1666,8 @@ local function save_episode_cache()
         end
     end
     local ok, err = pcall(function()
-        episode_cache_settings:saveSetting("version", 4)
+        episode_cache_settings:saveSetting(
+            "version", EPISODE_CACHE_VERSION)
         episode_cache_settings:saveSetting("records", episode_cache or {})
         episode_cache_settings:saveSetting("updated_at", os.time())
         episode_cache_settings:flush()
@@ -3230,6 +3276,15 @@ function FixEpubDates:showEpisodeDisplayDiagnostics()
         string.format("差し替え試行: %d 回／成功: %d 回",
             display_diag.attempts, display_diag.replaced),
     }
+    load_episode_cache()
+    if episode_cache_stale then
+        table.insert(lines, string.format(
+            "古い話数キャッシュ: %d 冊分（自動で数え直します）",
+            episode_cache_stale.count or 0))
+    elseif episode_recount_pending() then
+        table.insert(lines,
+            "話数の数え直し: 未完了（自動で数え直します）")
+    end
     if display_diag.last_name then
         table.insert(lines, "最後に調べた本: "
             .. tostring(display_diag.last_name))
@@ -3466,6 +3521,14 @@ end
 
 function FixEpubDates:runDateFix(fix_mode, roots, opts)
     opts = opts or {}
+    if date_fix_running then
+        if not opts.quiet_scan and not opts.episode_recount then
+            showInfo("日時・進捗の検出・修正を実行中です。"
+                .. "終わるまでお待ちください。", 3)
+        end
+        return false
+    end
+    date_fix_running = true
     local do_dates = opts.do_dates ~= false
     local do_progress = opts.do_progress ~= false
     self._hash_cache = {}
@@ -3495,6 +3558,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             record_save_failed = true
         end
         self._running = false
+        date_fix_running = false
         if not opts.quiet_scan then
             -- 走査で増えた話数キャッシュを既存の一覧へ反映する
             self:installProgressDisplayPatch()
@@ -3815,6 +3879,40 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         local lines = summary_lines()
         local fixable = #abnormal + #progress_candidates
+        -- 話数の数え直しまで走査が終わったので、古いキャッシュの
+        -- 数え直しは済んだものとして記録を消す (打ち切り時は残し、
+        -- 次回起動時にまた自動で走らせる)。
+        if not truncated then
+            episode_cache_stale = nil
+            set_episode_recount_pending(false)
+        end
+        if opts.episode_recount then
+            local updated = episode_stats
+                and episode_stats.cached or 0
+            local failed = episode_stats
+                and episode_stats.failed or 0
+            local done_lines = {
+                "話数の数え直しが終わりました。",
+                string.format(
+                    "EPUB %d 冊を調べ、話数表示の情報を %d 冊更新しました"
+                    .. "（目次基準 %d／spine基準 %d）。",
+                    scanned, updated,
+                    episode_stats and episode_stats.toc or 0,
+                    episode_stats and episode_stats.spine or 0),
+            }
+            if failed > 0 then
+                table.insert(done_lines, string.format(
+                    "話数を数えられなかった本: %d 冊"
+                    .. "（%表示のままになります）", failed))
+            end
+            if truncated then
+                table.insert(done_lines,
+                    "※ 件数が多いため途中で打ち切りました。"
+                    .. "残りは次回起動時にまた自動で数え直します。")
+            end
+            finish(table.concat(done_lines, "\n"))
+            return
+        end
         if opts.startup and fixable == 0 then
             finish(nil) -- 起動時チェックで異常なしなら何も出さない
             return
@@ -3889,7 +3987,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     local progress
     if not opts.quiet_scan then
         progress = ProgressReporter:new(
-            do_dates and do_progress
+            opts.episode_recount
+                and "話数の数え方を更新したため、自動で数え直しています…"
+                or do_dates and do_progress
                 and "EPUBの日時と進捗を調べています…"
                 or do_progress and "EPUBの進捗を調べています…"
                 or "EPUBの日時を調べています…", nil, "冊")
@@ -4015,6 +4115,14 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         if progress then progress:close() end
         if cancelled then
+            if opts.episode_recount then
+                -- 中止した起動中は自動で再開しない。数え直しが
+                -- 必要な状態は残し、次回起動時にまた走らせる。
+                episode_recount_cancelled = true
+                finish("話数の数え直しを中止しました。\n"
+                    .. "次回起動時にまた自動で数え直します。")
+                return
+            end
             local lines = summary_lines()
             table.insert(lines, "")
             table.insert(lines,
@@ -4032,7 +4140,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local ep_progress
         if not opts.quiet_scan and #episode_pending > 0 then
             ep_progress = ProgressReporter:new(
-                "話数表示の情報を集めています…",
+                opts.episode_recount
+                    and "話数の数え方を更新したため、自動で数え直しています…"
+                    or "話数表示の情報を集めています…",
                 #episode_pending, "冊")
             ep_progress.cancelable = true
             ep_progress.on_render = function()
@@ -4079,6 +4189,16 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 record_save_failed = true
             end
             if cancelled then
+                if opts.episode_recount then
+                    episode_recount_cancelled = true
+                    local done = episode_stats
+                        and episode_stats.cached or 0
+                    finish("話数の数え直しを中止しました。\n"
+                        .. string.format(
+                            "ここまで %d 冊分は更新しました。\n", done)
+                        .. "残りは次回起動時にまた自動で数え直します。")
+                    return
+                end
                 local lines = summary_lines()
                 table.insert(lines, "")
                 table.insert(lines,
@@ -4696,6 +4816,61 @@ function FixEpubDates:setDateCheckMode(mode)
     showInfo("起動時チェックを「" .. label .. "」にしました。", 3)
 end
 
+-- 古い話数キャッシュを検出したら、知らせて選ばせるのではなく
+-- 自動で数え直しの走査を走らせる。起動直後は画面が安定して
+-- いないため少し待ち、読書中や他の走査中は延期する。走査は
+-- 時間スライス分割で進捗を表示し、画面タップで中止できる。
+-- 中止した場合はその起動中は再開せず、次回起動時にまた走らせる。
+function FixEpubDates:maybeAutoEpisodeRecount(delay, force_schedule)
+    if episode_recount_scheduled or episode_recount_cancelled then
+        return
+    end
+    if not force_schedule then
+        load_episode_cache()
+        if not episode_cache_stale
+                and not episode_recount_pending() then
+            return
+        end
+    end
+    episode_recount_scheduled = true
+    UIManager:scheduleIn(delay or 6, function()
+        episode_recount_scheduled = false
+        self:tryAutoEpisodeRecount()
+    end)
+end
+
+function FixEpubDates:tryAutoEpisodeRecount()
+    if episode_recount_cancelled then return end
+    load_episode_cache()
+    if not episode_cache_stale
+            and not episode_recount_pending() then
+        return
+    end
+    if self._running or date_fix_running then
+        self:maybeAutoEpisodeRecount(30, true)
+        return
+    end
+    -- 読書中は邪魔しない。ファイルブラウザへ戻った時
+    -- (onPathChanged) か、30秒ごとの再確認で走らせる。
+    if self.ui and self.ui.document and self.ui.document.file then
+        self:maybeAutoEpisodeRecount(30, true)
+        return
+    end
+    local roots = self:dateFixRoots()
+    if #roots == 0 then
+        -- 走査先が決まっていない場合は走らせられない。
+        -- 数え直しが必要な状態は残し、手動走査でも直せる。
+        logger.warn("FixEpubDates: episode recount skipped,"
+            .. " no scan roots")
+        return
+    end
+    self:runDateFix(false, roots, {
+        episode_recount = true,
+        do_dates = false,
+        do_progress = false,
+    })
+end
+
 local startup_date_check_done = false
 function FixEpubDates:maybeStartupDateCheck()
     if startup_date_check_done then return end
@@ -4703,8 +4878,12 @@ function FixEpubDates:maybeStartupDateCheck()
     if self:dateCheckMode() == "off" then return end
     -- 起動直後は画面が安定していないため少し待つ。読書画面と
     -- ファイルブラウザの両方で init されても1回だけ実行する。
-    UIManager:scheduleIn(15, function()
-        if self._running then return end
+    local function check()
+        if self._running or date_fix_running then
+            -- 話数の数え直し等が走っている間は後回しにする
+            UIManager:scheduleIn(30, check)
+            return
+        end
         local mode = self:dateCheckMode()
         if mode == "off" then return end
         local roots = self:dateFixRoots()
@@ -4721,7 +4900,8 @@ function FixEpubDates:maybeStartupDateCheck()
             -- 限る。自動修正モードでは日時とあわせて進捗も直す。
             progress_light = true,
         })
-    end)
+    end
+    UIManager:scheduleIn(15, check)
 end
 
 
