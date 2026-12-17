@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.1
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.2
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -15,6 +15,14 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 進捗ポップアップを廃止し、「更新の状況」画面を作った。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
+
+v0.6.2 の変更:
+  - 書籍を更新すると「最後に読んだ日付」が更新日に変わってしまう
+    問題を修正。本体の「最後に読んだ日付」はファイルのアクセス日時
+    (atime) で、従来は置き換え後に atime と更新日時 (mtime) の
+    両方をクラウド側の更新日時にしていた。置き換え前の atime
+    (読書履歴に記録があればその日時) を戻し、mtime だけを
+    クラウド側の更新日時にする。
 
 v0.5.0 の変更:
   - 上部メニューに更新マーク (再読み込みアイコン) の新しいタブを
@@ -978,6 +986,11 @@ function KoofrSync:_statusLines()
         lines[#lines + 1] = string.format(
             "同名のため対象外: %d 冊", st.duplicates)
     end
+    if st.date_restore_failed and st.date_restore_failed > 0 then
+        lines[#lines + 1] = string.format(
+            "最後に読んだ日付を戻せなかった: %d 冊",
+            st.date_restore_failed)
+    end
     for reason, n in pairs(st.fail_reasons or {}) do
         lines[#lines + 1] = string.format("  %s: %d 件", reason, n)
     end
@@ -1296,6 +1309,31 @@ function KoofrSync:_downloadStep(state)
     }
 end
 
+-- 読書履歴 (history.lua) に記録された「最後に読んだ日時」を返す。
+-- 本体の履歴表示はこの日時を使うが、ファイルブラウザの
+-- 「最後に読んだ日付」並び替え・表示はファイルのアクセス日時
+-- (atime) を使う。本を開いた時に本体が atime へ現在時刻を
+-- 付け直すため、通常は両者が一致する。履歴の方が確実なので
+-- 優先し、無ければ置き換え前の atime を使う。
+local function history_last_read_time(path)
+    local ok, ReadHistory = pcall(require, "readhistory")
+    if not ok or type(ReadHistory) ~= "table"
+            or type(ReadHistory.hist) ~= "table" then
+        return nil
+    end
+    local real = path
+    local ok_ffi, ffiUtil = pcall(require, "ffi/util")
+    if ok_ffi and ffiUtil and ffiUtil.realpath then
+        real = ffiUtil.realpath(path) or path
+    end
+    for _, v in ipairs(ReadHistory.hist) do
+        if v.file == path or v.file == real then
+            return v.time
+        end
+    end
+    return nil
+end
+
 -- .part のサイズ照合と置き換え、記録更新
 function KoofrSync:_completeDownload(state, f, part)
     local attr = lfs.attributes(part)
@@ -1309,13 +1347,33 @@ function KoofrSync:_completeDownload(state, f, part)
     -- .partは保存先と同じフォルダにあるため、renameで原子的に
     -- 置き換わる。先に元ファイルを消すと、rename失敗時に元の
     -- ファイルまで失うので消さない。
+    -- 置き換え前の日時を控える。アクセス日時 (atime) は本体の
+    -- 「最後に読んだ日付」なので、更新で書き換えてはいけない。
+    local old_attr = lfs.attributes(f.local_path)
     local renamed, rerr = os.rename(part, f.local_path)
     if renamed then
         state.downloaded = state.downloaded + 1
         state.records[f.rel] = { size = f.size,
             mtime = f.mtime, etag = f.etag }
-        if f.mtime and lfs.touch then
-            pcall(lfs.touch, f.local_path, f.mtime, f.mtime)
+        if lfs.touch then
+            local atime = history_last_read_time(f.local_path)
+            if not atime and old_attr and old_attr.access
+                    and old_attr.access > 0 then
+                atime = old_attr.access
+            end
+            -- 新規の本は従来どおりクラウド側の更新日時を付ける
+            atime = atime or f.mtime or os.time()
+            -- 更新日時 (mtime) はクラウド側の更新日時にする。
+            -- ファイルブラウザや著書一覧の「更新日」表示と、
+            -- 次回の更新判定はこの日時を使うため。
+            local mtime = f.mtime
+                or (old_attr and old_attr.modification) or os.time()
+            local ok_touch = pcall(lfs.touch, f.local_path,
+                atime, mtime)
+            if not ok_touch then
+                state.date_restore_failed =
+                    (state.date_restore_failed or 0) + 1
+            end
         end
     else
         os.remove(part)
@@ -1360,6 +1418,11 @@ function KoofrSync:_finish(state, timed_out)
         lines[#lines + 1] = string.format(
             "開いているため後回し: %d 冊 (閉じた後の次回同期で取り込みます)",
             state.deferred)
+    end
+    if state.date_restore_failed and state.date_restore_failed > 0 then
+        lines[#lines + 1] = string.format(
+            "最後に読んだ日付を戻せなかった: %d 冊",
+            state.date_restore_failed)
     end
     for reason, n in pairs(state.fail_reasons) do
         lines[#lines + 1] = string.format("  %s: %d 件", reason, n)
