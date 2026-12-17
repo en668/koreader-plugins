@@ -1549,11 +1549,12 @@ local function load_episode_cache(force)
         end
         return records
     end
-    -- v2以前は話数の数え方が古く実話数とずれるため捨てる
+    -- v3以前は話数の数え方が古く実話数とずれるため捨てる
+    -- (章が無い本で少なく数えた記録も含む)
     -- (v1.5.0のラベル基準・v1.5.1の部分一致除外で数えた記録が
     -- 残っていると、走査しても再集計されず古い総話数のままになる)。
     -- 次の走査で作り直す。
-    if not ok_ver or cache_version ~= 3 then
+    if not ok_ver or cache_version ~= 4 then
         return records
     end
     for key, rec in pairs(raw) do
@@ -1620,7 +1621,7 @@ local function save_episode_cache()
         end
     end
     local ok, err = pcall(function()
-        episode_cache_settings:saveSetting("version", 3)
+        episode_cache_settings:saveSetting("version", 4)
         episode_cache_settings:saveSetting("records", episode_cache or {})
         episode_cache_settings:saveSetting("updated_at", os.time())
         episode_cache_settings:flush()
@@ -2090,7 +2091,7 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
     local diag = {
         toc_total = #toc_entries + toc_dropped,
         dropped = toc_dropped,
-        parents = 0, front = 0, structural = 0,
+        parents = 0, parent_counted = 0, front = 0, structural = 0,
         no_link = 0, counted = 0, max_depth = 0,
     }
     local selected, method
@@ -2122,26 +2123,93 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
                 diag.front = diag.front + 1
             else
                 table.insert(body, entry)
-                if entry.is_parent then
-                    diag.parents = diag.parents + 1
-                else
+                if not entry.is_parent then
                     -- 階層目次では末端項目が各話。話タイトルが
                     -- 「第○幕」等で始まる本もあるため、末端を
-                    -- 構造見出し判定で除かない (章見出しは親項目
-                    -- として既に除かれている)。
+                    -- 構造見出し判定で除かない。
                     table.insert(leaves, entry)
                 end
             end
         end
+        -- 章の扉ページは本文ファイルが小さい (実例: 章扉約1KB、
+        -- 各話7KB以上)。章が設定されていない本では、各話自体が
+        -- 「第○章」等の見出し名や親項目になっていることがあり、
+        -- 名前や階層だけで除くと話数が少なく出る。そのため
+        -- 除外はリンク先ファイルが扉ページ並みに小さい場合に限る。
+        local function entry_size(entry)
+            if not entry_sizes or not entry.index then return nil end
+            local key = spine_hrefs[entry.index]
+            return key and entry_sizes[key] or nil
+        end
+        local sizes = {}
+        for _, entry in ipairs(body) do
+            local size = entry_size(entry)
+            if size then table.insert(sizes, size) end
+        end
+        table.sort(sizes)
+        local median_size = #sizes > 0
+            and sizes[math.floor((#sizes + 1) / 2)] or nil
+        local function is_heading_page(entry)
+            local size = entry_size(entry)
+            if not size then return nil end -- 大きさ不明
+            if size >= 3000 then return false end
+            if median_size and size >= median_size * 0.35 then
+                return false
+            end
+            return true
+        end
         if max_depth > min_depth and #leaves >= 2 then
-            -- 階層目次: 章見出し (親) を除いた末端が各話
-            selected = leaves
+            -- 階層目次: 章見出し (親) を除いた末端が各話。
+            -- ただし親でも本文ファイルが話並みに大きいものは、
+            -- 章が無く各話が親になっている本とみなして数える
+            -- (直後の子と同じファイルなら二重に数えない)。
+            selected = {}
+            for pos, entry in ipairs(toc_entries) do
+                if entry.index and body and entry.is_parent then
+                    local in_body = false
+                    for _, b in ipairs(body) do
+                        if b == entry then in_body = true break end
+                    end
+                    if in_body then
+                        local nxt = toc_entries[pos + 1]
+                        if is_heading_page(entry) == false
+                                and not (nxt
+                                    and nxt.index == entry.index) then
+                            table.insert(selected, entry)
+                            diag.parent_counted =
+                                diag.parent_counted + 1
+                        else
+                            diag.parents = diag.parents + 1
+                        end
+                    end
+                elseif entry.index and not entry.is_parent then
+                    for _, leaf in ipairs(leaves) do
+                        if leaf == entry then
+                            table.insert(selected, entry)
+                            break
+                        end
+                    end
+                end
+            end
+            if #selected < 2 then selected = leaves end
         elseif #body >= 1 then
-            -- 平坦な目次: 章見出しを除いた項目を話とみなす
-            -- (話数ラベルの有無には依存しない)
-            local non_structural = {}
+            -- 平坦な目次: 扉ページ並みに小さい構造見出しだけ除く。
+            -- 章が無い本では各話が「第○章」等の名前のことがあり、
+            -- 名前だけで除くと少なく出る。大きさが分からない
+            -- 場合は、構造見出しが少数派の時だけ除く。
+            local structural_total = 0
             for _, entry in ipairs(body) do
                 if is_structural_label(entry.label) then
+                    structural_total = structural_total + 1
+                end
+            end
+            local non_structural = {}
+            for _, entry in ipairs(body) do
+                local heading = is_heading_page(entry)
+                if is_structural_label(entry.label)
+                        and (heading == true
+                            or (heading == nil
+                                and structural_total * 2 < #body)) then
                     diag.structural = diag.structural + 1
                 else
                     table.insert(non_structural, entry)
@@ -3178,8 +3246,8 @@ function FixEpubDates:showEpisodeDisplayDiagnostics()
                 "　目次項目: %d 件（階層 %d）",
                 d.toc_total or 0, d.max_depth or 0))
             table.insert(lines, string.format(
-                "　章見出し(親): %d 件／前付け等: %d 件",
-                d.parents or 0, d.front or 0))
+                "　章見出し(親): %d 件（話に数えた親: %d 件）／前付け等: %d 件",
+                d.parents or 0, d.parent_counted or 0, d.front or 0))
             table.insert(lines, string.format(
                 "　構造見出しで除外: %d 件／リンク先不明: %d 件",
                 d.structural or 0, (d.dropped or 0)
