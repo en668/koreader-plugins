@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) 試作品 v0.1.0
+Koofrから書籍を更新するプラグイン (koofrsync) v0.2.0
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -17,10 +17,15 @@ Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
   3. ダウンロードは一時ファイル (.part) へ書いてから置き換える。
      失敗しても元のファイルは壊れない。
   4. 端末側のファイルは削除しない (クラウド側で消えても残る)。
-  5. 進捗は件数のみ表示し、題名は列挙しない。タップで中止できる。
-     処理は1ファイルごとにUIへ制御を戻す (時間スライス分割)。
+  5. 進捗ポップアップは走査開始から完了まで1つ出し続け、
+    タップ・キー・タイムアウトでは消えない (中止手段なし)。
+    表示は件数のみで題名は列挙しない。フェーズ切り替えでは
+    新しい表示を先に出してから古い方を閉じ、表示が無い瞬間を
+    作らない。処理は1ファイルごとにUIへ制御を戻す。
      ただし1ファイルのダウンロード中は通信が終わるまで画面が
-     止まる (LuaSocketの同期通信のため)。
+     止まる (LuaSocketの同期通信のため)。通信が長時間進まない
+    場合はソケットのタイムアウトとウォッチドッグで中断し、
+    ロックとポップアップを必ず解除する。
 
 設定 (ツール →「Koofrから書籍を更新」):
   - メールアドレスとアプリパスワード (Koofrの
@@ -76,6 +81,7 @@ end
 local ConfirmBox = safe_require("ui/widget/confirmbox")
 local InfoMessage = safe_require("ui/widget/infomessage")
 local InputDialog = safe_require("ui/widget/inputdialog")
+local InputContainer = safe_require("ui/widget/container/inputcontainer")
 local Menu = safe_require("ui/widget/menu")
 local UIManager = safe_require("ui/uimanager")
 local WidgetContainer = safe_require("ui/widget/container/widgetcontainer")
@@ -361,7 +367,7 @@ function KoofrSync:davRequest(method, url, opts)
             opts.total_timeout or 300)
     end
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.1",
+        ["User-Agent"] = "KOReader-KoofrSync/0.2",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -382,7 +388,18 @@ function KoofrSync:davRequest(method, url, opts)
             return nil, nil, "保存先ファイルを開けません: "
                 .. opts.dest_path
         end
-        sink = ltn12.sink.file(file)
+        -- 受信バイト数を数え、進捗 (state.bytes) と
+        -- ウォッチドッグ用 last_activity を更新する
+        sink = function(chunk, err)
+            if chunk then
+                local okw, werr = file:write(chunk)
+                if not okw then return nil, werr end
+                if opts.on_bytes then opts.on_bytes(#chunk) end
+            elseif err then
+                return nil, err
+            end
+            return 1
+        end
     else
         chunks = {}
         sink = ltn12.sink.table(chunks)
@@ -482,7 +499,6 @@ function KoofrSync:sync(opts)
         return
     end
     self._syncing = true
-    self._cancelled = false
     local state = {
         folders = { { rel = trim(self:getSetting("remote_folder", "")),
                       depth = 0 } },
@@ -495,6 +511,8 @@ function KoofrSync:sync(opts)
         remote_root = trim(self:getSetting("remote_folder", ""))
             :gsub("^/+", ""):gsub("/+$", ""),
         quiet = opts.quiet,
+        last_activity = os.time(),
+        folders_done = 0,
     }
     if not ensure_dir(state.local_root) then
         self._syncing = false
@@ -504,30 +522,87 @@ function KoofrSync:sync(opts)
         end
         return
     end
-    self:_showProgress(state, "フォルダを確認しています…")
+    self:_showProgress(state, "フォルダを確認しています…", true)
     defer(function() self:_scanStep(state) end)
 end
 
-function KoofrSync:_showProgress(state, phase)
-    if state.quiet then return end
-    if state.dialog then
-        UIManager:close(state.dialog)
-        state.dialog = nil
+-- 進捗ポップアップ。走査開始から完了まで出し続け、
+-- タップ・キー・タイムアウトでは消えない (dismissable=false、
+-- timeoutなし、modal)。更新時は新しい表示を先に出してから
+-- 古い方を閉じる。あわせて透明な入力シールドで、表示切り替えの
+-- 瞬間も含め下の画面へタップを通さない。
+local InputShield
+if InputContainer and InputContainer.extend then
+    local ok_shield, shield_class = pcall(function()
+        return InputContainer:extend{ modal = true }
+    end)
+    if ok_shield and shield_class then
+        InputShield = shield_class
+        function InputShield:handleEvent(event)
+            if event and (event.handler == "Gesture"
+                    or event.handler == "KeyPress") then
+                return true
+            end
+            return InputContainer.handleEvent(self, event)
+        end
     end
-    local text = "Koofrから書籍を更新\n" .. phase
+end
+
+function KoofrSync:_showShield(state)
+    if state.quiet or state.shield or not InputShield then return end
+    local ok, shield = pcall(function() return InputShield:new{} end)
+    if ok and shield then
+        state.shield = shield
+        UIManager:show(shield)
+    end
+end
+
+function KoofrSync:_progressText(state, phase)
+    local lines = { "Koofrから書籍を更新", phase }
     if state.total then
-        text = text .. string.format("\n%d / %d 冊",
-            state.done or 0, state.total)
+        local done = state.done or 0
+        local percent = state.total > 0
+            and math.floor(done * 100 / state.total + 0.5) or 100
+        local filled = math.floor(percent / 10 + 0.5)
+        lines[#lines + 1] = string.rep("■", filled)
+            .. string.rep("□", 10 - filled)
+        lines[#lines + 1] = string.format("%d / %d 冊（%d%%）",
+            done, state.total, percent)
+        if state.bytes and state.bytes > 0 then
+            lines[#lines + 1] = string.format("受信 %.1f MB",
+                state.bytes / 1048576)
+        end
+    else
+        lines[#lines + 1] = string.format(
+            "フォルダ %d 件確認 / EPUB %d 冊発見",
+            state.folders_done or 0, #state.files)
     end
-    text = text .. "\n画面をタップすると中止できます"
-    state.dialog = InfoMessage:new{
-        text = text,
+    lines[#lines + 1] = "終わるまでお待ちください"
+    return table.concat(lines, "\n")
+end
+
+function KoofrSync:_showProgress(state, phase, force)
+    state.last_activity = os.time()
+    if state.quiet then return end
+    self:_showShield(state)
+    local now = os.time()
+    -- e-inkの再描画を抑えるため1秒に1回まで (最初・最後・
+    -- フェーズ切り替えは force で必ず表示)
+    if not force and state.dialog and now == state.last_shown
+            and not (state.total and (state.done or 0) >= state.total) then
+        return
+    end
+    state.last_shown = now
+    local dialog = InfoMessage:new{
+        text = self:_progressText(state, phase),
+        timeout = nil, -- 自動で消えない
+        dismissable = false, -- タップ/キーで消えない
         modal = true,
-        dismiss_callback = function()
-            self._cancelled = true
-        end,
     }
-    UIManager:show(state.dialog)
+    local old = state.dialog
+    state.dialog = dialog
+    UIManager:show(dialog)
+    if old then UIManager:close(old) end
 end
 
 function KoofrSync:_closeProgress(state)
@@ -535,6 +610,22 @@ function KoofrSync:_closeProgress(state)
         UIManager:close(state.dialog)
         state.dialog = nil
     end
+    if state.shield then
+        local shield = state.shield
+        state.shield = nil
+        pcall(function() UIManager:close(shield) end)
+    end
+end
+
+-- ウォッチドッグ: 通信・処理が180秒以上進んでいなければ中断する
+function KoofrSync:_watchdog(state)
+    if os.time() - (state.last_activity or 0) > 180 then
+        self:_fail(state, "通信が進まないため中断",
+            "180秒以上進まなかったため中断しました")
+        self:_finish(state, false, true)
+        return true
+    end
+    return false
 end
 
 function KoofrSync:_fail(state, reason, err)
@@ -547,7 +638,7 @@ end
 
 -- フォルダを1つずつ走査してEPUB一覧を作る (時間スライス分割)
 function KoofrSync:_scanStep(state)
-    if self._cancelled then return self:_finish(state, true) end
+    if self:_watchdog(state) then return end
     local folder = table.remove(state.folders, 1)
     if not folder then
         -- 走査完了。更新対象を絞る
@@ -574,10 +665,14 @@ function KoofrSync:_scanStep(state)
         if state.total == 0 then
             return self:_finish(state, false)
         end
-        self:_showProgress(state, "更新分をダウンロードしています…")
+        state.bytes = 0
+        self:_showProgress(state, "更新分をダウンロードしています…", true)
         return defer(function() self:_downloadStep(state) end)
     end
+    self:_showProgress(state, "フォルダを確認しています…")
     local entries, err = self:listFolder(folder.rel)
+    state.folders_done = state.folders_done + 1
+    state.last_activity = os.time()
     if not entries then
         self:_fail(state, "フォルダ一覧の取得失敗", err)
         return defer(function() self:_scanStep(state) end)
@@ -607,7 +702,7 @@ end
 
 -- 1ファイルずつダウンロードする (時間スライス分割)
 function KoofrSync:_downloadStep(state)
-    if self._cancelled then return self:_finish(state, true) end
+    if self:_watchdog(state) then return end
     local f = table.remove(state.queue, 1)
     if not f then return self:_finish(state, false) end
     local dir = f.local_path:match("^(.*)/[^/]+$")
@@ -616,9 +711,21 @@ function KoofrSync:_downloadStep(state)
     else
         local part = f.local_path .. ".part"
         local url = self:baseUrl() .. encode_path(f.rel)
+        -- 全体タイムアウトはサイズに応じて延ばすが、無応答は
+        -- ブロックタイムアウト (15秒) で切れる
+        local total_timeout = 180
+        if f.size then
+            total_timeout = math.min(1800,
+                math.max(180, math.floor(f.size / 51200)))
+        end
         local ok, code, err = self:davRequest("GET", url, {
-            dest_path = part, total_timeout = 600,
+            dest_path = part, total_timeout = total_timeout,
+            on_bytes = function(n)
+                state.bytes = (state.bytes or 0) + n
+                state.last_activity = os.time()
+            end,
         })
+        state.last_activity = os.time()
         if ok then
             -- サイズ照合 (取れている場合)
             local attr = lfs.attributes(part)
@@ -649,13 +756,12 @@ function KoofrSync:_downloadStep(state)
         end
     end
     state.done = state.done + 1
-    if state.done % 5 == 0 or #state.queue == 0 then
-        self:_showProgress(state, "更新分をダウンロードしています…")
-    end
+    self:_showProgress(state, "更新分をダウンロードしています…",
+        #state.queue == 0)
     defer(function() self:_downloadStep(state) end)
 end
 
-function KoofrSync:_finish(state, cancelled)
+function KoofrSync:_finish(state, cancelled, timed_out)
     self._syncing = false
     self:_closeProgress(state)
     self:saveRecords(state.records)
@@ -663,7 +769,7 @@ function KoofrSync:_finish(state, cancelled)
         return
     end
     local lines = { "Koofrから書籍を更新" }
-    if cancelled then lines[#lines + 1] = "中止しました。" end
+    if timed_out then lines[#lines + 1] = "通信が進まないため中断しました。" end
     lines[#lines + 1] = string.format(
         "確認 %d 冊 / 更新 %d 冊 / 変更なし %d 冊 / 失敗 %d 件",
         state.checked, state.downloaded, state.skipped, state.failed)
