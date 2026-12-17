@@ -2423,13 +2423,30 @@ local function finish_episode_info(episodes, total, method, spine,
                 per_spine[ep.i] = (per_spine[ep.i] or 0) + 1
             end
             local anchor_frac = {}
+            -- アンカー位置のために本文ファイルを開くのは上限まで。
+            -- 1ファイルに複数話ある本で全ファイルを順に開くと、
+            -- 抽出のたびにzipを読み直す環境では1冊で長く止まる。
+            -- 上限を超えた分は章頭位置で概算する (話数は変わらない)。
+            local anchor_extracts, anchor_bytes = 0, 0
             for _, ep in ipairs(episodes) do
                 local frac = 0
                 if per_spine[ep.i] > 1 and ep.anchor and extract
                         and spine_hrefs[ep.i] then
                     local key = spine_hrefs[ep.i]
                     if anchor_frac[key] == nil then
-                        anchor_frac[key] = extract(key) or false
+                        local size = entry_sizes[key]
+                        if anchor_extracts >= 40
+                                or anchor_bytes > 8 * 1024 * 1024
+                                or (size and size > 2 * 1024 * 1024) then
+                            anchor_frac[key] = false
+                        else
+                            anchor_extracts = anchor_extracts + 1
+                            local content = extract(key)
+                            if content then
+                                anchor_bytes = anchor_bytes + #content
+                            end
+                            anchor_frac[key] = content or false
+                        end
                     end
                     local content = anchor_frac[key]
                     if content then
@@ -2491,6 +2508,8 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
     -- 総話数も現在話数もずれる。
     local toc_entries = {}
     local toc_dropped = 0 -- リンク先がspineに無く拾えなかった項目
+    local toc_overflow = false -- 目次項目が異常に多い/解析が長すぎる
+    local toc_deadline = now_seconds() + 5
     local nav_item, ncx_item
     for _, item in pairs(manifest) do
         if item.properties
@@ -2505,6 +2524,10 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
         ncx_item = manifest[spine_toc_id]
     end
     local function add_toc_entry(base_dir, href, label, depth)
+        if #toc_entries >= 30000 then
+            toc_overflow = true
+            return
+        end
         label = type(label) == "string"
             and decode_entities(label:gsub("<[^>]*>", "")) or ""
         label = label:gsub("^%s+", ""):gsub("%s+$", "")
@@ -2526,116 +2549,156 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
     end
     if nav_item and nav_item.href then
         local nav_path = resolve_href(opf_dir, nav_item.href)
-        local nav = extract(nav_path)
+        local nav = extract(nav_path, 16 * 1024 * 1024)
         if nav then
-            local nav_dir = normalize_entry_name(nav_path)
+            local nav_dir = (normalize_entry_name(nav_path) or "")
                 :match("^(.*)/[^/]+$") or ""
-            -- epub:type="toc" の nav があればその中だけを見る
-            local toc_nav = nav:match(
-                '<nav[^>]*epub:type%s*=%s*"toc"[^>]*>(.-)</nav>')
-                or nav:match(
-                "<nav[^>]*epub:type%s*=%s*'toc'[^>]*>(.-)</nav>")
-                or nav
-            -- <ol> の入れ子で階層を数えながら <a>/<span> を拾う
-            local depth, pos = 0, 1
-            while pos <= #toc_nav do
-                local s_ol, e_ol = toc_nav:find("<ol[%s>]", pos)
-                local s_col, e_col = toc_nav:find("</ol>", pos)
-                local s_a, e_a, attrs, label = toc_nav:find(
-                    "<a%s([^>]*)>(.-)</a>", pos)
-                local s_span, e_span, span_label = toc_nav:find(
-                    "<span[^>]*>(.-)</span>", pos)
-                local next_pos, kind
-                for _, cand in ipairs({
-                    { s_ol, "ol" }, { s_col, "col" },
-                    { s_a, "a" }, { s_span, "span" },
-                }) do
-                    if cand[1] and (not next_pos
-                            or cand[1] < next_pos) then
-                        next_pos, kind = cand[1], cand[2]
-                    end
+            -- epub:type="toc" の nav があればその中だけを見る。
+            -- 以前は項目ごとに複数のパターン検索を先読みしており、
+            -- 目次が大きい本では検索範囲が重なって二乗に重くなり、
+            -- 1冊の取得で止まって見えた。タグを1回だけ辿る。
+            local toc_start, toc_end = 1, #nav
+            local search = 1
+            while search <= #nav do
+                local lt = nav:find("<nav", search, true)
+                if not lt then break end
+                local gt = nav:find(">", lt, true)
+                if not gt then break end
+                local tag = nav:sub(lt, gt)
+                if tag:find('epub:type%s*=%s*"toc"')
+                        or tag:find("epub:type%s*=%s*'toc'") then
+                    toc_start = gt + 1
+                    local close = nav:find("</nav>", toc_start, true)
+                    toc_end = close and (close - 1) or #nav
+                    break
                 end
-                if not next_pos then break end
-                if kind == "ol" then
-                    depth = depth + 1
-                    pos = e_ol + 1
-                elseif kind == "col" then
-                    depth = math.max(0, depth - 1)
-                    pos = e_col + 1
-                elseif kind == "a" then
-                    local href = attrs:match('href%s*=%s*"([^"]+)"')
-                        or attrs:match("href%s*=%s*'([^']+)'")
-                    add_toc_entry(nav_dir,
-                        href and decode_entities(href), label,
-                        math.max(1, depth))
-                    pos = e_a + 1
+                search = gt + 1
+            end
+            local depth, pos, tags = 0, toc_start, 0
+            while pos <= toc_end and not toc_overflow do
+                tags = tags + 1
+                if tags % 1000 == 0
+                        and now_seconds() > toc_deadline then
+                    toc_overflow = true
+                    break
+                end
+                local lt = nav:find("<", pos, true)
+                if not lt or lt > toc_end then break end
+                if nav:sub(lt, lt + 3) == "<!--" then
+                    local close = nav:find("-->", lt + 4, true)
+                    pos = close and (close + 3) or (toc_end + 1)
                 else
-                    -- リンクの無い見出し (章名だけ等) も階層判定用に残す
-                    add_toc_entry(nav_dir, nil, span_label,
-                        math.max(1, depth))
-                    pos = e_span + 1
+                    local gt = nav:find(">", lt, true)
+                    if not gt or gt > toc_end then break end
+                    local tag = nav:sub(lt + 1, gt - 1)
+                    pos = gt + 1
+                    local closing, name = tag:match(
+                        "^%s*(/?)%s*([%w_%-%.:]+)")
+                    name = name and name:lower() or nil
+                    if name == "ol" then
+                        if closing == "/" then
+                            depth = math.max(0, depth - 1)
+                        else
+                            depth = depth + 1
+                        end
+                    elseif name == "a" and closing ~= "/" then
+                        local href = tag:match(
+                                'href%s*=%s*"([^"]+)"')
+                            or tag:match("href%s*=%s*'([^']+)'")
+                        local cs, ce = nav:find("</a>", pos, true)
+                        if not cs or cs > toc_end then
+                            cs, ce = nav:find("</A>", pos, true)
+                        end
+                        local label = ""
+                        if cs and cs <= toc_end then
+                            label = nav:sub(pos, cs - 1)
+                            pos = ce + 1
+                        end
+                        add_toc_entry(nav_dir,
+                            href and decode_entities(href), label,
+                            math.max(1, depth))
+                    elseif name == "span" and closing ~= "/" then
+                        -- リンクの無い見出し (章名だけ等) も
+                        -- 階層判定用に残す
+                        local cs, ce = nav:find("</span>", pos, true)
+                        if not cs or cs > toc_end then
+                            cs, ce = nav:find("</SPAN>", pos, true)
+                        end
+                        local label = ""
+                        if cs and cs <= toc_end then
+                            label = nav:sub(pos, cs - 1)
+                            pos = ce + 1
+                        end
+                        add_toc_entry(nav_dir, nil, label,
+                            math.max(1, depth))
+                    end
                 end
             end
         end
     end
-    if #toc_entries == 0 and ncx_item and ncx_item.href then
+    if #toc_entries == 0 and not toc_overflow
+            and ncx_item and ncx_item.href then
         local ncx_path = resolve_href(opf_dir, ncx_item.href)
-        local ncx = extract(ncx_path)
+        local ncx = extract(ncx_path, 16 * 1024 * 1024)
         if ncx then
-            local ncx_dir = normalize_entry_name(ncx_path)
+            local ncx_dir = (normalize_entry_name(ncx_path) or "")
                 :match("^(.*)/[^/]+$") or ""
-            -- navPoint の入れ子を数えながら label/src を対応づける
-            -- (非貪欲マッチだと入れ子で対応がずれる)
-            local stack, pos, seq = {}, 1, 0
-            while pos <= #ncx do
-                local s_open, e_open = ncx:find("<navPoint[%s>]", pos)
-                local s_close, e_close = ncx:find("</navPoint>", pos)
-                local s_text, e_text, text = ncx:find(
-                    "<text>(.-)</text>", pos)
-                local s_src, e_src, src = ncx:find(
-                    '<content[^>]*src%s*=%s*"([^"]+)"', pos)
-                if not s_src then
-                    s_src, e_src, src = ncx:find(
-                        "<content[^>]*src%s*=%s*'([^']+)'", pos)
+            -- navPoint の入れ子を数えながら label/src を対応づける。
+            -- nav と同じくタグを1回だけ辿る (項目ごとの先読み検索は
+            -- 大きな目次で二乗に重くなる)。
+            local stack, pos, seq, tags = {}, 1, 0, 0
+            while pos <= #ncx and not toc_overflow do
+                tags = tags + 1
+                if tags % 1000 == 0
+                        and now_seconds() > toc_deadline then
+                    toc_overflow = true
+                    break
                 end
-                local next_pos, kind
-                for _, cand in ipairs({
-                    { s_open, "open" }, { s_close, "close" },
-                    { s_text, "text" }, { s_src, "src" },
-                }) do
-                    if cand[1] and (not next_pos
-                            or cand[1] < next_pos) then
-                        next_pos, kind = cand[1], cand[2]
-                    end
-                end
-                if not next_pos then break end
-                if kind == "open" then
-                    seq = seq + 1
-                    table.insert(stack,
-                        { depth = #stack + 1, seq = seq })
-                    pos = e_open + 1
-                elseif kind == "close" then
-                    local entry = table.remove(stack)
-                    if entry and entry.src then
-                        local before = #toc_entries
-                        add_toc_entry(ncx_dir,
-                            decode_entities(entry.src),
-                            entry.label or "", entry.depth)
-                        if #toc_entries > before then
-                            toc_entries[#toc_entries].seq = entry.seq
+                local lt = ncx:find("<", pos, true)
+                if not lt then break end
+                if ncx:sub(lt, lt + 3) == "<!--" then
+                    local close = ncx:find("-->", lt + 4, true)
+                    pos = close and (close + 3) or (#ncx + 1)
+                else
+                    local gt = ncx:find(">", lt, true)
+                    if not gt then break end
+                    local tag = ncx:sub(lt + 1, gt - 1)
+                    pos = gt + 1
+                    local closing, name = tag:match(
+                        "^%s*(/?)%s*([%w_%-%.:]+)")
+                    if name == "navPoint" and closing ~= "/" then
+                        seq = seq + 1
+                        table.insert(stack,
+                            { depth = #stack + 1, seq = seq })
+                    elseif name == "navPoint" and closing == "/" then
+                        local entry = table.remove(stack)
+                        if entry and entry.src then
+                            local before = #toc_entries
+                            add_toc_entry(ncx_dir,
+                                decode_entities(entry.src),
+                                entry.label or "", entry.depth)
+                            if #toc_entries > before then
+                                toc_entries[#toc_entries].seq =
+                                    entry.seq
+                            end
+                        end
+                    elseif name == "text" and closing ~= "/" then
+                        local cs, ce = ncx:find("</text>", pos, true)
+                        if cs and stack[#stack]
+                                and not stack[#stack].label then
+                            stack[#stack].label =
+                                ncx:sub(pos, cs - 1)
+                        end
+                        if cs then pos = ce + 1 end
+                    elseif name == "content" and closing ~= "/" then
+                        local src = tag:match(
+                                'src%s*=%s*"([^"]+)"')
+                            or tag:match("src%s*=%s*'([^']+)'")
+                        if src and stack[#stack]
+                                and not stack[#stack].src then
+                            stack[#stack].src = src
                         end
                     end
-                    pos = e_close + 1
-                elseif kind == "text" then
-                    if stack[#stack] and not stack[#stack].label then
-                        stack[#stack].label = text
-                    end
-                    pos = e_text + 1
-                else
-                    if stack[#stack] and not stack[#stack].src then
-                        stack[#stack].src = src
-                    end
-                    pos = e_src + 1
                 end
             end
             -- 閉じた順に入るため、開いた順 (目次順) へ並べ直す
@@ -2643,13 +2706,24 @@ local function compute_episode_info(extract, manifest, spine, opf_dir,
                 return (a.seq or 0) < (b.seq or 0)
             end)
             -- 入れ子で拾えなかった場合は content だけ拾う
-            if #toc_entries == 0 then
+            if #toc_entries == 0 and not toc_overflow then
+                local count = 0
                 for src in ncx:gmatch(
                         '<content[^>]*src%s*=%s*"([^"]+)"') do
+                    count = count + 1
+                    if count > 30000 then
+                        toc_overflow = true
+                        break
+                    end
                     add_toc_entry(ncx_dir, decode_entities(src), "", 1)
                 end
             end
         end
+    end
+    if toc_overflow then
+        -- 目次が異常に大きい/解析が長すぎる本は、途中の件数で
+        -- 数えず spine 概算へ落として次の本へ進む
+        toc_entries = {}
     end
     -- 親項目 (直後に深い階層が続く項目) を判定する
     for i, entry in ipairs(toc_entries) do
@@ -2852,8 +2926,11 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
             "archiver"
     end
     local arc = Archiver.Reader:new()
-    if not arc:open(path) then
-        local err = arc.err
+    local ok_open, opened = pcall(function()
+        return arc:open(path)
+    end)
+    if not ok_open or not opened then
+        local err = ok_open and arc.err or opened
         pcall(function() arc:close() end)
         return nil, "EPUB（zip）を開けませんでした"
             .. (err and ("（" .. tostring(err) .. "）") or ""),
@@ -2867,8 +2944,13 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
     end
     -- エントリ一覧を先に取る (正規化名・小文字 -> 実エントリ名)
     local entry_names, by_normalized, entry_sizes = {}, {}, {}
+    local entries_truncated = false
     local ok_iter, iter_err = pcall(function()
         for entry in arc:iterate() do
+            if #entry_names >= 200000 then
+                entries_truncated = true
+                break
+            end
             if entry.path and entry.mode ~= "directory" then
                 table.insert(entry_names, entry.path)
                 local key = normalize_entry_name(entry.path)
@@ -2900,46 +2982,76 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         end
         return nil
     end
-    local function extract(name)
+    -- 抽出結果は1冊の中で覚える。同じエントリを何度も開き直すと
+    -- 大きな本で取得が止まって見えるため。開き直し方式の
+    -- フォールバックも回数に上限を付け、超えたらその本は
+    -- 読めなかったものとして次へ進む。
+    local extract_cache = {}
+    local fallback_reopens = 0
+    local primary_broken = false
+    local function extract(name, max_bytes)
         local entry_path = find_entry(name)
         if not entry_path then return nil end
+        local cached = extract_cache[entry_path]
+        if cached ~= nil then
+            return cached or nil
+        end
         -- 異常に大きいエントリを丸ごとメモリへ読まない
-        -- (目次・OPF・対象章が32MBを超える本は概算/対象外へ)
+        -- (目次・OPFは16MB、本文等は32MBを超えたら対象外へ)
         local size_key = normalize_entry_name(entry_path)
         local entry_size = size_key
             and entry_sizes[size_key:lower()] or nil
-        if entry_size and entry_size > 32 * 1024 * 1024 then
-            return nil
-        end
-        local ok, content = pcall(function()
-            return arc:extractToMemory(entry_path)
-        end)
-        if ok and type(content) == "string" and content ~= "" then
-            return content
-        end
-        -- 一覧取得後の抽出が効かない版向けに、開き直して
-        -- 該当エントリの位置で抽出する
-        local arc2 = Archiver.Reader:new()
-        if not arc2:open(path) then
-            pcall(function() arc2:close() end)
+        if entry_size and entry_size > (max_bytes
+                or 32 * 1024 * 1024) then
+            extract_cache[entry_path] = false
             return nil
         end
         local found
-        pcall(function()
-            for entry in arc2:iterate() do
-                if entry.path == entry_path then
-                    local ok2, content2 = pcall(function()
-                        return arc2:extractToMemory(entry.path)
-                    end)
-                    if ok2 and type(content2) == "string"
-                            and content2 ~= "" then
-                        found = content2
+        if not primary_broken then
+            local ok, content = pcall(function()
+                return arc:extractToMemory(entry_path)
+            end)
+            if ok and type(content) == "string" and content ~= "" then
+                found = content
+            end
+        end
+        if not found then
+            -- 一覧取得後の抽出が効かない版向けに、開き直して
+            -- 該当エントリの位置で抽出する。ただし全エントリを
+            -- 毎回辿るため、1冊あたりの開き直しに上限を付ける。
+            if fallback_reopens >= 30 then
+                extract_cache[entry_path] = false
+                return nil
+            end
+            fallback_reopens = fallback_reopens + 1
+            local arc2 = Archiver.Reader:new()
+            local ok_open2, opened2 = pcall(function()
+                return arc2:open(path)
+            end)
+            if ok_open2 and opened2 then
+                pcall(function()
+                    for entry in arc2:iterate() do
+                        if entry.path == entry_path then
+                            local ok2, content2 = pcall(function()
+                                return arc2:extractToMemory(
+                                    entry.path)
+                            end)
+                            if ok2 and type(content2) == "string"
+                                    and content2 ~= "" then
+                                found = content2
+                            end
+                            break
+                        end
                     end
-                    break
+                end)
+                if found then
+                    -- 直接抽出が効かない環境では次から開き直しだけ
+                    primary_broken = true
                 end
             end
-        end)
-        pcall(function() arc2:close() end)
+            pcall(function() arc2:close() end)
+        end
+        extract_cache[entry_path] = found or false
         return found
     end
     local function entries_diag()
@@ -2952,12 +3064,16 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
             diag = diag .. ": " .. table.concat(shown, ", ")
             if #entry_names > #shown then diag = diag .. ", …" end
         end
+        if entries_truncated then
+            diag = diag .. "／エントリが多すぎるため打ち切り"
+        end
         if arc.err then
             diag = diag .. "／" .. tostring(arc.err)
         end
         return diag
     end
-    local container = extract("META-INF/container.xml")
+    local container = extract("META-INF/container.xml",
+        1024 * 1024)
     if not container then
         -- container が無い/読めない場合は OPF を直接探す
         for _, entry_path in ipairs(entry_names) do
@@ -2979,17 +3095,20 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
             "container")
     end
     opf_path = decode_entities(opf_path)
-    local opf = extract(opf_path)
+    local opf = extract(opf_path, 16 * 1024 * 1024)
     if not opf then
         return done(nil, "OPF（" .. opf_path .. "）が読めません（"
             .. entries_diag() .. "）", "opf")
     end
     -- href 解決の起点は実エントリ名側のフォルダにそろえる
     local opf_entry = find_entry(opf_path) or opf_path
-    local opf_dir = normalize_entry_name(opf_entry)
+    local opf_dir = (normalize_entry_name(opf_entry) or "")
         :match("^(.*)/[^/]+$") or ""
     local manifest = {}
+    local manifest_count = 0
     for tag in opf:gmatch("<[%w_%.%-]*:?item%s[^>]*>") do
+        manifest_count = manifest_count + 1
+        if manifest_count > 100000 then break end
         local id = tag:match('id%s*=%s*"([^"]+)"')
             or tag:match("id%s*=%s*'([^']+)'")
         local href = tag:match('href%s*=%s*"([^"]+)"')
@@ -3008,6 +3127,7 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
     end
     local spine = {}
     for tag in opf:gmatch("<[%w_%.%-]*:?itemref%s[^>]*>") do
+        if #spine >= 100000 then break end
         local idref = tag:match('idref%s*=%s*"([^"]+)"')
             or tag:match("idref%s*=%s*'([^']+)'")
         if idref and manifest[decode_entities(idref)] then
@@ -3030,8 +3150,12 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
         or nil
     -- 話数情報だけ欲しい場合 (キャッシュ作成) は本文の重み計算をしない
     if target_fragment == nil then
-        local info = compute_episode_info(extract, manifest, spine,
-            opf_dir, spine_toc_id, entry_sizes)
+        local ok_info, info = pcall(compute_episode_info, extract,
+            manifest, spine, opf_dir, spine_toc_id, entry_sizes)
+        if not ok_info then
+            return done(nil, "話数の取得でエラーになりました（"
+                .. tostring(info) .. "）", "spine")
+        end
         if not info then
             return done(nil, "話数が数えられませんでした（"
                 .. entries_diag() .. "）", "spine")
@@ -3098,8 +3222,10 @@ function FixEpubDates:epubSpineTextStats(path, target_fragment)
             .. entries_diag() .. "）", "empty")
     end
     -- ついでに話数情報も数えてキャッシュ作成に回す (目次だけ読む)
-    local episode_info = compute_episode_info(extract, manifest,
-        spine, opf_dir, spine_toc_id, entry_sizes)
+    local ok_info, episode_info = pcall(compute_episode_info,
+        extract, manifest, spine, opf_dir, spine_toc_id,
+        entry_sizes)
+    if not ok_info then episode_info = nil end
     return done(total, before, target_html, target_chars, approx,
         target_weight, episode_info)
 end
@@ -4237,7 +4363,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         or episode_recount_pending()
     local scan_date_records = self:loadDateRecords()
     episode_stats = { cached = 0, toc = 0, spine = 0, failed = 0,
-        example = nil }
+        example = nil, first_error = nil }
     local cancelled = false
     local function request_cancel() cancelled = true end
     if not opts.quiet_scan then
@@ -4457,6 +4583,10 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     "　話数を数えられなかった本: %d 冊"
                     .. "（%%表示のままになります）",
                     episode_stats.failed))
+                if episode_stats.first_error then
+                    table.insert(lines, "　エラー例: "
+                        .. tostring(episode_stats.first_error))
+                end
             end
         end
         local patch_status = tostring(display_diag.list)
@@ -4663,6 +4793,10 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 table.insert(done_lines, string.format(
                     "話数を数えられなかった本: %d 冊"
                     .. "（%%表示のままになります）", failed))
+                if episode_stats and episode_stats.first_error then
+                    table.insert(done_lines, "エラー例: "
+                        .. tostring(episode_stats.first_error))
+                end
             end
             if truncated then
                 table.insert(done_lines,
@@ -4853,11 +4987,26 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                     <= DATE_RECORD_TOLERANCE
                             local abnormal_item
                             if do_dates then
-                                abnormal_item =
-                                    self:classifyAndRecordFile(
-                                        full, entry,
-                                        attr.modification,
-                                        attr.size, now)
+                                -- 1冊で例外が出ても走査全体を
+                                -- 止めず、その本だけ飛ばす
+                                local ok_classify, classified = pcall(
+                                    self.classifyAndRecordFile, self,
+                                    full, entry, attr.modification,
+                                    attr.size, now)
+                                if ok_classify then
+                                    abnormal_item = classified
+                                else
+                                    logger.warn(
+                                        "FixEpubDates: classify"
+                                        .. " failed, skipped",
+                                        classified)
+                                    if episode_stats
+                                            and not episode_stats
+                                                .first_error then
+                                        episode_stats.first_error =
+                                            tostring(classified)
+                                    end
+                                end
                                 if abnormal_item then
                                     table.insert(abnormal,
                                         abnormal_item)
@@ -4872,13 +5021,21 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                             elseif do_progress then
                                 -- 日時修正より前に進捗を判定する
                                 -- (日時を戻すと更新検出が鈍るため)
-                                local kind, result =
-                                    self:checkProgress(full, entry,
-                                        attr.modification, {
-                                            force = opts.progress_force,
-                                            light = opts.progress_light,
-                                            size = attr.size,
-                                        })
+                                local ok_check, kind, result = pcall(
+                                    self.checkProgress, self, full,
+                                    entry, attr.modification, {
+                                        force = opts.progress_force,
+                                        light = opts.progress_light,
+                                        size = attr.size,
+                                    })
+                                if not ok_check then
+                                    kind, result = "failed", {
+                                        category = "epub_open",
+                                        label = "EPUB（zip）が"
+                                            .. "開けない",
+                                        error = tostring(kind),
+                                    }
+                                end
                                 if kind == "candidate" then
                                     table.insert(progress_candidates,
                                         result)
@@ -4974,25 +5131,66 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 or SLICE_SECONDS
             local slice_start = now_seconds()
             local did, parsed = 0, 0
-            local max_parsed = opts.quiet_scan and 1 or 4
+            -- 1冊ごとにUIへ戻す。重い1冊があっても進捗表示と
+            -- 中止が効く間隔を空け、全体が止まって見えないようにする
+            local max_parsed = 1
             while ep_index <= #episode_pending and not cancelled
                     and parsed < max_parsed
                     and (did == 0
                         or now_seconds() - slice_start < slice) do
                 local item = episode_pending[ep_index]
                 if ep_progress then
-                    ep_progress:update(ep_index - 1)
+                    local detail
+                    if episode_stats
+                            and episode_stats.failed > 0 then
+                        detail = string.format(
+                            "数えられなかった本: %d 冊"
+                            .. "（飛ばして続行中）",
+                            episode_stats.failed)
+                    end
+                    ep_progress:update(ep_index - 1, detail)
                 end
-                if not episode_cache_record(item.path, item.mtime,
-                        item.size) then
+                local ok_cached, cached = pcall(
+                    episode_cache_record, item.path, item.mtime,
+                    item.size)
+                if not ok_cached or not cached then
                     parsed = parsed + 1
-                    local info = self:epubEpisodeInfo(item.path)
+                    -- 1冊の解析で例外・破損があっても全体を止めず、
+                    -- 失敗として記録して次の本へ進む
+                    local ok_info, info, ep_err = pcall(
+                        self.epubEpisodeInfo, self, item.path)
+                    if not ok_info then
+                        ep_err = info
+                        info = nil
+                    end
                     if info then
-                        update_episode_cache(item.path, item.name,
-                            item.mtime, item.size, info)
-                    elseif episode_stats then
+                        local ok_update, update_err = pcall(
+                            update_episode_cache, item.path,
+                            item.name, item.mtime, item.size, info)
+                        if not ok_update then
+                            info = nil
+                            ep_err = update_err
+                        end
+                    end
+                    if not info and episode_stats then
                         episode_stats.failed =
                             episode_stats.failed + 1
+                        if not episode_stats.first_error then
+                            episode_stats.first_error =
+                                tostring(ep_err
+                                    or "話数が数えられませんでした")
+                            set_checkpoint({
+                                state = "running",
+                                stage = current_stage,
+                                scanned = scanned,
+                                total = #episode_pending,
+                                index = ep_index,
+                                error = episode_stats.first_error,
+                            }, true)
+                        end
+                        logger.warn(
+                            "FixEpubDates: episode count failed,"
+                            .. " skipped", ep_err)
                     end
                 end
                 -- キャッシュ済みで飛ばす分もスライスに数える
