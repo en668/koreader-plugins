@@ -20,6 +20,10 @@ Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
   - 1日1回の自動バックアップ (既定オン): 起動の少し後に、その日
     まだバックアップ (手動含む) が無ければ自動で取る。失敗時は
     画面に出さず記録だけ残し、その日は再試行しない。
+  - 対象収集とzip作成は段階的に進め、合間にUIへ制御を戻す。
+    進捗表示をタップすると中止でき、中止・失敗時は作成中の
+    一時ファイルを消す。途中で落ちて残った一時ファイルは、
+    次回起動時や次回バックアップ時に掃除する。
   - zip作成・展開はKOReader公式の ffi/archiver
     (Archiver.Writer / Reader、2025.08以降) を使う。
     古いKOReaderでは ffi/zipwriter (作成) と
@@ -209,6 +213,9 @@ local AUTO_BACKUP_DELAY_SECONDS = 20
 -- ファイルマネージャと読書画面の両方でinitが呼ばれても、
 -- 自動バックアップは1回の起動で1度だけにするための共有状態。
 local auto_backup_state = { scheduled = false, done = false, retries = 0 }
+-- ファイルマネージャと読書画面の両インスタンスで共有する実行状態。
+-- バックアップ系の重い処理を同時に2つ走らせないため。
+local backup_job_state = { running = false, tmp_cleaned = false }
 local SNAPSHOT_KEEP = 3
 local BACKUP_PREFIX = "localbackup-"
 local SNAPSHOT_PREFIX = "snapshot-"
@@ -246,6 +253,36 @@ local function defer(fn)
         if ok then return end
     end
     fn()
+end
+
+-- 段階実行の時刻とスライス管理。コルーチンの中でだけ効き、
+-- 同期的に呼ばれた場合は何もしない (従来どおり一気に進む)。
+local function now_seconds()
+    if socket and socket.gettime then
+        local ok, t = pcall(socket.gettime)
+        if ok and type(t) == "number" then return t end
+    end
+    return os.clock()
+end
+
+local SLICE_SECONDS = 0.04
+local slice_deadline = nil
+local slice_counter = 0
+
+-- スライスの上限を超えたらUIへ制御を戻す。
+-- 戻り値: 中止が要求されていたら true。
+local function maybe_yield(force)
+    if not coroutine.running() then return false end
+    slice_counter = slice_counter + 1
+    if not force and slice_counter < 50 then return false end
+    slice_counter = 0
+    local now = now_seconds()
+    if not force and slice_deadline and now < slice_deadline then
+        return false
+    end
+    local cancelled = coroutine.yield()
+    slice_deadline = now_seconds() + SLICE_SECONDS
+    return cancelled == true
 end
 
 local function showInfo(text, timeout)
@@ -293,6 +330,8 @@ local function remove_tree(path)
     local ok, iter, dir_obj = pcall(lfs.dir, path)
     if ok and iter then
         for name in iter, dir_obj do
+            if cancelled then return end
+            if maybe_yield() then cancelled = true return end
             if name ~= "." and name ~= ".." then
                 remove_tree(path .. "/" .. name)
             end
@@ -481,7 +520,9 @@ end
 local function walk(base, opts)
     opts = opts or {}
     local results = {}
+    local cancelled = false
     local function recurse(dir, rel_prefix, depth)
+        if cancelled then return end
         if opts.max_results and #results >= opts.max_results then
             return
         end
@@ -532,7 +573,7 @@ local function walk(base, opts)
     if is_dir(base) then
         recurse(base, "", 1)
     end
-    return results
+    return results, cancelled
 end
 
 local function add_file(list, src, rel)
@@ -545,7 +586,7 @@ local function add_file(list, src, rel)
 end
 
 -- カテゴリごとの対象収集。戻り値: files, notes(注意書きの配列)
-function LocalBackup:collectCategory(cat_id)
+function LocalBackup:collectCategory(cat_id, progress)
     local data_dir = self:dataDir()
     local home_dir = self:homeDir()
     local backup_folder = self:backupFolder()
@@ -554,10 +595,15 @@ function LocalBackup:collectCategory(cat_id)
     if not data_dir then
         return files, { "データフォルダが取得できません。" }
     end
+    local cancelled = false
     local function prefix_walk(subdir, opts)
+        if cancelled then return end
         opts = opts or {}
         opts.exclude_prefix = backup_folder
-        for _, f in ipairs(walk(data_dir .. "/" .. subdir, opts)) do
+        local walked, walk_cancelled = walk(
+            data_dir .. "/" .. subdir, opts)
+        if walk_cancelled then cancelled = true end
+        for _, f in ipairs(walked) do
             files[#files + 1] = {
                 src = f.src, rel = subdir .. "/" .. f.rel, size = f.size,
             }
@@ -607,7 +653,7 @@ function LocalBackup:collectCategory(cat_id)
         prefix_walk("hashdocsettings")
         if home_dir and is_dir(home_dir) then
             -- ホーム配下の .sdr フォルダ (書籍ごとの設定)
-            local sdr_files = walk(home_dir, {
+            local sdr_files, sdr_cancelled = walk(home_dir, {
                 max_depth = 8,
                 exclude_prefix = backup_folder,
                 skip_dir = function(name, path)
@@ -620,6 +666,7 @@ function LocalBackup:collectCategory(cat_id)
                     return false
                 end,
             })
+            if sdr_cancelled then cancelled = true end
             for _, f in ipairs(sdr_files) do
                 if f.rel:match("%.sdr/") then
                     files[#files + 1] = {
@@ -645,7 +692,7 @@ function LocalBackup:collectCategory(cat_id)
         prefix_walk("patches")
     elseif cat_id == "books" then
         if home_dir and is_dir(home_dir) then
-            local book_files = walk(home_dir, {
+            local book_files, books_cancelled = walk(home_dir, {
                 max_depth = 8,
                 only_ext = BOOK_EXTENSIONS,
                 exclude_prefix = backup_folder,
@@ -654,6 +701,7 @@ function LocalBackup:collectCategory(cat_id)
                         or name:sub(1, 1) == "."
                 end,
             })
+            if books_cancelled then cancelled = true end
             for _, f in ipairs(book_files) do
                 files[#files + 1] = f
             end
@@ -662,18 +710,24 @@ function LocalBackup:collectCategory(cat_id)
                 "ホームフォルダ未設定のため、本は対象外です。"
         end
     end
-    return files, notes
+    return files, notes, cancelled
 end
 
--- 選択カテゴリ全体の収集。戻り値: plan, total_size, notes
+-- 選択カテゴリ全体の収集。戻り値: plan, total_size, notes, cancelled
 -- plan = { {cat=id, files={...}}, ... } (ファイルのあるものだけ)
-function LocalBackup:collectPlan(selected)
+function LocalBackup:collectPlan(selected, progress)
     local plan = {}
     local total_size = 0
     local notes = {}
+    local cancelled = false
     for _, cat in ipairs(CATEGORIES) do
         if selected[cat.id] then
-            local files, cat_notes = self:collectCategory(cat.id)
+            if progress then
+                progress("対象ファイルを集めています…\n" .. cat.label)
+            end
+            local files, cat_notes, cat_cancelled =
+                self:collectCategory(cat.id, progress)
+            if cat_cancelled then cancelled = true end
             for _, note in ipairs(cat_notes) do
                 notes[#notes + 1] = note
             end
@@ -683,9 +737,11 @@ function LocalBackup:collectPlan(selected)
                     total_size = total_size + (f.size or 0)
                 end
             end
+            if cancelled then break end
+            if maybe_yield(true) then cancelled = true break end
         end
     end
-    return plan, total_size, notes
+    return plan, total_size, notes, cancelled
 end
 
 ----------------------------------------------------------------------
@@ -701,6 +757,10 @@ local function read_file(path)
 end
 
 -- plan の内容を zip_path へ書き出す。progress(done, total, label)。
+-- 段階実行中は1ファイルごと (時間スライス) にUIへ制御を戻し、
+-- 中止要求があれば writer を閉じて nil, "cancelled" を返す。
+-- ただし1ファイル分の圧縮自体は分割できないため、大きな
+-- フォントや本ではその1件の間だけ画面が止まることがある。
 -- 戻り値: true / nil, error
 local function write_zip(zip_path, plan, manifest_text, progress)
     local total = 0
@@ -745,6 +805,10 @@ local function write_zip(zip_path, plan, manifest_text, progress)
                         break
                     end
                     report(f.rel)
+                    if maybe_yield(true) then
+                        fail_err = "cancelled"
+                        break
+                    end
                 end
                 if fail_err then break end
             end
@@ -776,6 +840,10 @@ local function write_zip(zip_path, plan, manifest_text, progress)
                 end
                 zip:add("localbackup/" .. group.cat .. "/" .. f.rel, content)
                 report(f.rel)
+                if maybe_yield(true) then
+                    fail_err = "cancelled"
+                    break
+                end
             end
             if fail_err then break end
         end
@@ -800,6 +868,10 @@ local function inspect_zip(zip_path)
         local entries = {}
         local present = {}
         for entry in arc:iterate() do
+            if maybe_yield() then
+                pcall(function() arc:close() end)
+                return nil, "cancelled"
+            end
             if entry.mode == "file" then
                 local cat, rel = parse_entry(entry.path)
                 if cat then
@@ -863,6 +935,10 @@ function LocalBackup:extractSelected(zip_path, selected, progress)
         local fail_err
         local last_report = 0
         for entry in arc:iterate() do
+            if maybe_yield() then
+                pcall(function() arc:close() end)
+                return nil, "cancelled"
+            end
             if entry.mode == "file" then
                 local cat, rel = parse_entry(entry.path)
                 if cat and selected[cat] then
@@ -970,6 +1046,50 @@ function LocalBackup:listBackups()
     return list
 end
 
+-- 途中で落ちて残った作成中一時ファイル (localbackup-*.zip.tmp /
+-- snapshot-*.zip.tmp) と展開用一時フォルダを掃除する。
+-- 実行中のバックアップがある間は、その一時ファイルを消さないよう
+-- 何もしない (except_path を指定した場合はそれ以外を消す)。
+-- 戻り値: 消した件数
+function LocalBackup:cleanupStaleTmp(except_path)
+    if backup_job_state.running and not except_path then return 0 end
+    local folder = self:backupFolder()
+    local deleted = 0
+    if folder and is_dir(folder) then
+        local ok, iter, dir_obj = pcall(lfs.dir, folder)
+        if ok and iter then
+            local names = {}
+            for name in iter, dir_obj do names[#names + 1] = name end
+            for _, name in ipairs(names) do
+                local path = folder .. "/" .. name
+                if path ~= except_path and (
+                        name:match("^localbackup%-.*%.zip%.tmp$")
+                        or name:match("^snapshot%-.*%.zip%.tmp$")) then
+                    if os.remove(path) then
+                        deleted = deleted + 1
+                    end
+                elseif path ~= except_path
+                        and name:match("%.zip%.inspect%-staging$") then
+                    if remove_tree(path) then
+                        deleted = deleted + 1
+                    end
+                end
+            end
+        end
+    end
+    local data_dir = self:dataDir()
+    if data_dir then
+        local staging = data_dir .. "/localbackup-staging"
+        if staging ~= except_path and is_dir(staging) then
+            if remove_tree(staging) then deleted = deleted + 1 end
+        end
+    end
+    if deleted > 0 then
+        logger.warn("LocalBackup: cleaned stale tmp files:", deleted)
+    end
+    return deleted
+end
+
 function LocalBackup:pruneBackups()
     local keep = self:keepCount()
     local backups = {}
@@ -988,6 +1108,8 @@ function LocalBackup:pruneBackups()
     for _, item in ipairs(rotation_targets(snapshots, SNAPSHOT_KEEP)) do
         if os.remove(item.path) then deleted = deleted + 1 end
     end
+    -- 残骸の一時ファイルもついでに掃除する (実行中は除く)
+    self:cleanupStaleTmp()
     return deleted
 end
 
@@ -995,7 +1117,7 @@ local function unique_path(folder, prefix)
     local stamp = os.date("%Y%m%d-%H%M%S")
     local path = folder .. "/" .. prefix .. stamp .. ".zip"
     local n = 2
-    while is_file(path) do
+    while is_file(path) or is_file(path .. ".tmp") do
         path = folder .. "/" .. prefix .. stamp .. "-" .. n .. ".zip"
         n = n + 1
     end
@@ -1022,7 +1144,33 @@ end
 
 local InputShield
 if InputContainer then
-    InputShield = InputContainer:extend{ modal = true }
+    InputShield = InputContainer:extend{
+        modal = true,
+        on_cancel = nil,
+    }
+    function InputShield:init()
+        -- 全画面タップで中止を受け付ける (進捗表示の上に重ねる)
+        if self.registerTouchZones then
+            pcall(function()
+                self:registerTouchZones({
+                    {
+                        id = "localbackup_cancel_tap",
+                        ges = "tap",
+                        screen_zone = {
+                            ratio_x = 0, ratio_y = 0,
+                            ratio_w = 1, ratio_h = 1,
+                        },
+                        handler = function()
+                            if self.on_cancel then
+                                self.on_cancel()
+                            end
+                            return true
+                        end,
+                    },
+                })
+            end)
+        end
+    end
     function InputShield:handleEvent(event)
         if event and (event.handler == "Gesture"
                 or event.handler == "KeyPress") then
@@ -1032,13 +1180,27 @@ if InputContainer then
     end
 end
 
-function LocalBackup:showInputShield()
-    if self._input_shield or not InputShield then return end
-    local ok, shield = pcall(function() return InputShield:new{} end)
+function LocalBackup:showInputShield(on_cancel)
+    if self._input_shield then
+        if on_cancel then self._input_shield.on_cancel = on_cancel end
+        return
+    end
+    if not InputShield then return end
+    local ok, shield = pcall(function()
+        return InputShield:new{ on_cancel = on_cancel }
+    end)
     if ok and shield then
         self._input_shield = shield
         UIManager:show(shield)
     end
+end
+
+-- 進捗ダイアログより上に置き直してタップ中止を受け付ける。
+function LocalBackup:raiseInputShield()
+    if not self._input_shield then return end
+    local shield = self._input_shield
+    pcall(function() UIManager:close(shield) end)
+    pcall(function() UIManager:show(shield) end)
 end
 
 function LocalBackup:hideInputShield()
@@ -1049,14 +1211,23 @@ function LocalBackup:hideInputShield()
     end
 end
 
-function LocalBackup:showProgress(label)
+function LocalBackup:showProgress(label, force)
+    local now = now_seconds()
+    if not force and self._progress_dialog
+            and self._progress_shown_at
+            and now - self._progress_shown_at < 0.5 then
+        return
+    end
+    self._progress_shown_at = now
     self:hideProgress()
     self._progress_dialog = InfoMessage:new{
-        text = label .. "\n終わるまで画面は操作できません。",
+        text = label
+            .. "\n画面をタップすると中止できます。",
         dismissable = false,
         modal = true,
     }
     UIManager:show(self._progress_dialog)
+    self:raiseInputShield()
     pcall(function() UIManager:forceRePaint() end)
 end
 
@@ -1068,27 +1239,77 @@ function LocalBackup:hideProgress()
     end
 end
 
+-- 重い処理を段階的に進める。work はコルーチンの中で動き、
+-- maybe_yield() の区切りでUIへ制御を戻す。画面タップで中止を
+-- 要求でき、work 側は区切りで中止を受け取って後片付けする。
+-- done(result, err, cancelled)。err == "cancelled" の場合は
+-- cancelled が true になる。
 function LocalBackup:runWithProgress(title, work, done)
-    if self._running then
+    if self._running or backup_job_state.running then
         showInfo("すでに実行中です。", 3)
         return
     end
     self._running = true
-    self:showInputShield()
-    self:showProgress(title)
-    defer(function()
-        local ok, result, err = pcall(work, function(label)
-            self:showProgress(label)
+    backup_job_state.running = true
+    local cancelled = false
+    local finished = false
+    local function request_cancel()
+        if finished or cancelled then return end
+        cancelled = true
+        self:showProgress("中止しています…", true)
+    end
+    self:showInputShield(request_cancel)
+    self:showProgress(title, true)
+    local co = coroutine.create(function()
+        return work(function(label, force)
+            self:showProgress(label, force)
         end)
+    end)
+    local function finish(result, err)
+        if finished then return end
+        finished = true
         self:hideProgress()
         self:hideInputShield()
         self._running = false
-        if not ok then
-            done(nil, tostring(result))
+        backup_job_state.running = false
+        slice_deadline = nil
+        -- 中止・エラー・再予約失敗で残った一時ファイルを掃除する
+        pcall(function() self:cleanupStaleTmp() end)
+        local was_cancelled = cancelled or err == "cancelled"
+        if was_cancelled then
+            done(nil, "cancelled", true)
         else
-            done(result, err)
+            done(result, err, false)
         end
-    end)
+    end
+    local function step()
+        if finished then return end
+        slice_deadline = now_seconds() + SLICE_SECONDS
+        local ok, result, err = coroutine.resume(co, cancelled)
+        if not ok then
+            finish(nil, tostring(result))
+            return
+        end
+        if coroutine.status(co) == "dead" then
+            finish(result, err)
+            return
+        end
+        -- 次のスライスを少し間を空けて予約する。予約に全部
+        -- 失敗したら、止まったままにせずエラーで終わらせる
+        -- (作成中の一時ファイルは次回掃除される)。
+        local scheduled = false
+        if UIManager.scheduleIn then
+            scheduled = pcall(UIManager.scheduleIn, UIManager,
+                0.02, step)
+        end
+        if not scheduled and UIManager.nextTick then
+            scheduled = pcall(UIManager.nextTick, UIManager, step)
+        end
+        if not scheduled then
+            finish(nil, "処理の再予約に失敗しました (scheduleIn)")
+        end
+    end
+    defer(step)
 end
 
 ----------------------------------------------------------------------
@@ -1096,6 +1317,8 @@ end
 ----------------------------------------------------------------------
 
 -- selected カテゴリを kind ("localbackup"/"snapshot") で保存する。
+-- 収集・圧縮とも段階実行 (runWithProgress のコルーチン内) で
+-- 進み、中止時は一時ファイルを消して nil, "cancelled" を返す。
 -- 戻り値: path, file_count / nil, error
 function LocalBackup:createBackup(selected, kind, progress)
     local folder = self:backupFolder()
@@ -1105,28 +1328,59 @@ function LocalBackup:createBackup(selected, kind, progress)
     if not ensure_dir(folder) then
         return nil, "保存先フォルダを作れません:\n" .. folder
     end
-    progress("対象ファイルを集めています…")
-    local plan, total_size = self:collectPlan(selected)
-    if #plan == 0 then
-        return nil, "バックアップ対象のファイルがありません。"
-    end
+    -- 前回途中で落ちて残った一時ファイルを先に掃除する
+    self:cleanupStaleTmp(folder .. "/.keep-current")
     local prefix = kind == "snapshot" and SNAPSHOT_PREFIX or BACKUP_PREFIX
     local zip_path = unique_path(folder, prefix)
     local tmp_path = zip_path .. ".tmp"
-    os.remove(tmp_path)
+    -- 収集の段階から作成中と分かるよう、一時ファイルを先に作る。
+    -- Koofr更新・自作プラグイン更新はこの一時ファイルと
+    -- localbackup_last_backup / localbackup_last_auto_attempt を
+    -- 見て、バックアップ完了後20秒待つ形になっているため、
+    -- 名前と記録の付け方は変えない。
+    local marker = io.open(tmp_path, "wb")
+    if not marker then
+        return nil, "バックアップファイルを作成できません:\n" .. tmp_path
+    end
+    marker:close()
+    progress("対象ファイルを集めています…")
+    local plan, total_size, _notes, collect_cancelled =
+        self:collectPlan(selected, progress)
+    if collect_cancelled then
+        os.remove(tmp_path)
+        return nil, "cancelled"
+    end
+    if #plan == 0 then
+        os.remove(tmp_path)
+        return nil, "バックアップ対象のファイルがありません。"
+    end
     local manifest = build_manifest(kind, plan, total_size)
+    progress("バックアップ中…")
     local ok, err = write_zip(tmp_path, plan, manifest,
         function(done, total, label)
-            progress(string.format("バックアップ中… %d / %d\n%s",
-                done, total, label))
+            local percent = total > 0
+                and math.floor(done * 100 / total + 0.5) or 100
+            progress(string.format(
+                "バックアップ中… %d / %d件 (%d%%)\n%s",
+                done, total, percent, label), done == total)
         end)
     if not ok then
         os.remove(tmp_path)
         return nil, err
     end
+    progress("保存しています…")
+    if maybe_yield(true) then
+        os.remove(tmp_path)
+        return nil, "cancelled"
+    end
     if not os.rename(tmp_path, zip_path) then
         os.remove(tmp_path)
         return nil, "バックアップファイルを作成できません:\n" .. zip_path
+    end
+    if kind ~= "snapshot" then
+        -- 保持数の掃除で落ちても記録が実ファイルと合うよう、
+        -- 置き換え直後に最終バックアップ時刻を記録する
+        G_reader_settings:saveSetting(SETTING_LAST_BACKUP, os.time())
     end
     local file_count = 0
     for _, group in ipairs(plan) do
@@ -1149,9 +1403,15 @@ function LocalBackup:confirmAndBackup()
         return
     end
     self:runWithProgress("対象ファイルを集めています…", function(progress)
-        local plan, total_size, notes = self:collectPlan(selected)
+        local plan, total_size, notes, cancelled =
+            self:collectPlan(selected, progress)
+        if cancelled then return nil, "cancelled" end
         return { plan = plan, total_size = total_size, notes = notes }
-    end, function(result, err)
+    end, function(result, err, cancelled)
+        if cancelled then
+            showInfo("バックアップを中止しました。", 4)
+            return
+        end
         if err then
             showInfo("対象の収集に失敗しました。\n" .. tostring(err), 6)
             return
@@ -1191,7 +1451,11 @@ function LocalBackup:doBackup(selected)
         if not path then return nil, count_or_err end
         local deleted = self:pruneBackups()
         return { path = path, count = count_or_err, deleted = deleted }
-    end, function(result, err)
+    end, function(result, err, cancelled)
+        if cancelled then
+            showInfo("バックアップを中止しました。", 4)
+            return
+        end
         if err then
             showInfo("バックアップに失敗しました。\n" .. tostring(err), 8)
             return
@@ -1252,7 +1516,11 @@ function LocalBackup:prepareRestore(item)
         local entries, present_or_err = inspect_zip(item.path)
         if not entries then return nil, present_or_err end
         return { entries = entries, present = present_or_err }
-    end, function(result, err)
+    end, function(result, err, cancelled)
+        if cancelled then
+            showInfo("確認を中止しました。", 4)
+            return
+        end
         if err then
             showInfo("バックアップを確認できませんでした。\n"
                 .. tostring(err), 8)
@@ -1360,7 +1628,13 @@ function LocalBackup:doRestore(item, selected)
                 skipped = skipped_or_err or 0,
                 snapshot_path = snapshot_path,
             }
-        end, function(result, err)
+        end, function(result, err, cancelled)
+            if cancelled then
+                showInfo("復元を中止しました。\n"
+                    .. "途中まで戻したファイルがある場合は、"
+                    .. "復元前スナップショットから戻せます。", 8)
+                return
+            end
             if err then
                 showInfo("復元に失敗しました。\n" .. tostring(err), 8)
                 return
@@ -4546,7 +4820,9 @@ function LocalBackup:runAutoBackup()
         end
         return
     end
-    -- 保持数を超えた分は、バックアップが要らない日でも掃除する
+    -- 前回途中で落ちて残った一時ファイルと、保持数を超えた分は
+    -- バックアップが要らない日でも掃除する
+    pcall(function() self:cleanupStaleTmp() end)
     pcall(function() self:pruneBackups() end)
     local today = os.date("%Y-%m-%d")
     local last = tonumber(
@@ -4577,7 +4853,11 @@ function LocalBackup:runAutoBackup()
         if not path then return nil, count_or_err end
         local deleted = self:pruneBackups()
         return { path = path, count = count_or_err, deleted = deleted }
-    end, function(result, err)
+    end, function(result, err, cancelled)
+        if cancelled then
+            logger.warn("LocalBackup: auto backup cancelled")
+            return
+        end
         if err then
             logger.warn("LocalBackup: auto backup failed:",
                 tostring(err))
@@ -4612,6 +4892,15 @@ function LocalBackup:init()
         pcall(function()
             UIManager:scheduleIn(5, function()
                 pcall(function() self:checkReminder() end)
+            end)
+        end)
+    end
+    -- 前回途中で落ちて残った一時ファイルを起動後に1回だけ掃除する
+    if not backup_job_state.tmp_cleaned and UIManager.scheduleIn then
+        backup_job_state.tmp_cleaned = true
+        pcall(function()
+            UIManager:scheduleIn(2, function()
+                pcall(function() self:cleanupStaleTmp() end)
             end)
         end)
     end
@@ -4802,6 +5091,10 @@ LocalBackup._test = {
     rotation_targets = rotation_targets,
     reminder_due = reminder_due,
     auto_backup_due = auto_backup_due,
+    cleanup_stale_tmp_name = function(name)
+        return name:match("^localbackup%-.*%.zip%.tmp$") ~= nil
+            or name:match("^snapshot%-.*%.zip%.tmp$") ~= nil
+    end,
     default_auto_daily = DEFAULT_AUTO_DAILY,
     safe_relpath = safe_relpath,
     format_size = format_size,
