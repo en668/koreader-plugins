@@ -1042,11 +1042,18 @@ end
 -- 開いてメタデータを読む必要があり走査が重くなるため使わない。
 -- 異常時は記録日時を優先し、記録が無い場合だけ現在時刻へ直す。
 --
--- 記録日時への復元は lfs.touch(path, target, target) で明示指定する。
+-- 記録日時への復元は lfs.touch(path, atime, target) で明示指定する。
+-- アクセス日時 (atime) は本体の「最後に読んだ日付」なので、
+-- 復元は更新日時 (mtime) だけを対象にし、atime は元の値
+-- (異常値なら読書履歴の日時) のまま変えない。以前は
+-- lfs.touch(path, target, target) で atime まで記録日時に
+-- 書き換えており、本を更新した後に最後に読んだ日が
+-- 変わってしまう原因になっていた。
 -- 任意の日時を指定する utime は Android の外部ストレージで
 -- 権限エラー (EPERM) になりやすいが、記録がある場合に現在時刻へ
 -- 勝手に落とすことはしない。記録が無い場合の現在時刻修正では、
--- まず lfs.touch(path) (引数なし = 現在時刻) を試し、次に明示指定する。
+-- まず atime を保った明示指定を試し、駄目なら lfs.touch(path)
+-- (引数なし = 現在時刻) の後に atime だけ戻し直す。
 -- SDカード上で実際に効くかは端末依存のため、直せなかった件数を
 -- 正直に表示する。
 ----------------------------------------------------------------------
@@ -1087,8 +1094,9 @@ end
 --   path, mtime, size, name, hash, recorded_at, last_seen
 -- }
 -- 正常な日時だけを記録し、異常値では決して上書きしない。
--- 内容が同じ (partial_md5 とサイズが同じ) のに日時だけが記録と
--- 大きく違う場合は、未来/過去へのずれとして復元対象にする。
+-- 内容が同じ (partial_md5 とサイズが同じ) のに日時だけが記録より
+-- 大きく古い場合は、過去へのずれとして復元対象にする。
+-- 記録より新しい正常な日時は本の更新とみなして記録を更新する。
 -- 内容が変わった正常な更新は新しい日時で記録を更新する。
 ----------------------------------------------------------------------
 
@@ -1414,10 +1422,15 @@ function FixEpubDates:classifyAndRecordFile(path, name, mtime, size, now)
     end
 
     if existing and valid_record_mtime(self, existing.mtime, now)
-            and math.abs(mtime - existing.mtime) > DATE_RECORD_TOLERANCE
+            and mtime < existing.mtime - DATE_RECORD_TOLERANCE
             and existing.size == size and existing.hash and hash
             and existing.hash == hash then
-        -- 内容は同じなのに日時だけ未来/過去へずれている。
+        -- 内容は同じなのに日時だけ過去へずれている。
+        -- 記録より新しい正常な日時は、Koofr更新等で本が
+        -- 更新された形と区別できないため、復元対象にせず
+        -- 下の recordNormalDate で記録を新しい日時へ更新する。
+        -- (以前は新しい日時も復元対象にして、更新直後の
+        --  mtime と最後に読んだ日付を巻き戻していた)
         return {
             path = path, name = name, mtime = mtime, size = size,
             hash = hash, reason = "記録した日時と異なる",
@@ -1443,8 +1456,9 @@ function FixEpubDates:classifyAndRecordFile(path, name, mtime, size, now)
             end
             local old_record, old_key =
                 self:chooseDateRecord(missing_keys, now, false)
-            if old_record and math.abs(mtime - old_record.mtime)
-                    > DATE_RECORD_TOLERANCE then
+            if old_record
+                    and mtime < old_record.mtime
+                        - DATE_RECORD_TOLERANCE then
                 return {
                     path = path, name = name, mtime = mtime, size = size,
                     hash = hash, reason = "記録した日時と異なる",
@@ -1630,29 +1644,62 @@ function FixEpubDates:confirmResetDateRecords()
     })
 end
 
+-- 守るべきアクセス日時 (atime = 最後に読んだ日付) を返す。
+-- 現在の atime が正常ならそれをそのまま守る。atime 自体が
+-- 異常値 (1997年・未来等) の場合は読書履歴の日時を使う。
+-- どちらも無ければ nil (呼び出し側で修正先の日時を使う)。
+function FixEpubDates:preservedAtime(path, now)
+    now = now or os.time()
+    local atime = lfs.attributes(path, "access")
+    if type(atime) == "number"
+            and not self:abnormalMtime(atime, now) then
+        return atime
+    end
+    local ok, ReadHistory = pcall(require, "readhistory")
+    if ok and type(ReadHistory) == "table"
+            and type(ReadHistory.hist) == "table" then
+        local real = canonical(path)
+        for _, v in ipairs(ReadHistory.hist) do
+            if type(v) == "table" and type(v.file) == "string"
+                    and (v.file == path or v.file == real
+                        or canonical(v.file) == real)
+                    and type(v.time) == "number"
+                    and not self:abnormalMtime(v.time, now) then
+                return v.time
+            end
+        end
+    end
+    return nil
+end
+
 -- 1ファイルの異常な日時を直す。記録日時があればそれを優先し、
--- 無い場合だけ現在時刻へ直す。
+-- 無い場合だけ現在時刻へ直す。直すのは更新日時 (mtime) だけで、
+-- アクセス日時 (atime = 最後に読んだ日付) は変えない。
 -- 戻り値: ok, changed, source ("record"/"now"/"none"), actual_mtime
 function FixEpubDates:fixAbnormalMtime(path, now, recorded_mtime)
     now = now or os.time()
     local mtime = lfs.attributes(path, "modification")
     local current_bad = self:abnormalMtime(mtime, now)
+    -- 記録より新しい正常な日時は本の更新とみなし、巻き戻さない。
     local discrepancy = recorded_mtime
         and valid_record_mtime(self, recorded_mtime, now)
         and type(mtime) == "number"
-        and math.abs(mtime - recorded_mtime) > DATE_RECORD_TOLERANCE
+        and mtime < recorded_mtime - DATE_RECORD_TOLERANCE
     if not current_bad and not discrepancy then
         return true, false, "none", mtime
     end
     if type(lfs.touch) ~= "function" then
         return false, false, recorded_mtime and "record" or "now", mtime
     end
+    local atime = self:preservedAtime(path, now)
     if recorded_mtime
             and valid_record_mtime(self, recorded_mtime, now) then
-        -- 記録がある場合は記録日時だけを指定する。
+        -- 記録がある場合は mtime だけ記録日時へ戻し、
+        -- atime は元の最後に読んだ日付のままにする。
         -- 失敗しても現在時刻へは落とさない。
         pcall(function()
-            return lfs.touch(path, recorded_mtime, recorded_mtime)
+            return lfs.touch(path, atime or recorded_mtime,
+                recorded_mtime)
         end)
         mtime = lfs.attributes(path, "modification")
         if type(mtime) == "number"
@@ -1664,13 +1711,23 @@ function FixEpubDates:fixAbnormalMtime(path, now, recorded_mtime)
             path, recorded_mtime, mtime)
         return false, false, "record", mtime
     end
-    -- 記録が無い場合のみ現在時刻へ。まず引数なし
-    -- (Android外部ストレージでも通りやすい形)、次に明示指定を試す。
-    pcall(function() return lfs.touch(path) end)
+    -- 記録が無い場合のみ現在時刻へ。まず atime を保った明示指定を
+    -- 試し、駄目なら引数なし (Android外部ストレージでも通りやすい
+    -- 形) で直してから atime だけ戻し直す。
+    pcall(function()
+        return lfs.touch(path, atime or now, now)
+    end)
     mtime = lfs.attributes(path, "modification")
     if self:abnormalMtime(mtime, os.time()) then
-        pcall(function() return lfs.touch(path, now, now) end)
+        pcall(function() return lfs.touch(path) end)
         mtime = lfs.attributes(path, "modification")
+        if atime and type(mtime) == "number"
+                and not self:abnormalMtime(mtime, os.time()) then
+            pcall(function()
+                return lfs.touch(path, atime, mtime)
+            end)
+            mtime = lfs.attributes(path, "modification")
+        end
     end
     if self:abnormalMtime(mtime, os.time()) then
         logger.warn("FixEpubDates: mtime fix failed", path, mtime)

@@ -1,11 +1,19 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.9
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.10
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
 Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
 (https://app.koofr.net/dav/) 配下に見える場合は、そのフォルダを
 対象に選ぶことでGoogle Drive上のEPUBを直接取り込める。
+
+v0.6.10 の変更 (本を更新すると最後に読んだ日が変わる実機報告への
+対応。EPUBの異常な日時を修正側の復元が atime まで書き換えていた
+のが主因で、そちらも修正済み):
+  - 日時 (atime = 最後に読んだ日付、mtime = クラウド側更新日時)
+    は置き換え前に一時ファイルへ付けてから rename する形にし、
+    置き換え後に日時が付いているか確かめて、ずれていれば
+    付け直す。直らない場合は失敗件数として表示する。
 
 v0.6.9 の変更 (カイの指示で自動更新を1日1回までにし、
 更新方法の軽量化も見直した):
@@ -3029,35 +3037,55 @@ function KoofrSync:_completeDownload(state, f, part)
         state.deferred = state.deferred + 1
         return
     end
-    -- .partは保存先と同じフォルダにあるため、renameで原子的に
-    -- 置き換わる。先に元ファイルを消すと、rename失敗時に元の
-    -- ファイルまで失うので消さない。
     -- 置き換え前の日時を控える。アクセス日時 (atime) は本体の
     -- 「最後に読んだ日付」なので、更新で書き換えてはいけない。
     local old_attr = lfs.attributes(f.local_path)
+    local atime = history_last_read_time(f.local_path, state)
+    if type(atime) ~= "number" or atime <= 0
+            or atime > os.time() + 86400 then
+        atime = nil
+    end
+    if not atime and old_attr and old_attr.access
+            and old_attr.access > 0 then
+        atime = old_attr.access
+    end
+    -- 新規の本は従来どおりクラウド側の更新日時を付ける
+    atime = atime or f.mtime or os.time()
+    -- 更新日時 (mtime) はクラウド側の更新日時にする。
+    -- ファイルブラウザや著書一覧の「更新日」表示と、
+    -- 次回の更新判定はこの日時を使うため。
+    local mtime = f.mtime
+        or (old_attr and old_attr.modification) or os.time()
+    local function touch_dates(path)
+        if not lfs.touch then return false end
+        local ok, result = pcall(lfs.touch, path, atime, mtime)
+        return ok and result and true or false
+    end
+    -- 日時は置き換え前に .part へ付けておく。rename では
+    -- 日時が変わらないため、置き換え後の touch が失敗しても
+    -- 最後に読んだ日付が更新日に化けない。
+    touch_dates(part)
+    -- .partは保存先と同じフォルダにあるため、renameで原子的に
+    -- 置き換わる。先に元ファイルを消すと、rename失敗時に元の
+    -- ファイルまで失うので消さない。
     local renamed, rerr = os.rename(part, f.local_path)
     if renamed then
         state.downloaded = state.downloaded + 1
         state.records[f.rel] = { size = f.size,
             mtime = f.mtime, etag = f.etag }
         state.records_dirty = true
-        if lfs.touch then
-            local atime = history_last_read_time(
-                f.local_path, state)
-            if not atime and old_attr and old_attr.access
-                    and old_attr.access > 0 then
-                atime = old_attr.access
-            end
-            -- 新規の本は従来どおりクラウド側の更新日時を付ける
-            atime = atime or f.mtime or os.time()
-            -- 更新日時 (mtime) はクラウド側の更新日時にする。
-            -- ファイルブラウザや著書一覧の「更新日」表示と、
-            -- 次回の更新判定はこの日時を使うため。
-            local mtime = f.mtime
-                or (old_attr and old_attr.modification) or os.time()
-            local ok_touch = pcall(lfs.touch, f.local_path,
-                atime, mtime)
-            if not ok_touch then
+        -- 日時が付いているか確かめ、ずれていれば付け直す
+        -- (FAT の2秒丸めは許容)。直らなければ失敗件数に出す。
+        local function dates_ok()
+            local a = lfs.attributes(f.local_path)
+            return a and type(a.access) == "number"
+                and type(a.modification) == "number"
+                and math.abs(a.access - atime) <= 2
+                and math.abs(a.modification - mtime) <= 2
+        end
+        if not dates_ok() then
+            touch_dates(f.local_path)
+            if not dates_ok() then
                 state.date_restore_failed =
                     (state.date_restore_failed or 0) + 1
             end
