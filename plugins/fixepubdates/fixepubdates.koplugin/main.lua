@@ -37,6 +37,10 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 従来表示または%表示にフォールバックする。表示の差し替えに
 失敗しても本体表示のままになる。
 
+あわせて、本のフォルダに残る余計なキャッシュ・残骸・同期
+コンフリクトを、確認してから消す掃除もできる。書籍設定本体
+(metadata.*.lua) や用途不明のJSON、本体が無い/新しいものは消さない。
+
 他のプラグインへの依存はない。対象フォルダはホームフォルダ、
 追加で指定したフォルダ、開いている本のフォルダ。
 
@@ -259,6 +263,12 @@ function FixEpubDates:addToMainMenu(menu_items)
                 text = "話数表示の診断",
                 callback = function()
                     self:showEpisodeDisplayDiagnostics()
+                end,
+            },
+            {
+                text = "余計なキャッシュ・コンフリクトを掃除",
+                callback = function()
+                    self:confirmCleanup()
                 end,
             },
             {
@@ -4022,6 +4032,582 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     end
 end
 
+
+
+----------------------------------------------------------------------
+-- 余計なキャッシュ・コンフリクトの掃除
+--
+-- 本のフォルダに残る残骸だけを、確認してから消す。
+-- 残すもの (消さない):
+--  - metadata.<拡張子>.lua 本体 (読書位置・表示設定・栞等。
+--    消すと位置や設定が失われるため絶対に消さない)
+--  - custom_metadata.lua、表紙画像等 .sdr 内の他のファイル
+--  - 用途不明のJSON (他アプリ/プラグインの同期データの可能性)
+--  - 本体が見つからない書籍設定・.old・コンフリクト
+--    (本を移動/改名しただけの可能性があり、最新版かもしれない)
+--  - 本体より新しい .old / コンフリクト (最新版の可能性)
+--  - 内容が本体と違う複製らしいファイル ((1) 等)
+--  - 24時間以内の、一時ファイル (.part 等。同期・取得中の可能性)
+-- 消すもの (確認画面で件数と種類別内訳を見せてから):
+--  - 本体 metadata.*.lua が空でなく本体の方が新しい/同じ .old
+--  - 24時間以上前の一時ファイル (.part/.tmp/.temp/.download 等)
+--  - 明示的なコンフリクト名で、本体が存在し本体より新しくないもの
+--  - 本体とサイズ・partialMD5 が一致する複製 ((1)、コピー等)
+--  - 空 (0バイト) のJSON、.DS_Store / Thumbs.db 等のOS残骸
+--  - 空の .sdr フォルダ (掃除で空になったものを含む)
+----------------------------------------------------------------------
+
+local CLEANUP_LABELS = {
+    old_backup = "書籍設定の旧バックアップ（.old）",
+    temp = "古い一時ファイル（.part/.tmp等）",
+    conflict = "同期コンフリクト（本体より新しくない）",
+    duplicate = "本体と同一内容の複製（(1)等）",
+    empty_json = "空のJSON",
+    os_junk = "OSの残骸（.DS_Store等）",
+    empty_sdr = "空の.sdrフォルダ",
+}
+local CLEANUP_AMBIGUOUS_LABELS = {
+    old_newer = "本体より新しい.old（残します）",
+    old_orphan = "本体が無い.old（残します）",
+    conflict_newer = "本体より新しいコンフリクト（残します）",
+    conflict_orphan = "本体が見つからないコンフリクト（残します）",
+    duplicate_diff = "内容が違う複製らしいファイル（残します）",
+    json_unknown = "用途不明のJSON（残します）",
+    temp_recent = "最近の一時ファイル（残します）",
+    orphan_sidecar = "本が見つからない書籍設定（残します）",
+    current_book = "開いている本に関係するもの（残します）",
+}
+local CLEANUP_TEMP_AGE = 24 * 60 * 60
+local CLEANUP_MAX_ENTRIES = 60000
+
+-- コンフリクト名から本体のファイル名を推定する。
+-- 明示的な印がある名前だけを対象にし、単なる (1) 等の複製は
+-- ここでは扱わない (同一内容のときだけ別判定で消す)。
+local function cleanup_conflict_base(name)
+    local lower = name:lower()
+    -- Syncthing: 名前.sync-conflict-YYYYMMDD-HHMMSS-端末.拡張子
+    local stem, ext = name:match(
+        "^(.-)%.sync%-conflict%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d%-[^.]+(%.[^.]+)$")
+    if stem then return stem .. ext end
+    stem = name:match(
+        "^(.-)%.sync%-conflict%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d%-[^.]+$")
+    if stem then return stem end
+    -- Google Drive for Desktop: 名前_conf(1).拡張子
+    stem, ext = name:match("^(.-)_conf%(%d+%)(%.[^.]+)$")
+    if stem then return stem .. ext end
+    stem = name:match("^(.-)_conf%(%d+%)$")
+    if stem then return stem end
+    -- 括弧内に conflict / conflicted / 競合 を含む形
+    -- 例: 本 (端末名's conflicted copy 2026-12-17).epub
+    --     本 (conflict).epub / 本（競合コピー）.epub
+    local pre, inside, post = name:match("^(.-)%s*%(([^)]*)%)(.*)$")
+    if pre and inside then
+        local inside_lower = inside:lower()
+        if inside_lower:find("conflict", 1, true)
+                or inside:find("競合", 1, true) then
+            return pre .. post
+        end
+    end
+    pre, inside, post = name:match("^(.-)%s*（(.*)）(.*)$")
+    if pre and inside and inside:find("競合", 1, true) then
+        return pre .. post
+    end
+    -- [Conflict] / [競合] を含む形
+    if lower:find("[conflict]", 1, true)
+            or name:find("[競合]", 1, true) then
+        local base = name:gsub("%s*%[[Cc]onflict%]", "")
+            :gsub("%s*%[競合%]", "")
+        if base ~= name then return base end
+    end
+    -- 末尾の - conflict / _conflict / 競合 (拡張子の前)
+    stem, ext = name:match("^(.-)%s*[-_]%s*[Cc]onflict(%.[^.]+)$")
+    if stem then return stem .. ext end
+    stem, ext = name:match("^(.-)%s*[-_]?%s*競合コピー?(%.[^.]+)$")
+    if stem then return stem .. ext end
+    return nil
+end
+
+-- 複製らしい名前 ((1)、コピー等) から本体のファイル名を推定する。
+local function cleanup_duplicate_base(name)
+    local stem, ext = name:match("^(.-)%s*%(%d+%)(%.[^.]+)$")
+    if stem then return stem .. ext end
+    stem, ext = name:match("^(.-)%s*（%d+）(%.[^.]+)$")
+    if stem then return stem .. ext end
+    stem, ext = name:match("^(.-)%s*[-_]%s*コピー(%.[^.]+)$")
+    if stem then return stem .. ext end
+    stem, ext = name:match("^(.-)のコピー(%.[^.]+)$")
+    if stem then return stem .. ext end
+    stem, ext = name:match("^(.-)%s*[-_]%s*[Cc]opy(%.[^.]+)$")
+    if stem then return stem .. ext end
+    return nil
+end
+
+local function cleanup_is_temp(name)
+    local lower = name:lower()
+    return lower:match("%.part$") or lower:match("%.tmp$")
+        or lower:match("%.temp$") or lower:match("%.download$")
+        or lower:match("%.crdownload$") or lower:match("%.swp$")
+        or lower:match("~$")
+end
+
+-- files: path -> {name, dir, size, mtime}
+-- dirs:  {path, name, parent, entries}
+-- hash_fn(path) -> partialMD5 文字列 or nil
+-- 戻り値: candidates (消す), ambiguous_counts (残す理由別件数)
+local function cleanup_classify(files, dirs, now, hash_fn, current_file)
+    local candidates, ambiguous = {}, {}
+    local function note_ambiguous(kind)
+        ambiguous[kind] = (ambiguous[kind] or 0) + 1
+    end
+    local function add_candidate(path, kind, base_path)
+        local info = files[path]
+        table.insert(candidates, {
+            path = path, kind = kind, base_path = base_path,
+            size = info and info.size, mtime = info and info.mtime,
+        })
+    end
+    local current_sdr
+    if current_file then
+        current_sdr = current_file .. ".sdr/"
+    end
+    for path, info in pairs(files) do
+        local name, lower = info.name, info.name:lower()
+        local in_current = current_file and (path == current_file
+            or (current_sdr and path:sub(1, #current_sdr) == current_sdr))
+        if lower == ".ds_store" or lower == "thumbs.db"
+                or lower == "desktop.ini" then
+            if in_current then
+                note_ambiguous("current_book")
+            else
+                add_candidate(path, "os_junk")
+            end
+        elseif lower:match("%.old$") then
+            local primary_path = path:sub(1, -5)
+            local primary = files[primary_path]
+            if in_current then
+                note_ambiguous("current_book")
+            elseif not primary or (primary.size or 0) == 0 then
+                note_ambiguous("old_orphan")
+            elseif (info.mtime or 0) > (primary.mtime or 0) then
+                note_ambiguous("old_newer")
+            else
+                add_candidate(path, "old_backup", primary_path)
+            end
+        elseif cleanup_is_temp(name) then
+            if in_current then
+                note_ambiguous("current_book")
+            elseif now - (info.mtime or now) >= CLEANUP_TEMP_AGE then
+                add_candidate(path, "temp")
+            else
+                note_ambiguous("temp_recent")
+            end
+        elseif lower:match("%.json$") then
+            if (info.size or 0) == 0 and not in_current then
+                add_candidate(path, "empty_json")
+            else
+                note_ambiguous(in_current and "current_book"
+                    or "json_unknown")
+            end
+        else
+            local base_name = cleanup_conflict_base(name)
+            local kind = "conflict"
+            if not base_name then
+                base_name = cleanup_duplicate_base(name)
+                kind = "duplicate"
+            end
+            if base_name and base_name ~= name then
+                local base_path = info.dir .. "/" .. base_name
+                local base = files[base_path]
+                if in_current or base_path == current_file then
+                    note_ambiguous("current_book")
+                elseif not base then
+                    note_ambiguous(kind == "conflict"
+                        and "conflict_orphan" or "duplicate_diff")
+                elseif kind == "conflict" then
+                    if (info.mtime or 0) > (base.mtime or 0) then
+                        note_ambiguous("conflict_newer")
+                    else
+                        add_candidate(path, "conflict", base_path)
+                    end
+                else
+                    -- 複製は本体と同一内容のときだけ消す
+                    local same = false
+                    if info.size == base.size and hash_fn then
+                        local h1, h2 = hash_fn(path), hash_fn(base_path)
+                        same = h1 ~= nil and h1 == h2
+                    end
+                    if same then
+                        add_candidate(path, "duplicate", base_path)
+                    else
+                        note_ambiguous("duplicate_diff")
+                    end
+                end
+            end
+        end
+    end
+    -- 本が見つからない .sdr (書籍設定) は消さず件数だけ出す。
+    -- 空の .sdr は消す対象にする。
+    for _, dir in ipairs(dirs) do
+        if dir.name:lower():match("%.sdr$") then
+            local book_path = dir.parent .. "/"
+                .. dir.name:sub(1, -5)
+            if dir.entries == 0 then
+                if current_file and book_path == current_file then
+                    note_ambiguous("current_book")
+                else
+                    table.insert(candidates, {
+                        path = dir.path, kind = "empty_sdr",
+                        is_dir = true,
+                    })
+                end
+            elseif not files[book_path] then
+                note_ambiguous("orphan_sidecar")
+            end
+        end
+    end
+    table.sort(candidates, function(a, b) return a.path < b.path end)
+    return candidates, ambiguous
+end
+
+-- スタブ検証用に判定だけ公開する (通常の動作には影響しない)
+FixEpubDates._cleanup_classify = cleanup_classify
+FixEpubDates._cleanup_conflict_base = cleanup_conflict_base
+FixEpubDates._cleanup_duplicate_base = cleanup_duplicate_base
+
+function FixEpubDates:confirmCleanup()
+    if self._running then
+        showInfo("日時・進捗の検出・修正を実行中です。終わるまでお待ちください。", 3)
+        return
+    end
+    local roots = self:dateFixRoots()
+    if #roots == 0 then
+        showInfo("走査するフォルダが決まっていません。\n"
+            .. "ファイルブラウザでホームフォルダを設定するか、\n"
+            .. "「対象フォルダを追加」で指定してください。", 6)
+        return
+    end
+    local lines = {
+        "対象フォルダ配下の、余計なキャッシュ・残骸・",
+        "同期コンフリクトを調べて、確認してから消します。",
+        "",
+        "消すもの: 本体より新しくない.old、古い一時ファイル、",
+        "本体があって本体より新しくないコンフリクト、",
+        "本体と同一内容の複製、空のJSON、OSの残骸、空の.sdr。",
+        "",
+        "消さないもの: metadata.*.lua 本体（読書位置・設定）、",
+        "用途不明のJSON、本体が無い/本体より新しいもの、",
+        "内容が違う複製、最近の一時ファイル。",
+        "判断がつかないものは件数だけ表示して残します。",
+        "",
+        "対象フォルダ:",
+    }
+    for _, dir in ipairs(roots) do
+        table.insert(lines, "・" .. dir)
+    end
+    table.insert(lines, "")
+    table.insert(lines, "この画面ではまだ消しません。")
+    table.insert(lines, "実行中は進捗が表示され、画面タップで中止できます。")
+    UIManager:show(ConfirmBox:new{
+        text = table.concat(lines, "\n"),
+        ok_text = "調べる",
+        ok_callback = function() self:runCleanup(roots) end,
+    })
+end
+
+function FixEpubDates:runCleanup(roots)
+    self._running = true
+    local cancelled = false
+    local function request_cancel() cancelled = true end
+    self:showInputShield(request_cancel)
+    local finished = false
+    local function finish(text)
+        if finished then return end
+        finished = true
+        self._running = false
+        if self._input_shield then
+            self._input_shield.on_cancel = nil
+        end
+        self:hideInputShield()
+        self:refreshFileBrowser()
+        if text then showInfo(text) end
+    end
+    local function guard(fn)
+        return function(...)
+            local ok, err = pcall(fn, ...)
+            if not ok then
+                logger.warn("FixEpubDates: cleanup error", err)
+                finish("掃除中にエラーが発生しました。\n"
+                    .. "もう一度実行してください。\n"
+                    .. tostring(err))
+            end
+        end
+    end
+
+    local files, dirs, seen_dirs = {}, {}, {}
+    local entries_seen, truncated = 0, false
+    local stack = {}
+    for i = #roots, 1, -1 do
+        table.insert(stack, { dir = roots[i], depth = 0 })
+    end
+    local progress = ProgressReporter:new(
+        "余計なファイルを調べています…", nil, "件")
+    progress.cancelable = true
+    progress.on_render = function() self:raiseInputShield() end
+    self:raiseInputShield()
+
+    local function counts_lines(candidates, ambiguous)
+        local by_kind = {}
+        for _, item in ipairs(candidates) do
+            by_kind[item.kind] = (by_kind[item.kind] or 0) + 1
+        end
+        local lines = {}
+        local kinds = {}
+        for kind in pairs(by_kind) do table.insert(kinds, kind) end
+        table.sort(kinds)
+        for _, kind in ipairs(kinds) do
+            table.insert(lines, string.format("・%s: %d 件",
+                CLEANUP_LABELS[kind] or kind, by_kind[kind]))
+        end
+        local amb_kinds = {}
+        for kind in pairs(ambiguous) do
+            table.insert(amb_kinds, kind)
+        end
+        table.sort(amb_kinds)
+        if #amb_kinds > 0 then
+            table.insert(lines, "")
+            table.insert(lines, "判断がつかないため残すもの:")
+            for _, kind in ipairs(amb_kinds) do
+                table.insert(lines, string.format("・%s: %d 件",
+                    CLEANUP_AMBIGUOUS_LABELS[kind] or kind,
+                    ambiguous[kind]))
+            end
+        end
+        if truncated then
+            table.insert(lines,
+                "※ 件数が多いため途中で打ち切りました。")
+        end
+        return lines
+    end
+
+    local function deletePhase(candidates, ambiguous)
+        local del_progress = ProgressReporter:new(
+            "余計なファイルを消しています…", #candidates, "件")
+        del_progress.cancelable = true
+        del_progress.on_render = function()
+            self:raiseInputShield()
+        end
+        self:showInputShield(request_cancel)
+        self:raiseInputShield()
+        local index, deleted, failed, skipped = 1, 0, 0, 0
+        local first_error
+        local function step()
+            local slice_start = now_seconds()
+            local did = 0
+            while index <= #candidates and not cancelled
+                    and (did == 0
+                        or now_seconds() - slice_start
+                            < SLICE_SECONDS) do
+                local item = candidates[index]
+                del_progress:update(index - 1)
+                -- 走査後に変わっていたら消さない
+                local attr = lfs.attributes(item.path)
+                local unchanged = attr
+                    and (item.is_dir
+                        or (attr.size == item.size
+                            and attr.modification == item.mtime))
+                if item.base_path and not is_file(item.base_path) then
+                    unchanged = false
+                end
+                if not unchanged then
+                    skipped = skipped + 1
+                else
+                    local ok, err
+                    if item.is_dir then
+                        ok, err = lfs.rmdir(item.path)
+                    else
+                        ok, err = os.remove(item.path)
+                    end
+                    if ok then
+                        deleted = deleted + 1
+                    else
+                        failed = failed + 1
+                        if not first_error then
+                            first_error = tostring(err)
+                        end
+                    end
+                end
+                index = index + 1
+                did = did + 1
+            end
+            del_progress:update(index - 1)
+            if index <= #candidates and not cancelled then
+                schedule_next(guard(step))
+                return
+            end
+            del_progress:close()
+            local lines = {
+                string.format("消した件数: %d 件", deleted),
+            }
+            if failed > 0 then
+                table.insert(lines, string.format(
+                    "消せなかった件数: %d 件", failed))
+                if first_error then
+                    table.insert(lines, "エラー例: " .. first_error)
+                end
+            end
+            if skipped > 0 then
+                table.insert(lines, string.format(
+                    "走査後に変わっていたため見送り: %d 件", skipped))
+            end
+            if cancelled then
+                table.insert(lines, string.format(
+                    "中止しました。未処理: %d 件",
+                    math.max(#candidates - index + 1, 0)))
+            end
+            table.insert(lines, "")
+            for _, line in ipairs(counts_lines(candidates,
+                    ambiguous)) do
+                table.insert(lines, line)
+            end
+            finish(table.concat(lines, "\n"))
+        end
+        step()
+    end
+
+    local function afterScan()
+        local current_file = self.ui.document
+            and self.ui.document.file
+        local function hash_fn(path)
+            return self:partialHash(path)
+        end
+        local candidates, ambiguous = cleanup_classify(
+            files, dirs, os.time(), hash_fn, current_file)
+        if #candidates == 0 then
+            local lines = { "消すものはありませんでした。" }
+            table.insert(lines, "")
+            for _, line in ipairs(counts_lines(candidates,
+                    ambiguous)) do
+                table.insert(lines, line)
+            end
+            finish(table.concat(lines, "\n"))
+            return
+        end
+        self:hideInputShield()
+        local lines = {
+            string.format("消すもの: %d 件", #candidates),
+            "",
+        }
+        for _, line in ipairs(counts_lines(candidates, ambiguous)) do
+            table.insert(lines, line)
+        end
+        table.insert(lines, "")
+        table.insert(lines,
+            "metadata.*.lua 本体や読書位置・履歴は消しません。")
+        table.insert(lines, "まとめて消しますか？")
+        table.insert(lines, "削除中は画面タップで中止できます。")
+        UIManager:show(ConfirmBox:new{
+            dismissable = false,
+            text = table.concat(lines, "\n"),
+            ok_text = "消す",
+            cancel_text = "中止",
+            ok_callback = guard(function()
+                schedule_next(guard(function()
+                    deletePhase(candidates, ambiguous)
+                end))
+            end),
+            cancel_callback = function()
+                finish("中止しました。消していません。")
+            end,
+        })
+    end
+
+    local function scanStep()
+        local slice_start = now_seconds()
+        local done = 0
+        while #stack > 0 and not cancelled and done < 200
+                and (done == 0
+                    or now_seconds() - slice_start < SLICE_SECONDS) do
+            local top = stack[#stack]
+            if not top.iter then
+                local key = canonical(top.dir)
+                if seen_dirs[key] then
+                    table.remove(stack)
+                else
+                    seen_dirs[key] = true
+                    local ok, iter, dir_obj = pcall(lfs.dir, top.dir)
+                    if ok and iter then
+                        top.iter, top.dir_obj = iter, dir_obj
+                        top.entries = 0
+                    else
+                        table.remove(stack)
+                    end
+                end
+            else
+                local entry = top.iter(top.dir_obj)
+                done = done + 1
+                if entry == nil then
+                    local parent, name = top.dir:match(
+                        "^(.*)/([^/]+)$")
+                    if parent and name then
+                        table.insert(dirs, {
+                            path = top.dir, name = name,
+                            parent = parent,
+                            entries = top.entries or 0,
+                        })
+                    end
+                    table.remove(stack)
+                elseif entry ~= "." and entry ~= ".." then
+                    top.entries = (top.entries or 0) + 1
+                    entries_seen = entries_seen + 1
+                    if entries_seen > CLEANUP_MAX_ENTRIES then
+                        truncated = true
+                        stack = {}
+                        break
+                    end
+                    local full = top.dir .. "/" .. entry
+                    local attr = lfs.attributes(full)
+                    local mode = attr and attr.mode
+                    if mode == "directory" then
+                        -- 隠しフォルダは対象外。.sdr は名前が
+                        -- 本のファイル名+.sdr なので通常は隠しでない
+                        if top.depth < DATE_FIX_MAX_DEPTH
+                                and entry:sub(1, 1) ~= "." then
+                            table.insert(stack, {
+                                dir = full, depth = top.depth + 1,
+                            })
+                        end
+                    elseif mode == "file" then
+                        files[full] = {
+                            name = entry, dir = top.dir,
+                            size = attr.size,
+                            mtime = attr.modification,
+                        }
+                    end
+                end
+            end
+        end
+        progress:update(entries_seen)
+        if #stack > 0 and not cancelled then
+            schedule_next(guard(scanStep))
+            return
+        end
+        progress:close()
+        if cancelled then
+            finish("中止しました。消していません。")
+            return
+        end
+        schedule_next(guard(afterScan))
+    end
+    local ok_dispatch, dispatch_err = pcall(guard(scanStep))
+    if not ok_dispatch then
+        logger.warn("FixEpubDates: cleanup dispatch error",
+            dispatch_err)
+        progress:close()
+        finish("掃除を開始できませんでした。\n"
+            .. "もう一度実行してください。\n"
+            .. tostring(dispatch_err))
+    end
+end
 
 
 -- 起動時チェックの設定: "off" / "notify" (既定) / "auto"
