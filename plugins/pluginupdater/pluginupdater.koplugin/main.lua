@@ -36,7 +36,8 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
   では勝手に入れず、新しく公開されたものがある場合だけ1回知らせる。
   導入は手動の「更新を確認する」の一覧から選んで行う。
 
-ダウンロードはKOReader同梱のLuaSocket (socket.http / ssl.https)、
+ダウンロードはノンブロッキングsocketの非同期・段階実行
+(接続・TLS・送信・受信を刻み、合間にUIへ戻す)、
 zip展開はKOReader本体の ffi/archiver (libarchive、2025.08以降。
 それ以前は Device:unpackArchive) を使う。どちらも公式の
 辞書ダウンロードやReadest公式プラグインの自己更新で使われている
@@ -190,9 +191,9 @@ local AUTO_CHECK_RETRY_SECONDS = 3600
 -- ので特に短くする。手動側も通算で打ち切る。
 local AUTO_CHECK_DEADLINE_SECONDS = 15
 local AUTO_CHECK_BLOCK_TIMEOUT_SECONDS = 5
-local MANUAL_MANIFEST_DEADLINE_SECONDS = 30
-local MANUAL_MANIFEST_BLOCK_TIMEOUT_SECONDS = 10
-local ZIP_DOWNLOAD_DEADLINE_SECONDS = 120
+local MANUAL_MANIFEST_DEADLINE_SECONDS = 20
+local MANUAL_MANIFEST_BLOCK_TIMEOUT_SECONDS = 8
+local ZIP_DOWNLOAD_DEADLINE_SECONDS = 60
 local ZIP_DOWNLOAD_BLOCK_TIMEOUT_SECONDS = 15
 -- 取得・展開するデータの上限。プラグインは通常数十KB程度なので、
 -- 壊れた・想定外に大きい応答でメモリやストレージを圧迫しない
@@ -965,6 +966,318 @@ local function fetch_url(url, dest_path, opts)
     return nil, "リダイレクトが多すぎます: " .. url
 end
 
+----------------------------------------------------------------------
+-- 非同期HTTP取得 (段階実行)
+-- 同期ssl.https.requestはDNS/TLS/受信待ちでUIを塞ぎ、進捗表示の
+-- まま止まって見える。接続・TLS・送信・受信をsettimeout(0)で
+-- 小さく刻み、合間にscheduleInでUIへ戻す。全体デッドラインと
+-- 無進捗タイムアウトの両方で必ず抜け、実際のエラーを返す。
+----------------------------------------------------------------------
+local function schedule_in(delay, fn)
+    if UIManager.scheduleIn then
+        local ok, err = pcall(UIManager.scheduleIn, UIManager, delay, fn)
+        if ok then return true end
+        logger.warn("PluginUpdater: scheduleIn failed:", tostring(err))
+    end
+    return false
+end
+local function now_sec()
+    local ok, socket = pcall(require, "socket")
+    if ok and socket and socket.gettime then return socket.gettime() end
+    return os.time()
+end
+local function parse_url_async(url)
+    local scheme, host, port, path = url:match("^(https?)://([^/:]+):?(%d*)(/.*)$")
+    if not scheme then
+        scheme, host, port = url:match("^(https?)://([^/:]+):?(%d*)$")
+        path = "/"
+    end
+    if not scheme then return nil end
+    return { scheme=scheme, host=host, port=tonumber(port) or (scheme=="https" and 443 or 80), path=path }
+end
+local function trim_async(v) return (v:gsub("^%s+",""):gsub("%s+$","")) end
+
+-- opts: dest_path, max_bytes, deadline_seconds, inactivity_seconds,
+--       retries, on_stage(stage, received), on_retry(n, err)
+-- on_done(data_or_true, err)  handle.abort()
+local function async_http_get(url, opts, on_done)
+    opts = opts or {}
+    local handle = { aborted=false }
+    local started = now_sec()
+    local deadline = opts.deadline_seconds or 20
+    local inactivity = opts.inactivity_seconds or opts.block_timeout or 8
+    local max_retries = opts.retries or 1
+    local attempt = 0
+    local current_abort = nil
+    local finished = false
+    local function finish(data, err)
+        if finished then return end
+        finished = true
+        local ok, e = pcall(on_done, data, err)
+        if not ok then logger.warn("PluginUpdater: on_done failed:", tostring(e)) end
+    end
+    handle.abort = function()
+        handle.aborted = true
+        if current_abort then pcall(current_abort) end
+        if opts.dest_path then os.remove(opts.dest_path) end
+        finish(nil, "中止しました。")
+    end
+    local function start_attempt()
+        if handle.aborted or finished then return end
+        attempt = attempt + 1
+        local parsed = parse_url_async(url)
+        if not parsed then finish(nil, "URLの形式が正しくありません: "..tostring(url)) return end
+        local ok_socket, socket = pcall(require, "socket")
+        if not ok_socket or not socket or not socket.tcp then
+            finish(nil, "通信用モジュール (socket) が読み込めません。") return
+        end
+        local conn, file, stage, wrapped_done = nil, nil, "connect", false
+        local send_data, send_pos = nil, 1
+        local recv_buf, head_done, code, headers = "", false, nil, nil
+        local chunks, received, content_remaining, chunked_state = {}, 0, nil, nil
+        local chunk_buf, chunk_remaining = "", 0
+        local last_progress = now_sec()
+        local redirects = opts._redirects or 0
+        local function cleanup()
+            if file then pcall(function() file:close() end) file=nil end
+            if conn then pcall(function() conn:close() end) conn=nil end
+        end
+        local function fail(err, retryable)
+            if stage=="done" or finished then return end
+            stage="done" cleanup()
+            if opts.dest_path then os.remove(opts.dest_path) end
+            if retryable and not handle.aborted and attempt <= max_retries
+                    and now_sec()-started < deadline then
+                if opts.on_retry then pcall(opts.on_retry, attempt, err) end
+                if schedule_in(1, start_attempt) then return end
+            end
+            finish(nil, err)
+        end
+        current_abort = function()
+            stage="done" cleanup()
+        end
+        local function succeed()
+            if stage=="done" then return end
+            stage="done" cleanup()
+            if code and code>=200 and code<300 then
+                if opts.dest_path then finish(true) else finish(table.concat(chunks)) end
+            else
+                if opts.dest_path then os.remove(opts.dest_path) end
+                local body = table.concat(chunks)
+                local detail = trim_async(body:gsub("<[^>]+>"," ")):sub(1,200)
+                finish(nil, "取得に失敗しました (HTTP "..tostring(code).."): "..url..(detail~="" and ("\n"..detail) or ""))
+            end
+        end
+        local deliver
+        local function feed_chunked(data)
+            chunk_buf = chunk_buf .. data
+            while true do
+                if chunked_state=="size" then
+                    local e = chunk_buf:find("\r\n",1,true)
+                    if not e then
+                        if #chunk_buf>8192 then fail("chunked応答の行が長すぎます") end
+                        return stage=="done"
+                    end
+                    local line = chunk_buf:sub(1,e-1); chunk_buf=chunk_buf:sub(e+2)
+                    local size = tonumber(line:match("^%s*(%x+)"),16)
+                    if not size then fail("chunked応答の解析に失敗しました: "..line:sub(1,80)) return true end
+                    if size==0 then chunked_state="trailer" else chunk_remaining=size chunked_state="data" end
+                elseif chunked_state=="data" then
+                    if #chunk_buf==0 then return false end
+                    local take = math.min(#chunk_buf, chunk_remaining, 8192)
+                    if not deliver(chunk_buf:sub(1,take)) then return true end
+                    chunk_buf=chunk_buf:sub(take+1); chunk_remaining=chunk_remaining-take
+                    if chunk_remaining==0 then chunked_state="crlf" end
+                elseif chunked_state=="crlf" then
+                    if #chunk_buf<2 then return false end
+                    chunk_buf=chunk_buf:sub(3); chunked_state="size"
+                else -- trailer
+                    local e = chunk_buf:find("\r\n",1,true)
+                    if not e then return false end
+                    local line = chunk_buf:sub(1,e-1); chunk_buf=chunk_buf:sub(e+2)
+                    if line=="" then succeed() return true end
+                end
+            end
+        end
+        deliver = function(data)
+            if #data==0 then return true end
+            received = received + #data
+            if received > (opts.max_bytes or MAX_ZIP_BYTES) then
+                fail("取得したデータが大きすぎます (上限 "..tostring(opts.max_bytes or MAX_ZIP_BYTES).." バイト): "..url)
+                return false
+            end
+            last_progress = now_sec()
+            if opts.on_stage then pcall(opts.on_stage, "recv", received) end
+            if opts.dest_path then
+                if not file then
+                    file = io.open(opts.dest_path, "wb")
+                    if not file then fail("保存先ファイルを開けません: "..opts.dest_path) return false end
+                end
+                local okw, werr = file:write(data)
+                if not okw then fail("保存先へ書き込めません: "..tostring(werr)) return false end
+            else
+                chunks[#chunks+1]=data
+            end
+            return true
+        end
+        local feed
+        feed = function(data)
+            if not head_done then
+                recv_buf = recv_buf .. data
+                local e = recv_buf:find("\r\n\r\n",1,true)
+                if not e then
+                    if #recv_buf>65536 then fail("応答ヘッダが大きすぎます") return true end
+                    return false
+                end
+                local head = recv_buf:sub(1,e-1); local rest = recv_buf:sub(e+4); recv_buf=""
+                code = tonumber(head:match("^HTTP/%d%.%d%s+(%d+)"))
+                headers = {}
+                for line in head:gmatch("[^\r\n]+") do
+                    local k,v = line:match("^([^:]+):%s*(.*)$")
+                    if k then headers[k:lower()]=trim_async(v) end
+                end
+                if not code then fail("応答を解釈できません: "..head:sub(1,120)) return true end
+                head_done=true; last_progress=now_sec()
+                local loc = headers["location"]
+                if loc and code>=300 and code<400 then
+                    if redirects>=5 then fail("リダイレクトが多すぎます: "..url) return true end
+                    stage="done" cleanup()
+                    local next_opts={} for k,v in pairs(opts) do next_opts[k]=v end
+                    next_opts._redirects=redirects+1
+                    next_opts.deadline_seconds=math.max(1, deadline-(now_sec()-started))
+                    local next_url = resolve_url(url, loc)
+                    local h = async_http_get(next_url, next_opts, function(d,err) finish(d,err) end)
+                    current_abort = h.abort
+                    handle.abort = function() handle.aborted=true h.abort() end
+                    return true
+                end
+                local te = (headers["transfer-encoding"] or ""):lower()
+                if te:find("chunked",1,true) then chunked_state="size"
+                elseif headers["content-length"] then content_remaining=tonumber(headers["content-length"]) end
+                if content_remaining and content_remaining>(opts.max_bytes or MAX_ZIP_BYTES) then
+                    fail("取得したデータが大きすぎます (上限 "..tostring(opts.max_bytes or MAX_ZIP_BYTES).." バイト): "..url) return true
+                end
+                if rest~="" then return feed(rest) end
+                if content_remaining==0 then succeed() return true end
+                return false
+            end
+            if chunked_state then return feed_chunked(data)
+            elseif content_remaining then
+                local take=math.min(#data, content_remaining)
+                if not deliver(data:sub(1,take)) then return true end
+                content_remaining=content_remaining-take
+                if content_remaining<=0 then succeed() return true end
+                return false
+            else
+                return not deliver(data)
+            end
+        end
+        local function build_request()
+            local lines={ "GET "..parsed.path.." HTTP/1.1",
+                "Host: "..parsed.host..(parsed.port~=(parsed.scheme=="https" and 443 or 80) and (":"..parsed.port) or ""),
+                "User-Agent: KOReader-PluginUpdater/1.9", "Connection: close" }
+            return table.concat(lines,"\r\n").."\r\n\r\n"
+        end
+        local step
+        step = function()
+            if handle.aborted or finished or stage=="done" then return end
+            local ok_step, step_err = pcall(function()
+                if now_sec()-started > deadline then
+                    fail("通信が時間内に終わりませんでした ("..tostring(deadline).."秒): "..url, false) return
+                end
+                if now_sec()-last_progress > inactivity then
+                    fail("通信が"..tostring(inactivity).."秒以上進まなかったため中断しました (段階: "..stage.."): "..url, true) return
+                end
+                local slice_start, slice_bytes = now_sec(), 0
+                while stage~="done" and not handle.aborted do
+                    if stage=="connect" then
+                        if not conn then
+                            if opts.on_stage then pcall(opts.on_stage,"connect",received) end
+                            local ok_tcp, tcp = pcall(socket.tcp)
+                            if not ok_tcp or not tcp then fail("ソケットを作れません") return end
+                            conn=tcp; pcall(conn.settimeout, conn, 0)
+                            local okc, err = conn:connect(parsed.host, parsed.port)
+                            if okc or err=="already connected" then
+                                stage = parsed.scheme=="https" and "handshake" or "send"
+                                if stage=="send" then send_data=build_request() end
+                                last_progress=now_sec()
+                            elseif err=="timeout" or err=="Operation already in progress" then break
+                            else fail("接続に失敗しました: "..tostring(err), true) return end
+                        else
+                            local writable=false
+                            if socket.select then
+                                local ok_sel,_,sendt=pcall(socket.select,nil,{conn},0)
+                                writable=ok_sel and sendt and sendt[1]==conn
+                            end
+                            local ok_peer, peer = pcall(conn.getpeername, conn)
+                            if ok_peer and peer then
+                                stage = parsed.scheme=="https" and "handshake" or "send"
+                                if stage=="send" then send_data=build_request() end
+                                last_progress=now_sec()
+                            elseif writable then fail("接続に失敗しました (相手に届きません)", true) return
+                            else break end
+                        end
+                    elseif stage=="handshake" then
+                        if not wrapped_done then
+                            if opts.on_stage then pcall(opts.on_stage,"handshake",received) end
+                            local ok_ssl, ssl = pcall(require,"ssl")
+                            if not ok_ssl or not ssl or not ssl.wrap then fail("TLS用モジュール (ssl) が読み込めません") return end
+                            local ok_wrap, wrapped, werr = pcall(ssl.wrap, conn, { mode="client", protocol="any", verify="none",
+                                options={"all","no_sslv2","no_sslv3","no_tlsv1"} })
+                            if not ok_wrap or not wrapped then fail("TLS接続を作れません: "..tostring(wrapped or werr)) return end
+                            conn=wrapped; wrapped_done=true
+                            if conn.sni then pcall(conn.sni, conn, parsed.host) end
+                            pcall(conn.settimeout, conn, 0)
+                        end
+                        local okh, herr = conn:dohandshake()
+                        if okh then stage="send"; send_data=build_request(); last_progress=now_sec()
+                        elseif herr=="wantread" or herr=="wantwrite" or herr=="timeout" then break
+                        else fail("TLSハンドシェイクに失敗しました: "..tostring(herr), true) return end
+                    elseif stage=="send" then
+                        if opts.on_stage then pcall(opts.on_stage,"send",received) end
+                        local sent, serr, partial = conn:send(send_data, send_pos)
+                        if sent then
+                            send_pos=sent+1; last_progress=now_sec()
+                            if send_pos>#send_data then stage="recv" end
+                        elseif serr=="timeout" or serr=="wantwrite" or serr=="wantread" then
+                            if partial then send_pos=partial+1 end break
+                        else fail("送信に失敗しました: "..tostring(serr), true) return end
+                    elseif stage=="recv" then
+                        local data, rerr, partial = conn:receive(8192)
+                        if data then
+                            last_progress=now_sec(); slice_bytes=slice_bytes+#data
+                            if feed(data) then return end
+                        elseif partial and #partial>0 then
+                            last_progress=now_sec(); slice_bytes=slice_bytes+#partial
+                            if feed(partial) then return end
+                            if rerr=="closed" then
+                                if head_done and not chunked_state and not content_remaining then succeed()
+                                else fail("接続が途中で切れました", true) end
+                                return
+                            end
+                            break
+                        elseif rerr=="timeout" or rerr=="wantread" or rerr=="wantwrite" then break
+                        elseif rerr=="closed" then
+                            if head_done and not chunked_state and (not content_remaining or content_remaining==0) then succeed()
+                            else fail("接続が途中で切れました", true) end
+                            return
+                        else fail("受信に失敗しました: "..tostring(rerr), true) return end
+                    end
+                    if now_sec()-slice_start>0.02 or slice_bytes>131072 then break end
+                end
+            end)
+            if not ok_step then fail("内部エラーで中断しました: "..tostring(step_err)) return end
+            if stage~="done" and not handle.aborted and not finished then
+                if not schedule_in(0.05, step) then fail("処理の再予約に失敗したため中断しました (scheduleIn)") end
+            end
+        end
+        if not schedule_in(0.01, step) then fail("処理の予約に失敗したため中断しました (scheduleIn)") end
+    end
+    start_attempt()
+    return handle
+end
+
+
 local function decode_json(text)
     local ok, rapidjson = pcall(require, "rapidjson")
     if ok and rapidjson and rapidjson.decode then
@@ -1157,111 +1470,139 @@ local function validate_staged(staging_dir, entry)
     return true
 end
 
--- 1件のプラグインを更新する。progress(label) で進捗を通知する。
--- source は { kind = "url", manifest_url = ... }。
--- 戻り値: true / nil, error_message
-function PluginUpdater:installUpdate(entry, source, progress)
+-- 1件のプラグインを段階実行で更新する。
+-- 段階: ダウンロード(非同期) → 照合 → 展開・検証 → 入れ替え。
+-- 各段階の合間にUIへ制御を戻し、進捗に段階を表示する。
+-- on_done(ok, err)。戻り値は中止用ハンドル。
+function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
     if type(source) == "string" then
         source = { kind = "url", manifest_url = source }
+    end
+    local handle = { aborted = false }
+    local function done(ok, err)
+        local ok_cb, e = pcall(on_done, ok, err)
+        if not ok_cb then logger.warn("PluginUpdater: install done failed:", tostring(e)) end
     end
     local plugins_dir = self:pluginsDir()
     local cache_dir = self:cacheDir()
     local backup_dir = self:backupDir()
     if not plugins_dir or not cache_dir or not backup_dir then
-        return nil, "KOReaderのデータフォルダが取得できません。"
+        done(nil, "KOReaderのデータフォルダが取得できません。") return handle
     end
     if not ensure_dir(plugins_dir) or not ensure_dir(cache_dir)
             or not ensure_dir(backup_dir) then
-        return nil, "必要なフォルダを作れません。"
+        done(nil, "必要なフォルダを作れません。") return handle
     end
     local zip_path = cache_dir .. "/" .. entry.name .. ".koplugin.zip"
     local staging_dir = cache_dir .. "/staging-" .. entry.name
     local target_dir = plugins_dir .. "/" .. entry.name .. ".koplugin"
-
     local zip_url = resolve_url(source.manifest_url, entry.zip_url)
-    progress(entry.fullname .. " をダウンロード中…")
-    local fetched, fetch_err = fetch_url(zip_url, zip_path, {
-        block_timeout = ZIP_DOWNLOAD_BLOCK_TIMEOUT_SECONDS,
+    local function stage(fn)
+        if handle.aborted then done(nil, "中止しました。") return end
+        if not schedule_in(0.05, function()
+            if handle.aborted then done(nil, "中止しました。") return end
+            local ok, err = pcall(fn)
+            if not ok then done(nil, tostring(err)) end
+        end) then
+            done(nil, "処理の予約に失敗しました (scheduleIn)。")
+        end
+    end
+    progress(entry.fullname .. " をダウンロード中…\n段階: 接続中")
+    local dl = async_http_get(zip_url, {
+        dest_path = zip_path,
+        inactivity_seconds = ZIP_DOWNLOAD_BLOCK_TIMEOUT_SECONDS,
         deadline_seconds = ZIP_DOWNLOAD_DEADLINE_SECONDS,
         max_bytes = MAX_ZIP_BYTES,
-    })
-    if not fetched then return nil, fetch_err end
-    -- zipは1回だけ読み、先頭確認とsha256照合で共用する。
-    -- サイズ上限はダウンロード時にも掛けているが、念のため
-    -- 読む前にも確認する。
-    local zip_size = file_size(zip_path)
-    if not zip_size or zip_size > MAX_ZIP_BYTES then
-        os.remove(zip_path)
-        return nil, "ダウンロードしたzipが大きすぎます (上限 "
-            .. tostring(MAX_ZIP_BYTES) .. " バイト)。"
+        retries = 1,
+        on_stage = function(st, received)
+            progress(string.format("%s をダウンロード中…\n段階: %s / %.1f MB受信",
+                entry.fullname, st, (received or 0) / 1048576))
+        end,
+        on_retry = function(n, err)
+            progress(entry.fullname .. " をダウンロード中…\n再試行します ("
+                .. n .. "回目)\n" .. tostring(err))
+        end,
+    }, function(fetched, fetch_err)
+        if handle.aborted then os.remove(zip_path) done(nil, "中止しました。") return end
+        if not fetched then done(nil, fetch_err) return end
+        progress(entry.fullname .. " の内容を照合中…")
+        stage(function()
+            local zip_size = file_size(zip_path)
+            if not zip_size or zip_size > MAX_ZIP_BYTES then
+                os.remove(zip_path)
+                done(nil, "ダウンロードしたzipが大きすぎます (上限 "
+                    .. tostring(MAX_ZIP_BYTES) .. " バイト)。") return
+            end
+            local data = read_file(zip_path)
+            if not data then
+                os.remove(zip_path)
+                done(nil, "ダウンロードしたzipが読めません。") return
+            end
+            if looks_like_html(data) then
+                os.remove(zip_path)
+                done(nil, "zipではなくWebページが返りました: " .. zip_url) return
+            end
+            if data:sub(1, 2) ~= "PK" then
+                os.remove(zip_path)
+                done(nil, "ダウンロードしたファイルがzipではありません。") return
+            end
+            if entry.sha256 then
+                progress(entry.fullname .. " のハッシュを照合中…")
+                local digest = sha256_hex(data)
+                if digest ~= entry.sha256 then
+                    os.remove(zip_path)
+                    done(nil, "sha256が一致しません。更新を中止しました。\n"
+                        .. "期待値: " .. entry.sha256 .. "\n実際: " .. digest)
+                    return
+                end
+            end
+            data = nil
+            progress(entry.fullname .. " を展開・検証中…")
+            stage(function()
+                local extracted, extract_err = extract_zip(zip_path, staging_dir, entry.name)
+                if not extracted then os.remove(zip_path) done(nil, extract_err) return end
+                local valid, valid_err = validate_staged(staging_dir, entry)
+                if not valid then
+                    remove_tree(staging_dir); os.remove(zip_path)
+                    done(nil, valid_err) return
+                end
+                progress(entry.fullname .. " を入れ替え中…")
+                stage(function()
+                    local backup_path
+                    if is_dir(target_dir) then
+                        backup_path = backup_dir .. "/" .. entry.name
+                            .. ".koplugin.bak-" .. os.date("%Y%m%d%H%M%S")
+                        if is_dir(backup_path) then
+                            backup_path = backup_path .. "-" .. tostring(os.time() % 1000)
+                        end
+                        if not move_tree(target_dir, backup_path) then
+                            remove_tree(staging_dir)
+                            done(nil, "現在のプラグインをバックアップへ退避できません。") return
+                        end
+                    end
+                    local staged_plugin = staging_dir .. "/" .. entry.name .. ".koplugin"
+                    if not move_tree(staged_plugin, target_dir) then
+                        remove_tree(target_dir)
+                        if backup_path and is_dir(backup_path) then
+                            move_tree(backup_path, target_dir)
+                        end
+                        remove_tree(staging_dir)
+                        done(nil, "新しいプラグインを配置できませんでした。元の状態へ戻しました。")
+                        return
+                    end
+                    remove_tree(staging_dir)
+                    os.remove(zip_path)
+                    self:pruneBackups(entry.name, 2)
+                    done(true)
+                end)
+            end)
+        end)
+    end)
+    handle.abort = function()
+        handle.aborted = true
+        if dl then dl.abort() end
     end
-    local data = read_file(zip_path)
-    if not data then
-        os.remove(zip_path)
-        return nil, "ダウンロードしたzipが読めません。"
-    end
-    if looks_like_html(data) then
-        os.remove(zip_path)
-        return nil, "zipではなくWebページが返りました: " .. zip_url
-    end
-    if data:sub(1, 2) ~= "PK" then
-        os.remove(zip_path)
-        return nil, "ダウンロードしたファイルがzipではありません。"
-    end
-
-    if entry.sha256 then
-        progress(entry.fullname .. " のハッシュを照合中…")
-        local digest = sha256_hex(data)
-        if digest ~= entry.sha256 then
-            os.remove(zip_path)
-            return nil, "sha256が一致しません。更新を中止しました。\n"
-                .. "期待値: " .. entry.sha256 .. "\n"
-                .. "実際: " .. digest
-        end
-    end
-    data = nil
-
-    progress(entry.fullname .. " を展開・検証中…")
-    local extracted, extract_err = extract_zip(zip_path, staging_dir, entry.name)
-    if not extracted then
-        os.remove(zip_path)
-        return nil, extract_err
-    end
-    local valid, valid_err = validate_staged(staging_dir, entry)
-    if not valid then
-        remove_tree(staging_dir)
-        os.remove(zip_path)
-        return nil, valid_err
-    end
-
-    progress(entry.fullname .. " を入れ替え中…")
-    local backup_path
-    if is_dir(target_dir) then
-        backup_path = backup_dir .. "/" .. entry.name
-            .. ".koplugin.bak-" .. os.date("%Y%m%d%H%M%S")
-        if is_dir(backup_path) then
-            backup_path = backup_path .. "-" .. tostring(os.time() % 1000)
-        end
-        if not move_tree(target_dir, backup_path) then
-            remove_tree(staging_dir)
-            return nil, "現在のプラグインをバックアップへ退避できません。"
-        end
-    end
-    local staged_plugin = staging_dir .. "/" .. entry.name .. ".koplugin"
-    if not move_tree(staged_plugin, target_dir) then
-        -- ロールバック: 部分的に入ったものを消してバックアップを戻す
-        remove_tree(target_dir)
-        if backup_path and is_dir(backup_path) then
-            move_tree(backup_path, target_dir)
-        end
-        remove_tree(staging_dir)
-        return nil, "新しいプラグインを配置できませんでした。"
-            .. "元の状態へ戻しました。"
-    end
-    remove_tree(staging_dir)
-    os.remove(zip_path)
-    self:pruneBackups(entry.name, 2)
-    return true
+    return handle
 end
 
 -- バックアップから戻す。現在のフォルダは新しいバックアップとして残す。
@@ -1342,13 +1683,17 @@ function PluginUpdater:hideInputShield()
     end
 end
 
--- 進捗ダイアログ。同期処理の合間にラベルを差し替えて描き直す。
-function PluginUpdater:showProgress(label)
+-- 進捗ダイアログ。段階ごとにラベルを差し替えて描き直す。
+-- on_cancel がある場合はタップで中止できる。
+function PluginUpdater:showProgress(label, on_cancel)
     self:hideProgress()
     local dialog = InfoMessage:new{
-        text = label .. "\n終わるまで画面は操作できません。",
-        dismissable = false,
+        text = label .. (on_cancel
+            and "\nタップで中止できます。"
+            or "\n終わるまで画面は操作できません。"),
+        dismissable = on_cancel ~= nil,
         modal = true,
+        dismiss_callback = on_cancel,
     }
     run_state.progress_dialog = dialog
     local shown, show_err = pcall(UIManager.show, UIManager, dialog)
@@ -1363,55 +1708,50 @@ function PluginUpdater:hideProgress()
     if run_state.progress_dialog then
         local dialog = run_state.progress_dialog
         run_state.progress_dialog = nil
+        dialog.dismiss_callback = nil
         pcall(function() UIManager:close(dialog) end)
     end
 end
 
--- モーダル＋進捗付きで同期処理を実行する。
--- work(progress_fn) は結果文字列を返すか、nil, error を返す。
--- done(result, error) が終了時に呼ばれる。
--- 例外が起きてもロック・シールド・進捗は必ず解除する。
-function PluginUpdater:runWithProgress(title, work, done)
+-- 段階実行の共通枠。ロック・シールド・進捗を保持し、
+-- finish で必ず解除する。cancel は現在の段階へ伝える。
+function PluginUpdater:beginStaged(title)
     if run_state.running then
         showInfo("すでに実行中です。", 3)
-        return
+        return nil
     end
     run_state.running = true
-    local function cleanup()
+    local ctx = { cancelled = false, cancel_fn = nil, label = title }
+    local ok_setup, setup_err = pcall(function()
+        self:showInputShield()
+        self:showProgress(title, function()
+            ctx.cancelled = true
+            if ctx.cancel_fn then pcall(ctx.cancel_fn) end
+        end)
+    end)
+    if not ok_setup then
+        run_state.running = false
+        pcall(function() self:hideProgress() end)
+        pcall(function() self:hideInputShield() end)
+        showInfo("処理を開始できませんでした。\n" .. tostring(setup_err), 6)
+        return nil
+    end
+    function ctx.progress(label)
+        ctx.label = label
+        pcall(function()
+            self:showProgress(label, function()
+                ctx.cancelled = true
+                if ctx.cancel_fn then pcall(ctx.cancel_fn) end
+            end)
+        end)
+    end
+    function ctx.finish()
+        ctx.cancel_fn = nil
         pcall(function() self:hideProgress() end)
         pcall(function() self:hideInputShield() end)
         run_state.running = false
     end
-    local function finish(result, err)
-        cleanup()
-        local ok_done, done_err = pcall(done, result, err)
-        if not ok_done then
-            logger.warn("PluginUpdater: completion handler failed:",
-                done_err)
-        end
-    end
-    local ok_setup, setup_err = pcall(function()
-        self:showInputShield()
-        self:showProgress(title)
-    end)
-    if not ok_setup then
-        finish(nil, tostring(setup_err))
-        return
-    end
-    local scheduled = defer(function()
-        local ok, result, err = pcall(work, function(label)
-            self:showProgress(label)
-        end)
-        if not ok then
-            finish(nil, tostring(result))
-        else
-            finish(result, err)
-        end
-    end)
-    if not scheduled then
-        -- 予約できなければ同期実行へ倒さず、見送って知らせる。
-        finish(nil, "処理を開始できませんでした。もう一度お試しください。")
-    end
+    return ctx
 end
 
 function PluginUpdater:essentialErrorText()
@@ -1462,26 +1802,48 @@ function PluginUpdater:currentSource()
     return { kind = "url", manifest_url = self:manifestUrl() }
 end
 
--- 更新元からマニフェスト本文を取得する。
--- 戻り値: text / nil, error_message
-function PluginUpdater:fetchManifestText(source, progress, fetch_opts)
-    progress("マニフェストを取得中…")
-    -- 既定は手動確認向け。自動確認側で短い値を渡して上書きする。
+-- 更新元からマニフェスト本文を非同期・段階実行で取得する。
+-- on_done(text, err)。戻り値は中止用ハンドル。
+function PluginUpdater:fetchManifestAsync(source, progress, fetch_opts, on_done)
     local opts = {
-        block_timeout = MANUAL_MANIFEST_BLOCK_TIMEOUT_SECONDS,
+        inactivity_seconds = MANUAL_MANIFEST_BLOCK_TIMEOUT_SECONDS,
         deadline_seconds = MANUAL_MANIFEST_DEADLINE_SECONDS,
         max_bytes = MAX_MANIFEST_BYTES,
+        retries = 1,
     }
     if type(fetch_opts) == "table" then
-        for key, value in pairs(fetch_opts) do opts[key] = value end
+        for k, v in pairs(fetch_opts) do opts[k] = v end
     end
-    local text, fetch_err = fetch_url(source.manifest_url, nil, opts)
-    if not text then return nil, fetch_err end
-    if looks_like_html(text) then
-        return nil, "マニフェストではなくWebページが返りました: "
-            .. source.manifest_url
+    local started = now_sec()
+    local stage_names = { connect="接続中", handshake="TLS接続中",
+        send="送信中", recv="受信中" }
+    local last_shown = 0
+    opts.on_stage = function(stage, received)
+        if not progress then return end
+        local t = now_sec()
+        if t - last_shown < 0.5 and stage ~= "connect" then return end
+        last_shown = t
+        progress(string.format("マニフェストを取得中…\n段階: %s / %d秒経過 / %dバイト",
+            stage_names[stage] or stage,
+            math.floor(t - started), received or 0))
     end
-    return text
+    opts.on_retry = function(n, err)
+        if progress then
+            progress(string.format(
+                "マニフェストを取得中…\n通信が止まったため再試行します (%d回目)\n%s",
+                n, tostring(err)))
+        end
+    end
+    if progress then progress("マニフェストを取得中…\n段階: 接続中 / 0秒経過") end
+    return async_http_get(source.manifest_url, opts, function(text, err)
+        if not text then on_done(nil, err) return end
+        if looks_like_html(text) then
+            on_done(nil, "マニフェストではなくWebページが返りました: "
+                .. source.manifest_url)
+            return
+        end
+        on_done(text)
+    end)
 end
 
 function PluginUpdater:init()
@@ -1683,28 +2045,45 @@ function PluginUpdater:checkForUpdates()
     local essential = self:essentialErrorText()
     if essential then showInfo(essential, 6) return end
     local source, source_err = self:currentSource()
-    if not source then
-        showInfo(source_err, 6)
-        return
-    end
-    self:runWithProgress("更新情報を取得中…", function(progress)
-        local text, fetch_err = self:fetchManifestText(source, progress)
-        if not text then return nil, fetch_err end
-        local data, decode_err = decode_json(text)
-        if not data then return nil, decode_err end
-        local entries, validate_err, order = validate_manifest(data)
-        if not entries then return nil, validate_err end
-        return { entries = entries, order = order }
-    end, function(result, err)
-        if not result then
-            showInfo("更新確認に失敗しました。\n" .. tostring(err), 8)
-            return
-        end
-        -- 手動で確認した直後に自動確認で重ねて知らせない
-        self:recordAutoCheck(os.time())
-        self:recordSeenPlugins(result.entries)
-        self:showUpdateList(result.entries, source, result.order)
-    end)
+    if not source then showInfo(source_err, 6) return end
+    local ctx = self:beginStaged("更新情報を取得中…")
+    if not ctx then return end
+    local handle = self:fetchManifestAsync(source, ctx.progress, nil,
+        function(text, fetch_err)
+            ctx.cancel_fn = nil
+            if ctx.cancelled then
+                ctx.finish()
+                showInfo("更新確認を中止しました。もう一度実行できます。", 4)
+                return
+            end
+            if not text then
+                ctx.finish()
+                showInfo("更新確認に失敗しました。\n" .. tostring(fetch_err)
+                    .. "\nもう一度「更新を確認する」を実行できます。", 8)
+                return
+            end
+            ctx.progress("マニフェストを解析中…")
+            if not schedule_in(0.05, function()
+                local data, decode_err = decode_json(text)
+                local entries, validate_err, order
+                if data then
+                    entries, validate_err, order = validate_manifest(data)
+                else validate_err = decode_err end
+                ctx.finish()
+                if not entries then
+                    showInfo("更新確認に失敗しました。\n"
+                        .. tostring(validate_err), 8)
+                    return
+                end
+                self:recordAutoCheck(os.time())
+                self:recordSeenPlugins(entries)
+                self:showUpdateList(entries, source, order)
+            end) then
+                ctx.finish()
+                showInfo("処理の予約に失敗しました。もう一度お試しください。", 6)
+            end
+        end)
+    ctx.cancel_fn = function() if handle then handle.abort() end end
 end
 
 ----------------------------------------------------------------------
@@ -1838,14 +2217,14 @@ function PluginUpdater:runAutoCheck()
         return
     end
     auto_check_state.done = true
-    -- 進捗表示は出さず、リダイレクト通算の短いデッドラインで
-    -- 静かに確認する (画面が止まる時間を最大でもこの程度に抑える)。
-    local text, fetch_err = self:fetchManifestText(source,
-        function() end, {
-            block_timeout = AUTO_CHECK_BLOCK_TIMEOUT_SECONDS,
-            deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
-            max_bytes = MAX_MANIFEST_BYTES,
-        })
+    -- 進捗表示は出さず、非同期・段階実行で静かに確認する。
+    -- 画面は止まらず、全体デッドラインで必ず抜ける。
+    self:fetchManifestAsync(source, nil, {
+        inactivity_seconds = AUTO_CHECK_BLOCK_TIMEOUT_SECONDS,
+        deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
+        max_bytes = MAX_MANIFEST_BYTES,
+        retries = 0,
+    }, function(text, fetch_err)
     local entries, validate_err, order
     if text then
         local data, decode_err = decode_json(text)
@@ -1916,6 +2295,7 @@ function PluginUpdater:runAutoCheck()
             self:runInstall(to_install, source)
         end,
     })
+    end)
 end
 
 -- 更新一覧を表示する。更新できる項目をタップすると確認のうえ更新。
@@ -2023,42 +2403,27 @@ function PluginUpdater:confirmInstall(entries, source)
 end
 
 function PluginUpdater:runInstall(entries, source)
-    self:runWithProgress("更新中…", function(progress)
-        local done, failed = {}, {}
-        for i, entry in ipairs(entries) do
-            local ok, err = self:installUpdate(entry, source,
-                function(label)
-                    progress(string.format("%d / %d 件目\n%s",
-                        i, #entries, label))
-                end)
-            if ok then
-                done[#done + 1] = entry
-            else
-                failed[#failed + 1] = entry.fullname
-                    .. ": " .. tostring(err)
-            end
-        end
-        return { done = done, failed = failed }
-    end, function(result, err)
-        if not result then
-            showInfo("処理に失敗しました。\n" .. tostring(err), 8)
-            return
-        end
+    local ctx = self:beginStaged("更新中…")
+    if not ctx then return end
+    local done_list, failed = {}, {}
+    local index = 0
+    local function finish_all()
+        ctx.finish()
         local lines = {}
-        if #result.done > 0 then
+        if #done_list > 0 then
             lines[#lines + 1] = "完了しました:"
-            for _, entry in ipairs(result.done) do
+            for _, entry in ipairs(done_list) do
                 lines[#lines + 1] = string.format("・%s %s",
                     entry.fullname, entry.version)
             end
         end
-        if #result.failed > 0 then
+        if #failed > 0 then
             lines[#lines + 1] = "失敗しました:"
-            for _, message in ipairs(result.failed) do
+            for _, message in ipairs(failed) do
                 lines[#lines + 1] = "・" .. message
             end
         end
-        if #result.done == 0 then
+        if #done_list == 0 then
             showInfo(table.concat(lines, "\n"), 10)
             return
         end
@@ -2079,7 +2444,44 @@ function PluginUpdater:runInstall(entries, source)
                 end
             end,
         })
-    end)
+    end
+    local function next_plugin()
+        index = index + 1
+        if index > #entries or ctx.cancelled then
+            if ctx.cancelled and index <= #entries then
+                failed[#failed + 1] = "中止しました（残り "
+                    .. tostring(#entries - index + 1) .. "件）"
+            end
+            finish_all()
+            return
+        end
+        local entry = entries[index]
+        local handle = self:installUpdateAsync(entry, source,
+            function(label)
+                ctx.progress(string.format("%d / %d 件目\n%s",
+                    index, #entries, label))
+            end,
+            function(ok, err)
+                ctx.cancel_fn = nil
+                if ok then
+                    done_list[#done_list + 1] = entry
+                else
+                    failed[#failed + 1] = entry.fullname
+                        .. ": " .. tostring(err)
+                end
+                -- 次のプラグインへ進む前にUIへ制御を戻す
+                if not schedule_in(0.05, next_plugin) then
+                    finish_all()
+                end
+            end)
+        ctx.cancel_fn = function()
+            if handle and handle.abort then handle.abort() end
+        end
+    end
+    if not schedule_in(0.05, next_plugin) then
+        ctx.finish()
+        showInfo("処理の予約に失敗しました。もう一度お試しください。", 6)
+    end
 end
 
 function PluginUpdater:promptRestore()
@@ -2199,6 +2601,7 @@ PluginUpdater._test = {
     max_extract_entries = MAX_EXTRACT_ENTRIES,
     max_extract_bytes = MAX_EXTRACT_BYTES,
     fetch_url = fetch_url,
+    async_http_get = async_http_get,
     extract_zip = extract_zip,
     defer = defer,
     insert_into_tools = insert_into_tools,
