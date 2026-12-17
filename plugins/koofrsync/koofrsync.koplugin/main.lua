@@ -1,5 +1,5 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.4
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.5
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
@@ -15,6 +15,20 @@ v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 進捗ポップアップを廃止し、「更新の状況」画面を作った。
     画面を閉じても更新は続く。手動実行時はこの画面が開く。
     中止手段は無い (カイの指示)。
+
+v0.6.5 の変更 (更新中に落ちた実機報告への対応。機能は変えていない):
+  - 処理の途中経過を端末に小さな記録 (チェックポイント) として
+    原子的に残すようにした。途中でアプリが落ちても、次回起動後の
+    状況画面に「前回途中で終了しました」と、最後の処理段階
+    (走査中/接続中/TLS/送信中/受信中/置き換え等)、件数、受信量、
+    最初のエラーが見える。題名やパスワードは記録しない。
+  - chunked受信の組み立てを、大きな塊でも文字列を繰り返し
+    コピーしない形に変え、受信の刻みも小さくした
+    (1回8KB、1スライス最大128KB/約20ms)。
+  - ソケット/TLSの各操作をpcallで包み、例外は実際のエラー文で
+    中断する。状況画面の刷新は表示中の時だけ・間隔を空けて行う。
+  - 済んだ分の更新記録は冊数が多くない時は1冊ごとに保存し、
+    途中で落ちても再ダウンロードを最小にする。
 
 v0.6.4 の変更 (安定性修正。機能は変えていない):
   - 実行中フラグ等の状態をモジュール共有にし、ファイルマネージャと
@@ -154,10 +168,10 @@ local MAX_FILES = 5000
 -- 非同期通信の刻み: 1スライスでUIを止める上限と、スライス間の
 -- ディレイ。Androidの「応答していません」は数秒UIが止まると出る
 -- ため、スライスは30ms程度に抑え、合間に必ず制御を戻す。
-local SLICE_BUDGET = 0.03 -- 秒
+local SLICE_BUDGET = 0.02 -- 秒
 local POLL_DELAY = 0.05 -- 秒
-local RECV_SIZE = 16384
-local SLICE_MAX_BYTES = 256 * 1024
+local RECV_SIZE = 8192
+local SLICE_MAX_BYTES = 128 * 1024
 local INACTIVITY_TIMEOUT = 45 -- 秒 (通信が全く進まない場合)
 -- PROPFIND応答の上限。1フォルダ分の一覧なので数MBあれば十分で、
 -- 異常な応答でメモリを圧迫しないようにする。
@@ -189,6 +203,8 @@ local shared = {
     aux_req = nil,
     open_path = nil, -- 現在開いている本 (読書画面のinitで更新)
     icon_name = nil, -- ⟲アイコンの判定結果 (メニュー構築で再判定しない)
+    checkpoint_loaded = false, -- 前回記録の読み込みは1起動1回
+    last_status_refresh = 0,
 }
 
 local unpack = unpack or table.unpack
@@ -410,64 +426,81 @@ end
 -- chunked transfer-encoding の逐次デコーダ。
 -- feed(data) -> done(bool), err。on_data(chunk) で本文を渡す。
 local function new_chunked_decoder(on_data)
+    -- bufにはサイズ行/トレーラ行の途中だけを保持し、本文は
+    -- 受け取った塊から直接渡す。大きなchunkでも文字列全体を
+    -- 繰り返しコピーしない (メモリとCPUの山を避ける)。
     local buf = ""
     local state = "size" -- size / data / crlf / trailer / done
     local remaining = 0
+    local crlf_left = 0
     local decoder = {}
     function decoder:feed(data)
         if state == "done" then return true end
-        buf = buf .. data
-        while true do
-            if state == "size" then
-                local line_end = buf:find("\r\n", 1, true)
+        local pos = 1
+        local len = #data
+        while pos <= len do
+            if state == "size" or state == "trailer" then
+                -- 行末の \r と \n が塊の境界で分かれた場合
+                if buf:sub(-1) == "\r"
+                        and data:sub(pos, pos) == "\n" then
+                    buf = buf:sub(1, -2) .. "\r\n"
+                    -- 下の行処理で拾えるよう、保持分を先頭に置く
+                    data = buf .. data:sub(pos + 1)
+                    buf = ""
+                    len = #data
+                    pos = 1
+                end
+                local line_end = data:find("\r\n", pos, true)
                 if not line_end then
+                    -- 行末の \r だけが次の塊に分かれる場合に備え、
+                    -- 末尾1文字を残して保持する。
+                    buf = buf .. data:sub(pos)
                     if #buf > MAX_CHUNKED_LINE then
                         return false, "chunked応答の行が長すぎます"
                     end
                     return false
                 end
-                local line = buf:sub(1, line_end - 1)
-                buf = buf:sub(line_end + 2)
-                local size = tonumber(line:match("^%s*(%x+)"), 16)
-                if not size then
-                    return false, "chunked応答の解析に失敗しました: "
-                        .. line:sub(1, 80)
-                end
-                if size == 0 then
-                    state = "trailer"
+                local line = buf .. data:sub(pos, line_end - 1)
+                buf = ""
+                pos = line_end + 2
+                if state == "trailer" then
+                    if line == "" then
+                        state = "done"
+                        return true
+                    end
                 else
-                    remaining = size
-                    state = "data"
+                    local size = tonumber(line:match("^%s*(%x+)"), 16)
+                    if not size then
+                        return false,
+                            "chunked応答の解析に失敗しました: "
+                            .. line:sub(1, 80)
+                    end
+                    if size == 0 then
+                        state = "trailer"
+                    else
+                        remaining = size
+                        state = "data"
+                    end
                 end
             elseif state == "data" then
-                if #buf == 0 then return false end
-                local take = math.min(#buf, remaining)
-                on_data(buf:sub(1, take))
-                buf = buf:sub(take + 1)
+                local take = math.min(len - pos + 1, remaining)
+                on_data(data:sub(pos, pos + take - 1))
+                pos = pos + take
                 remaining = remaining - take
-                if remaining == 0 then state = "crlf" end
+                if remaining == 0 then
+                    state = "crlf"
+                    crlf_left = 2
+                end
             elseif state == "crlf" then
-                if #buf < 2 then return false end
-                buf = buf:sub(3)
-                state = "size"
-            elseif state == "trailer" then
-                local line_end = buf:find("\r\n", 1, true)
-                if not line_end then
-                    if #buf > MAX_CHUNKED_LINE then
-                        return false, "chunked応答の行が長すぎます"
-                    end
-                    return false
-                end
-                local line = buf:sub(1, line_end - 1)
-                buf = buf:sub(line_end + 2)
-                if line == "" then
-                    state = "done"
-                    return true
-                end
+                local take = math.min(len - pos + 1, crlf_left)
+                pos = pos + take
+                crlf_left = crlf_left - take
+                if crlf_left == 0 then state = "size" end
             else
                 return true
             end
         end
+        return state == "done"
     end
     function decoder:is_done() return state == "done" end
     return decoder
@@ -536,6 +569,11 @@ local function async_http_request(req)
     local chunked = nil
     local last_progress = now_seconds()
     local redirects = req.redirects or 0
+    local function notify_stage(name)
+        if req.on_stage then
+            pcall(req.on_stage, name, received_len)
+        end
+    end
 
     local function cleanup()
         if file then pcall(function() file:close() end) file = nil end
@@ -605,6 +643,9 @@ local function async_http_request(req)
                 if not file then
                     fail("保存先ファイルを開けません: " .. req.dest_path)
                     return false
+                end
+                if file.setvbuf then
+                    pcall(file.setvbuf, file, "full", 65536)
                 end
             end
             local okw, werr = file:write(data)
@@ -779,9 +820,15 @@ local function async_http_request(req)
                         return
                     end
                     conn = tcp
-                    conn:settimeout(0)
+                    notify_stage("connect")
+                    pcall(conn.settimeout, conn, 0)
                     -- 名前解決だけはここで短く止まることがある
-                    local okc, err = conn:connect(parsed.host, parsed.port)
+                    local ok_call, okc, err = pcall(conn.connect,
+                        conn, parsed.host, parsed.port)
+                    if not ok_call then
+                        fail("接続に失敗しました: " .. tostring(okc))
+                        return
+                    end
                     if okc then
                         stage = parsed.scheme == "https"
                             and "handshake" or "send"
@@ -812,7 +859,8 @@ local function async_http_request(req)
                             nil, { conn }, 0)
                         writable = ok_sel and sendt and sendt[1] == conn
                     end
-                    local peer = conn:getpeername()
+                    local ok_peer, peer = pcall(conn.getpeername, conn)
+                    if not ok_peer then peer = nil end
                     if peer then
                         stage = parsed.scheme == "https"
                             and "handshake" or "send"
@@ -829,18 +877,25 @@ local function async_http_request(req)
                 end
             elseif stage == "handshake" then
                 if not handle._wrapped then
+                    notify_stage("handshake")
                     local ok_ssl, ssl = pcall(require, "ssl")
                     if not ok_ssl or not ssl or not ssl.wrap then
                         fail("TLS用モジュール (ssl) が読み込めません")
                         return
                     end
-                    local wrapped, werr = ssl.wrap(conn, {
+                    local ok_wrap, wrapped, werr = pcall(ssl.wrap,
+                        conn, {
                         mode = "client",
                         protocol = "any",
                         verify = "none",
                         options = { "all", "no_sslv2", "no_sslv3",
                             "no_tlsv1" },
                     })
+                    if not ok_wrap then
+                        fail("TLS接続を作れません: "
+                            .. tostring(wrapped))
+                        return
+                    end
                     if not wrapped then
                         fail("TLS接続を作れません: " .. tostring(werr))
                         return
@@ -848,9 +903,14 @@ local function async_http_request(req)
                     conn = wrapped
                     handle._wrapped = true
                     if conn.sni then pcall(conn.sni, conn, parsed.host) end
-                    conn:settimeout(0)
+                    pcall(conn.settimeout, conn, 0)
                 end
-                local okh, herr = conn:dohandshake()
+                local ok_call, okh, herr = pcall(conn.dohandshake, conn)
+                if not ok_call then
+                    fail("TLSハンドシェイクに失敗しました: "
+                        .. tostring(okh))
+                    return
+                end
                 if okh then
                     stage = "send"
                     send_data = build_request()
@@ -864,8 +924,16 @@ local function async_http_request(req)
                     return
                 end
             elseif stage == "send" then
-                local sent, serr, partial =
-                    conn:send(send_data, send_pos)
+                if not handle._send_notified then
+                    handle._send_notified = true
+                    notify_stage("send")
+                end
+                local ok_call, sent, serr, partial = pcall(conn.send,
+                    conn, send_data, send_pos)
+                if not ok_call then
+                    fail("送信に失敗しました: " .. tostring(sent))
+                    return
+                end
                 if sent then
                     send_pos = sent + 1
                     last_progress = now_seconds()
@@ -881,7 +949,16 @@ local function async_http_request(req)
                     return
                 end
             elseif stage == "recv" then
-                local data, rerr, partial = conn:receive(RECV_SIZE)
+                if not handle._recv_notified then
+                    handle._recv_notified = true
+                    notify_stage("recv")
+                end
+                local ok_call, data, rerr, partial = pcall(conn.receive,
+                    conn, RECV_SIZE)
+                if not ok_call then
+                    fail("受信に失敗しました: " .. tostring(data), code)
+                    return
+                end
                 if data then
                     slice_bytes = slice_bytes + #data
                     if feed(data) then return end
@@ -1044,7 +1121,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.4",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.5",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -1055,7 +1132,7 @@ end
 
 -- フォルダ直下の一覧を非同期で取得する。
 -- callback(entries or nil, err)。戻り値: 中断用ハンドル
-function KoofrSync:listFolderAsync(rel, callback)
+function KoofrSync:listFolderAsync(rel, callback, on_stage)
     rel = (rel or ""):gsub("^/+", "")
     if rel ~= "" and rel:sub(-1) ~= "/" then rel = rel .. "/" end
     local url = self:baseUrl() .. encode_path(rel)
@@ -1064,6 +1141,7 @@ function KoofrSync:listFolderAsync(rel, callback)
         url = url,
         body = PROPFIND_BODY,
         max_bytes = MAX_PROPFIND_BODY,
+        on_stage = on_stage,
         headers = self:authHeaders{
             ["Depth"] = "1",
             ["Content-Type"] = "application/xml; charset=utf-8",
@@ -1106,6 +1184,122 @@ function KoofrSync:listFolderAsync(rel, callback)
 end
 
 ----------------------------------------------------------------------
+-- 途中経過の記録 (チェックポイント)
+--
+-- 更新の途中でアプリが落ちても、次回起動後の状況画面で
+-- 「どこまで進んで、どの段階で終わったか」が分かるよう、
+-- 小さな記録を原子的に残す。題名・パス・パスワードは入れない。
+----------------------------------------------------------------------
+
+local function checkpoint_path()
+    local ok, DataStorage = pcall(require, "datastorage")
+    if not ok or not DataStorage
+            or not DataStorage.getSettingsDir then
+        return nil
+    end
+    return DataStorage:getSettingsDir() .. "/koofrsync_last_run.lua"
+end
+
+local function save_checkpoint_table(t)
+    local path = checkpoint_path()
+    if not path then return false end
+    local fields = {
+        "phase", "detail", "folders_done", "found", "checked",
+        "total", "done", "downloaded", "skipped", "failed",
+        "deferred", "duplicates", "bytes", "current_size",
+        "current_received", "started_at", "updated_at",
+        "finished_at", "first_error",
+    }
+    local lines = { "return {\n" }
+    for _, k in ipairs(fields) do
+        local v = t[k]
+        if type(v) == "string" then
+            lines[#lines + 1] = string.format("  %s = %q,\n", k, v)
+        elseif type(v) == "number" then
+            lines[#lines + 1] = string.format("  %s = %s,\n",
+                k, tostring(v))
+        end
+    end
+    lines[#lines + 1] = string.format("  finished = %s,\n",
+        t.finished and "true" or "false")
+    lines[#lines + 1] = "}\n"
+    local tmp = path .. ".tmp"
+    local f = io.open(tmp, "w")
+    if not f then return false end
+    local wok = f:write(table.concat(lines))
+    local cok = f:close()
+    if not wok or cok == nil then
+        os.remove(tmp)
+        return false
+    end
+    if not os.rename(tmp, path) then
+        os.remove(tmp)
+        return false
+    end
+    return true
+end
+
+local function load_checkpoint_table()
+    local path = checkpoint_path()
+    if not path then return nil end
+    local fn = loadfile(path)
+    if not fn then return nil end
+    local ok, data = pcall(fn)
+    if ok and type(data) == "table" then return data end
+    return nil
+end
+
+-- state の途中経過を記録する。force でなければ2秒に1回まで。
+function KoofrSync:_checkpoint(state, force)
+    if not state then return end
+    local now = now_seconds()
+    if not force and state.last_checkpoint
+            and now - state.last_checkpoint < 2 then
+        return
+    end
+    state.last_checkpoint = now
+    pcall(save_checkpoint_table, {
+        phase = state.phase,
+        detail = state.detail,
+        folders_done = state.folders_done,
+        found = state.found,
+        checked = state.checked,
+        total = state.total,
+        done = state.done,
+        downloaded = state.downloaded,
+        skipped = state.skipped,
+        failed = state.failed,
+        deferred = state.deferred,
+        duplicates = state.duplicates,
+        bytes = state.bytes,
+        current_size = state.current_size,
+        current_received = state.current_received,
+        started_at = state.started_at,
+        updated_at = os.time(),
+        finished_at = state.finished_at,
+        first_error = state.first_error,
+        finished = state.finished and true or false,
+    })
+end
+
+-- 起動時に1回だけ前回の記録を読み、終わっていない記録が
+-- あれば「前回途中で終了」として状況画面へ出す。
+function KoofrSync:_loadCheckpointOnce()
+    if shared.checkpoint_loaded then return end
+    shared.checkpoint_loaded = true
+    local ok, cp = pcall(load_checkpoint_table)
+    if not ok or type(cp) ~= "table" then return end
+    if cp.finished then return end
+    if shared.syncing then return end
+    cp.phase = "crashed"
+    cp.fail_reasons = {}
+    shared.status = cp
+    logger.warn("KoofrSync: previous run did not finish:",
+        tostring(cp.detail), tostring(cp.done), "/",
+        tostring(cp.total))
+end
+
+----------------------------------------------------------------------
 -- 更新の状況 (タブ画面) と状態管理
 ----------------------------------------------------------------------
 
@@ -1128,9 +1322,27 @@ function KoofrSync:_statusLines()
         done = "完了",
         failed = "失敗・中断",
         skipped_wifi = "Wi-FiがOFFのため取得しませんでした",
+        crashed = "前回途中で終了しました (落ちた可能性)",
     }
     lines[#lines + 1] = "状態: "
         .. (phase_label[st.phase] or tostring(st.phase))
+    if st.detail then
+        lines[#lines + 1] = "段階: " .. tostring(st.detail)
+    end
+    if st.phase == "crashed" then
+        if st.current_size then
+            lines[#lines + 1] = string.format(
+                "途中の本: 受信 %.1f / %.1f MB",
+                (st.current_received or 0) / 1048576,
+                st.current_size / 1048576)
+        end
+        lines[#lines + 1] = "済んだ分は保存済みです。"
+            .. "もう一度更新すると残りから取得します。"
+        if st.updated_at then
+            lines[#lines + 1] = "最後の記録: "
+                .. os.date("%m/%d %H:%M:%S", st.updated_at)
+        end
+    end
     if st.phase == "scanning" then
         lines[#lines + 1] = string.format(
             "フォルダ %d 件確認 / EPUB %d 冊発見",
@@ -1229,6 +1441,25 @@ function KoofrSync:_refreshStatusMenu(force)
     local ok, err = pcall(function()
         local menu = shared.status_menu
         if not menu or not menu.switchItemTable then return end
+        -- 閉じた直後など、画面に出ていないメニューは触らない。
+        local stack = UIManager._window_stack
+        if type(stack) == "table" then
+            local shown = false
+            for _, w in ipairs(stack) do
+                if w.widget == menu or w == menu then
+                    shown = true
+                    break
+                end
+            end
+            if not shown then return end
+        end
+        if not force then
+            local now = now_seconds()
+            if now - (shared.last_status_refresh or 0) < 0.9 then
+                return
+            end
+            shared.last_status_refresh = now
+        end
         local sig = self:_statusSignature()
         if not force and sig and sig == shared.status_sig then
             return
@@ -1490,6 +1721,10 @@ function KoofrSync:_syncImpl(opts)
         current_req = nil,
         current_part = nil,
         finished = false,
+        detail = "走査の開始",
+        started_at = os.time(),
+        current_size = nil,
+        current_received = nil,
     }
     state.folders_seen[state.remote_root] = true
     local ok_dir, dir_result = pcall(ensure_dir, state.local_root)
@@ -1504,6 +1739,7 @@ function KoofrSync:_syncImpl(opts)
     end
     shared.syncing = true
     shared.sync_state = state
+    self:_checkpoint(state, true)
     self:_setStatus(state)
     if not state.background then
         self:showStatusTab()
@@ -1594,6 +1830,7 @@ function KoofrSync:_scanStep(state)
     if not folder then
         return self:_filterStep(state, 1)
     end
+    state.detail = "フォルダ一覧の取得"
     state.current_req = self:listFolderAsync(folder.rel,
         function(entries, err)
             if state.finished then return end
@@ -1656,13 +1893,20 @@ function KoofrSync:_scanStep(state)
                     end
                     state.found = #state.files
                 end
+                self:_checkpoint(state, false)
                 self:_setStatus(state)
+                if collectgarbage then
+                    pcall(collectgarbage, "step", 200)
+                end
                 self:_deferStep(state,
                     function() self:_scanStep(state) end)
             end)
             if not ok_cb then
                 self:_abortSync(state, cb_err)
             end
+        end, function(stage_name)
+            state.detail = "フォルダ一覧の取得 (" .. stage_name .. ")"
+            self:_checkpoint(state, false)
         end)
 end
 
@@ -1722,6 +1966,8 @@ function KoofrSync:_filterStep(state, index)
     state.total = #state.queue
     state.done = 0
     state.phase = "downloading"
+    state.detail = "ダウンロードの開始"
+    self:_checkpoint(state, true)
     self:_setStatus(state)
     if state.total == 0 then
         return self:_finish(state, false)
@@ -1757,6 +2003,11 @@ function KoofrSync:_downloadStep(state)
     local part = f.local_path .. ".part"
     os.remove(part)
     state.current_part = part
+    state.current_size = f.size
+    state.current_received = 0
+    state.detail = string.format("ダウンロード %d/%d冊目の接続",
+        (state.done or 0) + 1, state.total or 0)
+    self:_checkpoint(state, true)
     local url = self:baseUrl() .. encode_path(f.rel)
     state.current_req = async_http_request{
         method = "GET",
@@ -1764,9 +2015,23 @@ function KoofrSync:_downloadStep(state)
         headers = self:authHeaders(),
         dest_path = part,
         expected_size = f.size,
+        on_stage = function(stage_name)
+            local labels = {
+                connect = "接続中", handshake = "TLS接続中",
+                send = "送信中", recv = "受信中",
+            }
+            state.detail = string.format(
+                "ダウンロード %d/%d冊目: %s",
+                (state.done or 0) + 1, state.total or 0,
+                labels[stage_name] or stage_name)
+            self:_checkpoint(state, false)
+        end,
         on_bytes = function(n)
             state.bytes = (state.bytes or 0) + n
+            state.current_received =
+                (state.current_received or 0) + n
             state.last_activity = os.time()
+            self:_checkpoint(state, false)
         end,
         on_done = function(ok, code, err)
             if state.finished then return end
@@ -1781,11 +2046,19 @@ function KoofrSync:_downloadStep(state)
                     self:_completeDownload(state, f, part)
                 end
                 state.current_part = nil
+                state.current_size = nil
+                state.current_received = nil
                 state.done = state.done + 1
                 -- 途中でアプリが落ちても、済んだ分を
-                -- 再ダウンロードしないよう記録を時々保存する
-                if state.done % 10 == 0 then
+                -- 再ダウンロードしないよう記録を保存する。
+                -- 冊数が多い時は書き込み負荷を抑えて10冊ごと。
+                if (state.total or 0) <= 200
+                        or state.done % 10 == 0 then
                     self:saveRecords(state.records)
+                end
+                self:_checkpoint(state, true)
+                if collectgarbage then
+                    pcall(collectgarbage, "step", 200)
                 end
                 self:_setStatus(state)
                 self:_deferStep(state,
@@ -1821,6 +2094,8 @@ end
 
 -- .part のサイズ照合と置き換え、記録更新
 function KoofrSync:_completeDownload(state, f, part)
+    state.detail = "受信した本の置き換え"
+    self:_checkpoint(state, true)
     local attr = lfs.attributes(part)
     if not attr then
         os.remove(part)
@@ -1898,6 +2173,8 @@ function KoofrSync:_finish(state, timed_out)
         and state.downloaded == 0 and state.checked == 0))
         and "failed" or "done"
     state.finished_at = os.time()
+    state.detail = state.phase == "done" and "完了" or "失敗・中断"
+    self:_checkpoint(state, true)
     local ok_save, save_err = pcall(
         self.saveRecords, self, state.records)
     if not ok_save then
@@ -1925,6 +2202,7 @@ function KoofrSync:_finish(state, timed_out)
         first_error = state.first_error,
         wifi_note = state.wifi_note,
         finished_at = state.finished_at,
+        detail = state.detail,
     }
     state.files = nil
     state.queue = nil
@@ -2562,6 +2840,7 @@ function KoofrSync:addToMainMenu(menu_items)
 end
 
 function KoofrSync:init()
+    pcall(function() self:_loadCheckpointOnce() end)
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
     if self.ui and self.ui.document and self.ui.document.file then
@@ -2625,6 +2904,8 @@ KoofrSync._internals = {
     schedule = schedule,
     normalized_path = normalized_path,
     install_tab_icon = install_tab_icon,
+    save_checkpoint_table = save_checkpoint_table,
+    load_checkpoint_table = load_checkpoint_table,
 }
 
 return KoofrSync
