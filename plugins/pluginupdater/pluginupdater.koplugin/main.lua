@@ -2,8 +2,9 @@
 自作KOReaderプラグイン限定の更新プラグイン
 
 ここで作った自作プラグインだけを対象に、更新を確認して
-最新版へ更新する。対象は下の ALLOWLIST に固定されており、
-マニフェストにそれ以外のプラグインが載っていても無視する。
+最新版へ更新する。対象はマニフェストに載っているプラグイン
+すべてで、新しいプラグインを公開してマニフェストに載せる
+だけで対象に増える (このプラグイン自体の更新は不要)。
 
 更新元は manifest.json のURL方式のみ。未設定の場合は、GitHub公開
 リポジトリ en668/koreader-plugins の manifest.json を使うため、
@@ -32,7 +33,8 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
   等で確認に失敗した場合は何も表示しない (失敗時は1時間後に再試行
   できるよう記録する)。確認間隔は毎起動 / 1日1回 / 1週間1回から
   選べ、自動確認自体をオフにもできる。未導入プラグインは自動確認
-  では対象にせず、手動の「更新を確認する」でのみ導入できる。
+  では勝手に入れず、新しく公開されたものがある場合だけ1回知らせる。
+  導入は手動の「更新を確認する」の一覧から選んで行う。
 
 ダウンロードはKOReader同梱のLuaSocket (socket.http / ssl.https)、
 zip展開はKOReader本体の ffi/archiver (libarchive、2025.08以降。
@@ -133,8 +135,10 @@ local PluginUpdater = WidgetContainer:extend{
     is_doc_only = false,
 }
 
--- 更新対象はここで作った自作プラグインだけに固定する。
--- マニフェスト側で対象を増やすことはできない。
+-- 既知の自作プラグイン (表示名の補完と、バージョン一覧・
+-- バックアップ戻しの対象に使う)。更新対象そのものは
+-- マニフェストに載っているものすべてで、ここに無い新しい
+-- プラグインも自動で対象になる。
 local ALLOWLIST = {
     { name = "unifysettings", fullname = "書籍設定を既定に一括で揃える" },
     { name = "readestbulksync", fullname = "Readest進捗・履歴一括同期" },
@@ -162,6 +166,9 @@ local LEGACY_SETTING_KEYS = {
 local SETTING_AUTO_CHECK = "pluginupdater_auto_check_on_startup"
 local SETTING_AUTO_CHECK_INTERVAL = "pluginupdater_auto_check_interval"
 local SETTING_LAST_AUTO_CHECK = "pluginupdater_last_auto_check"
+-- 自動確認で「新しいプラグイン」として知らせ済みの名前の一覧。
+-- 同じ新規を繰り返し知らせないために記録する。
+local SETTING_SEEN_PLUGINS = "pluginupdater_seen_plugins"
 
 -- 起動時の自動確認。既定はオンで、間隔は1日1回。
 -- 未保存 (nil) の場合は既定値として扱う。
@@ -300,8 +307,10 @@ local function auto_check_retry_timestamp(interval, now)
 end
 
 -- マニフェスト (デコード済みテーブル) を検証し、対象プラグインの
--- 一覧を返す。対象外・形式不正の項目は読み飛ばす。
--- 戻り値: entries (name -> entry), error_message
+-- 一覧を返す。マニフェストに載っているものがすべて対象で、
+-- 形式不正の項目だけ読み飛ばす。名前はフォルダ名として使うため、
+-- 英数字・ハイフン・アンダースコアだけを許す。
+-- 戻り値: entries (name -> entry), error_message, order (名前の並び)
 local function validate_manifest(data)
     if type(data) ~= "table" then
         return nil, "マニフェストの形式が正しくありません。"
@@ -310,18 +319,24 @@ local function validate_manifest(data)
         return nil, "マニフェストに plugins がありません。"
     end
     local entries = {}
+    local order = {}
     for _, item in ipairs(data.plugins) do
         if type(item) == "table"
                 and type(item.name) == "string"
-                and ALLOW_BY_NAME[item.name]
+                and item.name:match("^[%w_%-]+$")
                 and parse_version(item.version)
                 and type(item.zip_url) == "string"
                 and item.zip_url ~= "" then
+            if not entries[item.name] then
+                order[#order + 1] = item.name
+            end
             entries[item.name] = {
                 name = item.name,
                 fullname = type(item.fullname) == "string"
                     and item.fullname ~= "" and item.fullname
-                    or ALLOW_BY_NAME[item.name].fullname,
+                    or (ALLOW_BY_NAME[item.name]
+                        and ALLOW_BY_NAME[item.name].fullname)
+                    or item.name,
                 version = item.version,
                 zip_url = item.zip_url,
                 sha256 = type(item.sha256) == "string"
@@ -334,7 +349,49 @@ local function validate_manifest(data)
     if not next(entries) then
         return nil, "マニフェストに対象プラグインの情報がありません。"
     end
-    return entries, nil
+    return entries, nil, order
+end
+
+-- マニフェストの並び順で entry を返す。order が無い場合は
+-- 既知プラグインを先に、残りを名前順に並べる。
+local function ordered_entries(entries, order)
+    local list, seen = {}, {}
+    if type(order) == "table" then
+        for _, name in ipairs(order) do
+            if entries[name] and not seen[name] then
+                seen[name] = true
+                list[#list + 1] = entries[name]
+            end
+        end
+    end
+    for _, allow in ipairs(ALLOWLIST) do
+        if entries[allow.name] and not seen[allow.name] then
+            seen[allow.name] = true
+            list[#list + 1] = entries[allow.name]
+        end
+    end
+    local rest = {}
+    for name in pairs(entries) do
+        if not seen[name] then rest[#rest + 1] = name end
+    end
+    table.sort(rest)
+    for _, name in ipairs(rest) do
+        list[#list + 1] = entries[name]
+    end
+    return list
+end
+
+-- 既知でも知らせ済みでもない「新しく公開された」プラグインを集める。
+-- seen: 知らせ済みの名前集合 (name -> true)。
+local function collect_new_plugins(entries, order, seen)
+    local new_plugins = {}
+    for _, entry in ipairs(ordered_entries(entries, order)) do
+        if not ALLOW_BY_NAME[entry.name]
+                and not (seen and seen[entry.name]) then
+            new_plugins[#new_plugins + 1] = entry
+        end
+    end
+    return new_plugins
 end
 
 -- 相対URLを基準URLから解決する (manifest.json と同じ場所に
@@ -1356,17 +1413,18 @@ function PluginUpdater:checkForUpdates()
         if not text then return nil, fetch_err end
         local data, decode_err = decode_json(text)
         if not data then return nil, decode_err end
-        local entries, validate_err = validate_manifest(data)
+        local entries, validate_err, order = validate_manifest(data)
         if not entries then return nil, validate_err end
-        return entries
-    end, function(entries, err)
-        if not entries then
+        return { entries = entries, order = order }
+    end, function(result, err)
+        if not result then
             showInfo("更新確認に失敗しました。\n" .. tostring(err), 8)
             return
         end
         -- 手動で確認した直後に自動確認で重ねて知らせない
         self:recordAutoCheck(os.time())
-        self:showUpdateList(entries, source)
+        self:recordSeenPlugins(result.entries)
+        self:showUpdateList(result.entries, source, result.order)
     end)
 end
 
@@ -1418,23 +1476,42 @@ function PluginUpdater:recordAutoCheck(timestamp)
     G_reader_settings:saveSetting(SETTING_LAST_AUTO_CHECK, timestamp)
 end
 
+-- 知らせ済みプラグイン名の集合を読む。
+function PluginUpdater:seenPlugins()
+    local seen = {}
+    local value = G_reader_settings:readSetting(SETTING_SEEN_PLUGINS)
+    if type(value) == "table" then
+        for _, name in ipairs(value) do
+            if type(name) == "string" then seen[name] = true end
+        end
+    end
+    return seen
+end
+
+-- マニフェストに載っていた名前をすべて知らせ済みとして記録する。
+function PluginUpdater:recordSeenPlugins(entries)
+    local seen = self:seenPlugins()
+    for name in pairs(entries) do seen[name] = true end
+    local list = {}
+    for name in pairs(seen) do list[#list + 1] = name end
+    table.sort(list)
+    G_reader_settings:saveSetting(SETTING_SEEN_PLUGINS, list)
+end
+
 -- 導入済みで更新があるものだけを集める (未導入・現在版不明は
 -- 自動確認では対象にしない。手動の一覧から導入・更新できる)。
 -- 戻り値: { { entry = entry, installed_version = "..." }, ... }
-function PluginUpdater:collectInstalledUpdates(entries)
+function PluginUpdater:collectInstalledUpdates(entries, order)
     local updates = {}
-    for _, allow in ipairs(ALLOWLIST) do
-        local entry = entries[allow.name]
-        if entry then
-            local installed_version, installed =
-                self:installedVersion(allow.name)
-            if decide_update(installed_version, entry.version, installed)
-                    == "update" then
-                updates[#updates + 1] = {
-                    entry = entry,
-                    installed_version = installed_version,
-                }
-            end
+    for _, entry in ipairs(ordered_entries(entries, order)) do
+        local installed_version, installed =
+            self:installedVersion(entry.name)
+        if decide_update(installed_version, entry.version, installed)
+                == "update" then
+            updates[#updates + 1] = {
+                entry = entry,
+                installed_version = installed_version,
+            }
         end
     end
     return updates
@@ -1483,11 +1560,11 @@ function PluginUpdater:runAutoCheck()
     -- 進捗表示は出さず、短いタイムアウトで静かに確認する
     local text, fetch_err = self:fetchManifestText(source,
         function() end, { block_timeout = 5, total_timeout = 15 })
-    local entries, validate_err
+    local entries, validate_err, order
     if text then
         local data, decode_err = decode_json(text)
         if data then
-            entries, validate_err = validate_manifest(data)
+            entries, validate_err, order = validate_manifest(data)
         else
             validate_err = decode_err
         end
@@ -1500,8 +1577,24 @@ function PluginUpdater:runAutoCheck()
         return
     end
     self:recordAutoCheck(now)
-    local updates = self:collectInstalledUpdates(entries)
-    if #updates == 0 then return end
+    local updates = self:collectInstalledUpdates(entries, order)
+    -- 新しく公開されたプラグインは勝手に入れず、1回だけ知らせる。
+    local new_plugins = collect_new_plugins(entries, order,
+        self:seenPlugins())
+    self:recordSeenPlugins(entries)
+    if #updates == 0 then
+        if #new_plugins > 0 then
+            local names = {}
+            for _, entry in ipairs(new_plugins) do
+                names[#names + 1] = "・" .. entry.fullname
+            end
+            showInfo("新しい自作プラグインがあります:\n"
+                .. table.concat(names, "\n")
+                .. "\n入れる場合はツール→「自作プラグインの更新」"
+                .. "→「更新を確認する」から選んでください。", 8)
+        end
+        return
+    end
     local lines = {
         string.format("自作プラグインに %d件の更新があります。",
             #updates),
@@ -1513,6 +1606,14 @@ function PluginUpdater:runAutoCheck()
             update.entry.fullname,
             update.installed_version or "不明",
             update.entry.version)
+    end
+    if #new_plugins > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "新しいプラグインも公開されています"
+            .. "（まとめて更新には含まれません）:"
+        for _, entry in ipairs(new_plugins) do
+            lines[#lines + 1] = "・" .. entry.fullname
+        end
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = "更新前にバックアップを取ります。"
@@ -1532,41 +1633,42 @@ function PluginUpdater:runAutoCheck()
 end
 
 -- 更新一覧を表示する。更新できる項目をタップすると確認のうえ更新。
-function PluginUpdater:showUpdateList(entries, source)
+-- 未導入のものは「新しく入れる」として分け、「すべて更新する」には
+-- 含めない (勝手に入れない)。
+function PluginUpdater:showUpdateList(entries, source, order)
     local items = {}
     local updatable = {}
-    for _, allow in ipairs(ALLOWLIST) do
-        local entry = entries[allow.name]
-        if entry then
-            local installed_version, installed =
-                self:installedVersion(allow.name)
-            local decision = decide_update(
-                installed_version, entry.version, installed)
-            local status
-            if decision == "update" then
-                status = string.format("%s → %s（更新あり）",
-                    installed_version, entry.version)
-                updatable[#updatable + 1] = entry
-            elseif decision == "not_installed" then
-                status = string.format("未導入（最新 %s）", entry.version)
-                updatable[#updatable + 1] = entry
-            elseif decision == "unknown" then
-                status = string.format("現在版不明 → %s", entry.version)
-                updatable[#updatable + 1] = entry
-            else
-                status = string.format("%s（最新）", entry.version)
-            end
-            local item = {
-                text = entry.fullname,
-                mandatory = status,
-            }
-            if decision ~= "latest" then
-                item.callback = function()
-                    self:confirmInstall({ entry }, source)
-                end
-            end
-            items[#items + 1] = item
+    local installable = {}
+    for _, entry in ipairs(ordered_entries(entries, order)) do
+        local installed_version, installed =
+            self:installedVersion(entry.name)
+        local decision = decide_update(
+            installed_version, entry.version, installed)
+        local status
+        if decision == "update" then
+            status = string.format("%s → %s（更新あり）",
+                installed_version, entry.version)
+            updatable[#updatable + 1] = entry
+        elseif decision == "not_installed" then
+            status = string.format("新しく入れる（最新 %s）",
+                entry.version)
+            installable[#installable + 1] = entry
+        elseif decision == "unknown" then
+            status = string.format("現在版不明 → %s", entry.version)
+            updatable[#updatable + 1] = entry
+        else
+            status = string.format("%s（最新）", entry.version)
         end
+        local item = {
+            text = entry.fullname,
+            mandatory = status,
+        }
+        if decision ~= "latest" then
+            item.callback = function()
+                self:confirmInstall({ entry }, source)
+            end
+        end
+        items[#items + 1] = item
     end
     if #updatable > 1 then
         table.insert(items, 1, {
@@ -1602,7 +1704,13 @@ function PluginUpdater:showUpdateList(entries, source)
 end
 
 function PluginUpdater:confirmInstall(entries, source)
-    local lines = { "次のプラグインを更新しますか？" }
+    local all_new = #entries > 0
+    for _, entry in ipairs(entries) do
+        local _, installed = self:installedVersion(entry.name)
+        if installed then all_new = false end
+    end
+    local lines = { all_new and "次のプラグインを新しく入れますか？"
+        or "次のプラグインを更新しますか？" }
     for _, entry in ipairs(entries) do
         local installed_version, installed =
             self:installedVersion(entry.name)
@@ -1615,11 +1723,13 @@ function PluginUpdater:confirmInstall(entries, source)
         end
     end
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "更新前にバックアップを取ります。"
-    lines[#lines + 1] = "更新後はKOReaderの再起動が必要です。"
+    if not all_new then
+        lines[#lines + 1] = "更新前にバックアップを取ります。"
+    end
+    lines[#lines + 1] = "入れた後はKOReaderの再起動が必要です。"
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
-        ok_text = "更新する",
+        ok_text = all_new and "入れる" or "更新する",
         ok_callback = function()
             self:runInstall(entries, source)
         end,
@@ -1645,12 +1755,12 @@ function PluginUpdater:runInstall(entries, source)
         return { done = done, failed = failed }
     end, function(result, err)
         if not result then
-            showInfo("更新に失敗しました。\n" .. tostring(err), 8)
+            showInfo("処理に失敗しました。\n" .. tostring(err), 8)
             return
         end
         local lines = {}
         if #result.done > 0 then
-            lines[#lines + 1] = "更新しました:"
+            lines[#lines + 1] = "完了しました:"
             for _, entry in ipairs(result.done) do
                 lines[#lines + 1] = string.format("・%s %s",
                     entry.fullname, entry.version)
@@ -1690,7 +1800,29 @@ function PluginUpdater:promptRestore()
     local essential = self:essentialErrorText()
     if essential then showInfo(essential, 6) return end
     local items = {}
+    -- 既知プラグインに加え、バックアップフォルダにある
+    -- それ以外のプラグインも戻せるようにする。
+    local restore_targets = {}
+    local restore_seen = {}
     for _, allow in ipairs(ALLOWLIST) do
+        restore_targets[#restore_targets + 1] = allow
+        restore_seen[allow.name] = true
+    end
+    local backup_dir = self:backupDir()
+    if backup_dir and is_dir(backup_dir) then
+        local ok, iter, dir_obj = pcall(lfs.dir, backup_dir)
+        if ok and iter then
+            for entry in iter, dir_obj do
+                local name = entry:match("^([%w_%-]+)%.koplugin%.bak%-")
+                if name and not restore_seen[name] then
+                    restore_seen[name] = true
+                    restore_targets[#restore_targets + 1] =
+                        { name = name, fullname = name }
+                end
+            end
+        end
+    end
+    for _, allow in ipairs(restore_targets) do
         local backups = self:listBackups(allow.name)
         if #backups > 0 then
             local backup_version = read_meta_field(
@@ -1763,6 +1895,8 @@ PluginUpdater._test = {
     is_legacy_drive_url = is_legacy_drive_url,
     legacy_setting_keys = LEGACY_SETTING_KEYS,
     allowlist = ALLOWLIST,
+    ordered_entries = ordered_entries,
+    collect_new_plugins = collect_new_plugins,
     default_manifest_url = DEFAULT_MANIFEST_URL,
     should_auto_check = should_auto_check,
     auto_check_retry_timestamp = auto_check_retry_timestamp,

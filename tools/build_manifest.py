@@ -16,16 +16,41 @@ import sys
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PLUGINS = [
-    ("unifysettings", "書籍設定を既定に一括で揃える"),
-    ("readestbulksync", "Readest進捗・履歴一括同期"),
-    ("fixepubdates", "EPUBの異常な日時を修正"),
-    ("booksearch", "著者・題名で本を探す"),
-    ("localbackup", "ローカルバックアップ"),
-    ("dictselect", "辞書の選択範囲調整"),
-    ("jatranslation", "未翻訳部分の日本語化"),
-    ("pluginupdater", "自作プラグインの更新"),
+# 既知プラグインの表示順。plugins/ 配下に新しいプラグインを
+# 追加すれば、ここへ足さなくても自動で対象に増える
+# (既知の並びの後ろに名前順で付く)。
+PLUGIN_ORDER = [
+    "unifysettings",
+    "readestbulksync",
+    "fixepubdates",
+    "booksearch",
+    "localbackup",
+    "dictselect",
+    "jatranslation",
+    "pluginupdater",
 ]
+
+
+def discover_plugins():
+    """plugins/<名前>/<名前>.koplugin/_meta.lua を探して一覧を返す。
+
+    戻り値: [(名前, 表示名), ...]。表示名は _meta.lua の fullname。
+    """
+    found = {}
+    plugins_dir = ROOT / "plugins"
+    for meta_path in sorted(plugins_dir.glob("*/*.koplugin/_meta.lua")):
+        name = meta_path.parent.name[: -len(".koplugin")]
+        if meta_path.parent.parent.name != name:
+            sys.exit(f"エラー: {meta_path} のフォルダ名が一致しません")
+        text = meta_path.read_text(encoding="utf-8")
+        m = re.search(r'fullname\s*=\s*"([^"]+)"', text)
+        found[name] = m.group(1) if m else name
+    if not found:
+        sys.exit("エラー: plugins/ 配下にプラグインが見つかりません")
+    ordered = [(n, found[n]) for n in PLUGIN_ORDER if n in found]
+    ordered += [(n, found[n]) for n in sorted(found)
+                if n not in PLUGIN_ORDER]
+    return ordered
 
 
 def read_version(meta_path):
@@ -79,7 +104,7 @@ def main():
         old = {e["name"]: e for e in json.loads(manifest_path.read_text(encoding="utf-8"))["plugins"]}
 
     entries = []
-    for name, fullname in PLUGINS:
+    for name, fullname in discover_plugins():
         src_dir = ROOT / "plugins" / name / f"{name}.koplugin"
         version = read_version(src_dir / "_meta.lua")
         zip_path = ROOT / f"{name}.koplugin.zip"
