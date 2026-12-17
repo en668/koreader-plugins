@@ -1,11 +1,53 @@
 --[[--
-Koofrから書籍を更新するプラグイン (koofrsync) v0.6.8
+Koofrから書籍を更新するプラグイン (koofrsync) v0.6.9
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内の
 EPUBのうち、更新があったものだけを端末へダウンロードする。
 Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
 (https://app.koofr.net/dav/) 配下に見える場合は、そのフォルダを
 対象に選ぶことでGoogle Drive上のEPUBを直接取り込める。
+
+v0.6.9 の変更 (カイの指示で自動更新を1日1回までにし、
+更新方法の軽量化も見直した):
+  - 起動時自動更新は1日1回まで。実際に更新を開始した日を
+    記録し、同日2回目以降の起動では自動実行しない。翌日以降の
+    起動で再び実行する。手動「今すぐ更新する」はいつでも実行
+    でき、手動で開始した日も実施済みとして記録して、その日の
+    自動更新を重ねない。
+  - Wi-Fi OFFで見送った場合 (自動・手動とも) や、設定不足等で
+    開始できなかった場合は実施済みにしない。Wi-Fiに接続した
+    次回起動で自動更新を試せる。
+  - 開始後に失敗・中断したり途中で落ちたりした場合は、その日
+    実施済みとして同日の自動再試行はしない (起動のたびに失敗や
+    落ちを繰り返さないため)。手動ではいつでも再試行できる。
+    日をまたいで終わった場合は終了日も実施済みにする。
+  - 状況画面に、自動更新がオンの時は「自動更新: 本日実施済み」
+    または「本日未実施」を表示する。
+  - 軽量化: 更新記録 (全冊分) の保存は、記録が変わった時だけ・
+    ダウンロード中は15秒に1回まで・終了時にまとめて行う形に
+    した (従来は変更が無くても終了時に全書き直し、冊数が
+    少ない時は1冊ごとに全書き直しだった)。途中で落ちた場合は
+    直近15秒分までの記録が保存されておらず、その分は次回
+    再ダウンロードになることがある (元の本は壊れない)。
+    走査が全フォルダ成功した時は、クラウド側に無くなった本の
+    古い記録を掃除して記録ファイルが増え続けないようにした。
+    「最後に読んだ日付」の履歴検索は1回の更新で1度だけ表を
+    作って使い回す。完了ごとのチェックポイント書き込みも
+    2秒に1回までの形に寄せた (段階の記録自体は維持)。
+  - 起動時の自動処理同士を同時に動かさない順番待ちを追加した。
+    共通ロックファイル (settings/kai_startup_serial.lock に
+    所有者名と開始時刻) を自動更新の開始前に取得し、他プラグイン
+    (自動バックアップ・自作プラグイン更新の自動確認・EPUB修正の
+    自動処理) が保持中なら10秒ごとに再確認して待つ。更新時刻が
+    10分以上古いロックは残骸として奪う。処理中は段階の区切りで
+    ロックの更新時刻を新しくし (heartbeat)、終了・中止・例外時は
+    自分が所有者の場合だけ消す。待ち上限30分を超えたらその起動
+    では自動更新を見送る (本日実施済みにはしない)。手動実行は
+    ロックに縛られずいつでも開始でき、実行中はロックを取って
+    (他者が保持中なら空いた時点で取る) 自動処理を割り込ませない。
+    実行順序は従来どおりバックアップ優先・完了後20秒待ちの後に
+    ロック取得を試みる形で、目安はバックアップ → Koofr/プラグイン
+    更新確認 → EPUB修正の自動処理。
 
 v0.4.0 の変更 (実機で「応答していません」が出たため):
   - 通信を同期HTTPからノンブロッキングsocketの非同期処理に変えた。
@@ -139,7 +181,7 @@ v0.6.0 の変更:
   - 対象フォルダ (WebDAV上をたどって選ぶ)
   - 保存先フォルダ (端末側。SDカード等)
   - WebDAV URL (既定 https://app.koofr.net/dav/ 。通常は変更不要)
-  - 起動時に自動で更新するか (既定オフ)
+  - 起動時に自動で更新するか (既定オフ。オンでも1日1回まで)
 
 注意:
   - アプリパスワードはKOReaderの設定ファイルに平文で保存される。
@@ -251,6 +293,9 @@ local shared = {
     backup_installed = nil, -- ローカルバックアップ有無の判定結果
     backup_tmp_checked_at = 0,
     backup_tmp_active = false,
+    serial_lock_held = false, -- 起動時順番待ちロックを保持中か
+    serial_lock_started = nil,
+    serial_lock_heartbeat = 0,
 }
 
 local unpack = unpack or table.unpack
@@ -1328,6 +1373,237 @@ function KoofrSync:setSetting(key, value)
     G_reader_settings:saveSetting("koofrsync_" .. key, value)
 end
 
+-- 自動更新は1日1回まで。実際に更新を開始した日
+-- (koofrsync_last_sync_date、YYYY-MM-DD) を記録し、同日の
+-- 起動では自動実行しない。手動実行はいつでもできるが、手動で
+-- 開始した日も記録してその日の自動更新を重ねない。
+-- Wi-Fi OFFの見送り等、開始できなかった場合は記録しない。
+local function today_string(now)
+    return os.date("%Y-%m-%d", now or os.time())
+end
+
+local function auto_sync_due(last_date, today)
+    -- 記録が今日と一致する時だけ見送る。端末の日時異常等で
+    -- 未来日付や壊れた記録が残っても、止まり続けないよう
+    -- 一致以外は実行する側に倒す。
+    return last_date ~= (today or today_string())
+end
+
+function KoofrSync:_lastSyncDate()
+    local ok, value = pcall(self.getSetting, self,
+        "last_sync_date", nil)
+    if ok and type(value) == "string" and value ~= "" then
+        return value
+    end
+    return nil
+end
+
+function KoofrSync:_autoSyncDue(today)
+    return auto_sync_due(self:_lastSyncDate(), today)
+end
+
+-- 今日分として記録する。途中で落ちても同日の自動再試行を
+-- しないよう、設定ファイルへすぐ書き出す (flush)。
+function KoofrSync:_markSyncToday(today)
+    today = today or today_string()
+    if self:_lastSyncDate() == today then return true end
+    local ok, err = pcall(function()
+        self:setSetting("last_sync_date", today)
+        if type(G_reader_settings.flush) == "function" then
+            G_reader_settings:flush()
+        end
+    end)
+    if not ok then
+        logger.warn("KoofrSync: cannot record sync date:",
+            tostring(err))
+    end
+    return ok
+end
+
+-- 状況画面用の1行。自動更新がオフの時は出さない。
+function KoofrSync:_autoStatusLine()
+    local ok, enabled = pcall(self.getSetting, self,
+        "auto_on_start", false)
+    if not ok or not enabled then return nil end
+    if self:_autoSyncDue() then
+        return "自動更新: 本日未実施 (1日1回まで)"
+    end
+    return "自動更新: 本日実施済み (次回は明日以降の起動時)"
+end
+
+----------------------------------------------------------------------
+-- 起動時の自動処理の順番待ち (共通プロトコル)
+--
+-- 自動バックアップ・自作プラグイン更新の自動確認・EPUB修正の
+-- 自動処理と同時に動かないよう、共通ロックファイルで直列化する。
+--   ロック: DataStorage:getSettingsDir()
+--           .. "/kai_startup_serial.lock"
+--           1行目=所有者名、2行目=開始時刻 (epoch) のテキスト
+--   取得: 自動処理の開始前に試み、他者が保持中 (ファイルがあり
+--         更新時刻が10分以内) なら10秒ごとに再確認して待つ。
+--         10分以上古いロックは残骸として奪ってよい。
+--   保持中: 段階の区切りで更新時刻を新しくする (heartbeat)。
+--   解放: 終了・中止・例外時に、自分が所有者の場合のみ消す。
+--   待ち上限30分を超えたらその起動では自動処理を見送る。
+--   手動実行はロックに縛られないが、実行中はロックを取る
+--   (他者が保持中なら空いた時点で取る)。
+-- 実行順序の目安: バックアップ優先 → Koofr/プラグイン更新確認
+-- → EPUB修正の自動処理。Koofr側は既存のバックアップ優先・
+-- 完了後20秒待ちの後にロック取得を試みる。
+----------------------------------------------------------------------
+
+local SERIAL_LOCK_OWNER = "koofrsync"
+local SERIAL_LOCK_STALE_SECONDS = 600 -- 10分
+local SERIAL_LOCK_WAIT_SECONDS = 1800 -- 待ち上限30分
+local SERIAL_LOCK_RETRY_SECONDS = 10
+
+local function serial_lock_path()
+    local ok, DataStorage = pcall(require, "datastorage")
+    if not ok or not DataStorage
+            or not DataStorage.getSettingsDir then
+        return nil
+    end
+    local ok_dir, dir = pcall(
+        DataStorage.getSettingsDir, DataStorage)
+    if not ok_dir or type(dir) ~= "string" or dir == "" then
+        return nil
+    end
+    return dir .. "/kai_startup_serial.lock"
+end
+
+-- ロックファイルを読む。戻り値: owner, started_at, mtime
+-- (ファイルが無ければ owner=nil)
+local function read_serial_lock()
+    local path = serial_lock_path()
+    if not path then return nil end
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local owner = f:read("*l")
+    local started = tonumber(f:read("*l") or "")
+    f:close()
+    local attr = lfs.attributes and lfs.attributes(path)
+    return trim(owner or ""), started,
+        attr and attr.modification or nil
+end
+
+-- ロック取得を試みる。戻り値: acquired(bool), holder(owner名)
+-- ロックの場所が判定できない環境では、自動更新を止め続けない
+-- よう取得できたものとして進む (保持記録だけ付ける)。
+local function try_acquire_serial_lock()
+    if shared.serial_lock_held then
+        return false, SERIAL_LOCK_OWNER
+    end
+    local path = serial_lock_path()
+    if not path then
+        shared.serial_lock_held = true
+        shared.serial_lock_started = os.time()
+        shared.serial_lock_heartbeat = now_seconds()
+        return true
+    end
+    local attr = lfs.attributes and lfs.attributes(path)
+    if attr then
+        local mtime = attr.modification
+        if not mtime
+                or os.time() - mtime
+                    < SERIAL_LOCK_STALE_SECONDS then
+            local owner = read_serial_lock()
+            return false, owner ~= "" and owner or "他の自動処理"
+        end
+        -- 10分以上古いロックは残骸として奪う
+    end
+    local started = os.time()
+    local f = io.open(path, "w")
+    if not f then
+        -- 書けない場合は順番待ちなしで進む (自動更新を止めない)
+        logger.warn("KoofrSync: cannot write serial lock:",
+            path)
+        shared.serial_lock_held = true
+        shared.serial_lock_started = started
+        shared.serial_lock_heartbeat = now_seconds()
+        return true
+    end
+    f:write(SERIAL_LOCK_OWNER .. "\n" .. started .. "\n")
+    f:close()
+    local owner = read_serial_lock()
+    if owner ~= SERIAL_LOCK_OWNER then
+        return false, owner ~= "" and owner or "他の自動処理"
+    end
+    shared.serial_lock_held = true
+    shared.serial_lock_started = started
+    shared.serial_lock_heartbeat = now_seconds()
+    return true
+end
+
+-- 自分が所有者の場合のみロックを消す。
+local function release_serial_lock()
+    if not shared.serial_lock_held then return end
+    shared.serial_lock_held = false
+    shared.serial_lock_started = nil
+    local path = serial_lock_path()
+    if not path then return end
+    local owner = read_serial_lock()
+    if owner == SERIAL_LOCK_OWNER then
+        os.remove(path)
+    end
+end
+
+-- 保持中ロックの更新時刻を新しくする (30秒に1回まで)。
+-- 所有者が変わっていたら保持を失ったものとして扱う。
+local function heartbeat_serial_lock()
+    if not shared.serial_lock_held then return end
+    local now = now_seconds()
+    if now - (shared.serial_lock_heartbeat or 0) < 30 then
+        return
+    end
+    shared.serial_lock_heartbeat = now
+    local path = serial_lock_path()
+    if not path then return end
+    local owner = read_serial_lock()
+    if owner ~= SERIAL_LOCK_OWNER then
+        shared.serial_lock_held = false
+        shared.serial_lock_started = nil
+        return
+    end
+    local touched = false
+    if lfs.touch then
+        local t = os.time()
+        touched = pcall(lfs.touch, path, t, t)
+    end
+    if not touched then
+        local f = io.open(path, "w")
+        if f then
+            f:write(SERIAL_LOCK_OWNER .. "\n"
+                .. tostring(shared.serial_lock_started
+                    or os.time()) .. "\n")
+            f:close()
+        end
+    end
+end
+
+-- 実行中の段階の区切りで呼ぶ。保持中ならheartbeatし、
+-- 手動実行で他者のロック待ちだった場合は空いていれば取る
+-- (10秒に1回まで確認する)。
+function KoofrSync:_serialLockTick(state)
+    if not state then return end
+    if state.serial_lock then
+        heartbeat_serial_lock()
+        if not shared.serial_lock_held then
+            state.serial_lock = false
+            state.serial_lock_pending = true
+            state.serial_lock_next_try = 0
+        end
+    elseif state.serial_lock_pending then
+        local now = now_seconds()
+        if now < (state.serial_lock_next_try or 0) then return end
+        state.serial_lock_next_try =
+            now + SERIAL_LOCK_RETRY_SECONDS
+        if try_acquire_serial_lock() then
+            state.serial_lock = true
+            state.serial_lock_pending = false
+        end
+    end
+end
+
 function KoofrSync:baseUrl()
     local url = trim(self:getSetting("base_url", DEFAULT_BASE_URL))
     if url == "" then url = DEFAULT_BASE_URL end
@@ -1412,7 +1688,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.8",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.9",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -1572,6 +1848,8 @@ end
 -- state の途中経過を記録する。force でなければ2秒に1回まで。
 function KoofrSync:_checkpoint(state, force)
     if not state then return end
+    -- 段階の区切り: 順番待ちロックのheartbeat / 空き確認
+    pcall(self._serialLockTick, self, state)
     local now = now_seconds()
     if not force and state.last_checkpoint
             and now - state.last_checkpoint < 2 then
@@ -1637,7 +1915,10 @@ end
 function KoofrSync:_statusLines()
     local st = shared.status
     if not st then
-        return { "まだ更新を実行していません" }
+        local empty = { "まだ更新を実行していません" }
+        local auto_line = self:_autoStatusLine()
+        if auto_line then empty[#empty + 1] = auto_line end
+        return empty
     end
     local lines = {}
     local phase_label = {
@@ -1648,6 +1929,9 @@ function KoofrSync:_statusLines()
         skipped_wifi = "Wi-FiがOFFのため取得しませんでした",
         crashed = "前回途中で終了しました (落ちた可能性)",
         waiting_backup = "バックアップ完了待ち",
+        waiting_serial = "他の自動処理の完了待ち",
+        skipped_serial = "他の自動処理が終わらなかったため"
+            .. "自動更新を見送りました",
     }
     lines[#lines + 1] = "状態: "
         .. (phase_label[st.phase] or tostring(st.phase))
@@ -1739,6 +2023,8 @@ function KoofrSync:_statusLines()
         lines[#lines + 1] = "終了: "
             .. os.date("%H:%M:%S", st.finished_at)
     end
+    local auto_line = self:_autoStatusLine()
+    if auto_line then lines[#lines + 1] = auto_line end
     return lines
 end
 
@@ -2101,26 +2387,30 @@ function KoofrSync:showMessage(text, timeout)
     end
 end
 
+-- 戻り値: 実際に更新を開始したら true。開始できなかった場合は
+-- false (自動実行で先に取った順番待ちロックを解放するため)。
 function KoofrSync:sync(opts)
-    local ok, err = pcall(self._syncImpl, self, opts)
+    local ok, result = pcall(self._syncImpl, self, opts)
     if not ok then
         logger.warn("KoofrSync: sync failed to start:",
-            tostring(err))
+            tostring(result))
         if shared.syncing and shared.sync_state
                 and not shared.sync_state.finished then
-            self:_abortSync(shared.sync_state, err)
+            self:_abortSync(shared.sync_state, result)
         elseif not (opts and opts.quiet) then
             self:showMessage("Koofrから書籍を更新:\n"
-                .. "開始できませんでした: " .. tostring(err))
+                .. "開始できませんでした: " .. tostring(result))
         end
+        return false
     end
+    return result and true or false
 end
 
 function KoofrSync:_syncImpl(opts)
     opts = opts or {}
     if shared.syncing then
         if not opts.quiet then self:showStatusTab() end
-        return
+        return false
     end
     if shared.aux_busy then
         if not opts.quiet then
@@ -2128,11 +2418,19 @@ function KoofrSync:_syncImpl(opts)
                 .. "フォルダ一覧などを取得中です。"
                 .. "終わってからもう一度実行してください。")
         end
-        return
+        return false
+    end
+    if opts.auto and not self:_autoSyncDue() then
+        -- 本日実施済み (自動・手動どちらでも)。状況画面は
+        -- 実施した時の結果をそのまま残し、静かに見送る。
+        -- バックアップ待ちの間に手動実行された場合もここで止まる。
+        return false
     end
     if wifi_state() == false then
         -- Wi-Fi OFF時は取得しない。状況画面には残し、手動実行
         -- 時だけ理由を出す。自動実行時は静かに見送る。
+        -- 取得できていないので本日実施済みにはせず、Wi-Fiに
+        -- 接続した次回起動で自動更新を試せる形にする。
         self:_setStatus({
             phase = "skipped_wifi",
             checked = 0, downloaded = 0, skipped = 0, failed = 0,
@@ -2146,7 +2444,7 @@ function KoofrSync:_syncImpl(opts)
                 .. "Wi-FiがOFFのため取得しません。\n"
                 .. "Wi-Fiに接続してからもう一度実行してください。")
         end
-        return
+        return false
     end
     if not self:isConfigured() then
         if not opts.quiet then
@@ -2155,7 +2453,7 @@ function KoofrSync:_syncImpl(opts)
                 .. "保存先フォルダを設定してください。\n"
                 .. "ツール →「Koofrから書籍を更新」から設定できます。")
         end
-        return
+        return false
     end
     local state = {
         phase = "scanning",
@@ -2171,6 +2469,13 @@ function KoofrSync:_syncImpl(opts)
         remote_root = trim(self:getSetting("remote_folder", ""))
             :gsub("^/+", ""):gsub("/+$", ""),
         quiet = opts.quiet,
+        auto = opts.auto and true or false,
+        records_dirty = false, -- 更新記録が変わった時だけ保存する
+        last_records_save = 0,
+        scan_failed = false, -- フォルダ一覧の取得失敗があったか
+        serial_lock = false, -- 順番待ちロック保持中か
+        serial_lock_pending = false, -- 他者保持中で空き待ちか
+        serial_lock_next_try = 0,
         -- 読書中または自動実行はバックグラウンド: 状況画面を開かず
         -- 完了時だけ短く通知する
         background = opts.quiet
@@ -2201,22 +2506,42 @@ function KoofrSync:_syncImpl(opts)
                 .. (not ok_dir
                     and ("\n" .. tostring(dir_result)) or ""))
         end
-        return
+        return false
     end
     shared.syncing = true
     shared.sync_state = state
+    -- 順番待ちロック: 自動実行は開始前に取得済み (opts.serial_lock)。
+    -- 手動実行はロックに縛られず開始するが、実行中に自動処理が
+    -- 割り込まないようここで取得を試み、他者が保持中なら空いた
+    -- 時点で取る (段階の区切りで確認する)。
+    if opts.serial_lock and shared.serial_lock_held then
+        state.serial_lock = true
+    else
+        local acquired = try_acquire_serial_lock()
+        state.serial_lock = acquired and true or false
+        state.serial_lock_pending = not acquired
+    end
+    -- 実際に開始した時点で今日分として記録する (自動・手動とも)。
+    -- Wi-Fi OFF・設定不足・保存先作成失敗など開始前の見送りは
+    -- ここへ来ないので記録されず、次回起動で試せる。開始後の
+    -- 失敗・中断・クラッシュでは同日の自動再試行をしない
+    -- (手動ではいつでも再試行できる)。
+    self:_markSyncToday()
     self:_checkpoint(state, true)
     self:_setStatus(state)
     if not state.background then
         self:showStatusTab()
     end
     self:_deferStep(state, function() self:_scanStep(state) end)
+    return true
 end
 
 -- 同期ステップを遅延実行する。ステップ内の例外と予約失敗の
 -- どちらでも、後片付けと終了処理を必ず通す。
 function KoofrSync:_deferStep(state, fn)
     if state.finished then return end
+    -- 段階の区切り: 順番待ちロックのheartbeat / 空き確認
+    pcall(self._serialLockTick, self, state)
     -- バックアップ作成中はフォルダ/書籍の区切りで待機し、
     -- 重い処理同士を重ねない。通信中の1件分はそのまま進む
     -- (相手のzip作成は同期処理で、その間はこちらも止まるため、
@@ -2391,6 +2716,7 @@ function KoofrSync:_scanStep(state)
                 state.folders_done = state.folders_done + 1
                 state.last_activity = os.time()
                 if not ok_list then
+                    state.scan_failed = true
                     self:_fail(state, "フォルダ一覧の取得失敗", err)
                 end
                 state.found = #state.files
@@ -2468,6 +2794,7 @@ function KoofrSync:_filterStep(state, index)
             if not state.records[f.rel] then
                 state.records[f.rel] = { size = f.size,
                     mtime = f.mtime, etag = f.etag }
+                state.records_dirty = true
             end
         end
         end -- seen_local
@@ -2479,6 +2806,25 @@ function KoofrSync:_filterStep(state, index)
     if index <= #state.files then
         return self:_deferStep(state,
             function() self:_filterStep(state, index) end)
+    end
+    -- 走査が全フォルダ成功した時だけ、クラウド側に無くなった
+    -- 本の古い記録を掃除する (記録ファイルが増え続けないため)。
+    -- 一部でも取得に失敗・省略した場合は、見えていないだけの
+    -- 本の記録を消して次回再ダウンロードにならないよう残す。
+    if not state.scan_failed
+            and (state.folders_skipped or 0) == 0
+            and #state.files < MAX_FILES
+            and type(state.files_seen) == "table" then
+        local stale = {}
+        for rel in pairs(state.records) do
+            if not state.files_seen[rel] then
+                stale[#stale + 1] = rel
+            end
+        end
+        for _, rel in ipairs(stale) do
+            state.records[rel] = nil
+        end
+        if #stale > 0 then state.records_dirty = true end
     end
     state.total = #state.queue
     state.done = 0
@@ -2586,14 +2932,23 @@ function KoofrSync:_downloadStep(state)
                 state.current_size = nil
                 state.current_received = nil
                 state.done = state.done + 1
-                -- 途中でアプリが落ちても、済んだ分を
-                -- 再ダウンロードしないよう記録を保存する。
-                -- 冊数が多い時は書き込み負荷を抑えて10冊ごと。
-                if (state.total or 0) <= 200
-                        or state.done % 10 == 0 then
-                    self:saveRecords(state.records)
+                -- 更新記録は全冊分の書き直しになるため、変わった
+                -- 時だけ・15秒に1回まで保存する (終了時にも保存)。
+                -- 途中で落ちた場合は直近15秒分までの記録が無く、
+                -- その分は次回再ダウンロードになることがあるが、
+                -- 元の本が壊れることはない。
+                if state.records_dirty
+                        and now_seconds()
+                            - (state.last_records_save or 0)
+                            >= 15 then
+                    if self:saveRecords(state.records) then
+                        state.records_dirty = false
+                        state.last_records_save = now_seconds()
+                    end
                 end
-                self:_checkpoint(state, true)
+                -- 次の本の開始時と終了時に必ず記録するため、
+                -- ここは2秒に1回までの形で十分。
+                self:_checkpoint(state, false)
                 if collectgarbage then
                     pcall(collectgarbage, "step", 200)
                 end
@@ -2614,11 +2969,31 @@ end
 -- (atime) を使う。本を開いた時に本体が atime へ現在時刻を
 -- 付け直すため、通常は両者が一致する。履歴の方が確実なので
 -- 優先し、無ければ置き換え前の atime を使う。
-local function history_last_read_time(path)
+local function history_last_read_time(path, state)
+    -- 1冊ごとに履歴全体をなめると、更新冊数×履歴冊数の
+    -- 比較になる。1回の更新で最初に表を作って使い回す。
+    if state and state.history_map then
+        local real = ffi_realpath(path) or path
+        return state.history_map[path]
+            or state.history_map[real]
+    end
     local ok, ReadHistory = pcall(require, "readhistory")
     if not ok or type(ReadHistory) ~= "table"
             or type(ReadHistory.hist) ~= "table" then
+        if state then state.history_map = {} end
         return nil
+    end
+    if state then
+        local map = {}
+        for _, v in ipairs(ReadHistory.hist) do
+            if type(v) == "table" and type(v.file) == "string"
+                    and map[v.file] == nil then
+                map[v.file] = v.time
+            end
+        end
+        state.history_map = map
+        local real = ffi_realpath(path) or path
+        return map[path] or map[real]
     end
     local real = ffi_realpath(path) or path
     for _, v in ipairs(ReadHistory.hist) do
@@ -2665,8 +3040,10 @@ function KoofrSync:_completeDownload(state, f, part)
         state.downloaded = state.downloaded + 1
         state.records[f.rel] = { size = f.size,
             mtime = f.mtime, etag = f.etag }
+        state.records_dirty = true
         if lfs.touch then
-            local atime = history_last_read_time(f.local_path)
+            local atime = history_last_read_time(
+                f.local_path, state)
             if not atime and old_attr and old_attr.access
                     and old_attr.access > 0 then
                 atime = old_attr.access
@@ -2711,13 +3088,28 @@ function KoofrSync:_finish(state, timed_out)
         and "failed" or "done"
     state.finished_at = os.time()
     state.detail = state.phase == "done" and "完了" or "失敗・中断"
+    -- 日をまたいで終わった場合も、終了日を本日実施済みにして
+    -- 直後の起動で自動更新を重ねない (開始日は開始時に記録済み)。
+    self:_markSyncToday()
     self:_checkpoint(state, true)
-    local ok_save, save_err = pcall(
-        self.saveRecords, self, state.records)
-    if not ok_save then
-        logger.warn("KoofrSync: saveRecords failed:",
-            tostring(save_err))
+    -- 記録が変わっていない時は全冊分の書き直しをしない。
+    if state.records_dirty then
+        local ok_save, saved = pcall(
+            self.saveRecords, self, state.records)
+        if ok_save and saved then
+            state.records_dirty = false
+        else
+            logger.warn("KoofrSync: saveRecords failed:",
+                tostring(saved))
+        end
     end
+    -- 終了・中止・例外のいずれでもここを通る。順番待ちロックは
+    -- 自分が所有者の場合のみ消し、次の自動処理へ譲る。
+    if state.serial_lock then
+        pcall(release_serial_lock)
+        state.serial_lock = false
+    end
+    state.serial_lock_pending = false
     -- 完了後は状態全体 (ファイル一覧・記録等) を保持せず、
     -- 状況画面用の要約だけ残す。
     shared.status = {
@@ -2749,6 +3141,7 @@ function KoofrSync:_finish(state, timed_out)
     state.files_seen = nil
     state.seen_local = nil
     state.records = nil
+    state.history_map = nil
     if shared.status_menu then
         self:_refreshStatusMenu()
     end
@@ -3341,7 +3734,7 @@ function KoofrSync:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = "起動時に自動で更新する",
+                text = "起動時に自動で更新する (1日1回まで)",
                 checked_func = function()
                     return self:getSetting("auto_on_start", false)
                 end,
@@ -3370,7 +3763,10 @@ function KoofrSync:addToMainMenu(menu_items)
                         .. "する」を実行します。\n\n"
                         .. "更新の進み具合は上部メニューの更新マークのタブ先頭の「Koofr更新の状況」画面"
                         .. "で確認できます。画面を閉じても更新は"
-                        .. "続きます。本を読んでいる間に実行した"
+                        .. "続きます。起動時の自動更新は1日1回までで、"
+                        .. "手動の「今すぐ更新する」はいつでも実行"
+                        .. "できます (手動で更新した日は自動更新を"
+                        .. "重ねません)。本を読んでいる間に実行した"
                         .. "場合は裏で進み、完了時だけ結果が出ます。"
                         .. "開いている本の更新は閉じた後の次回同期"
                         .. "で取り込みます。端末側のファイルは削除"
@@ -3403,25 +3799,96 @@ function KoofrSync:init()
         end
     end
     -- 起動時自動更新は、ファイルマネージャと読書画面の両方で
-    -- initされても1起動につき1回だけ予約する。
+    -- initされても1起動につき1回だけ予約し、さらに1日1回まで。
+    -- 本日実施済み (自動・手動どちらでも) なら予約自体しない。
     -- ローカルバックアップの自動バックアップ (起動20秒後) が
     -- 未実施ならそちらを優先し、完了を確認してから20秒待って
     -- 開始する。実施済み/オフ/未導入なら起動20秒後に開始する。
+    -- その後に共通ロック (kai_startup_serial.lock) の取得を試み、
+    -- 他の自動処理 (プラグイン更新の自動確認・EPUB修正等) が
+    -- 保持中なら10秒ごとに再確認して順番を待つ。待ち上限30分を
+    -- 超えたらその起動では見送る (本日実施済みにはしない)。
+    -- 実行順序の目安: バックアップ → Koofr/プラグイン更新確認
+    -- → EPUB修正の自動処理。
     if not shared.auto_scheduled
             and self:getSetting("auto_on_start", false)
-            and self:isConfigured() then
+            and self:isConfigured()
+            and self:_autoSyncDue() then
+        local lock_wait_since = nil
         local function start_sync()
-            local ok, err = pcall(
-                self.sync, self, { quiet = true })
+            if not self:_autoSyncDue() then
+                -- 待っている間に手動更新が実施された等
+                return
+            end
+            local acquired, holder = try_acquire_serial_lock()
+            if not acquired then
+                lock_wait_since = lock_wait_since
+                    or now_seconds()
+                if now_seconds() - lock_wait_since
+                        > SERIAL_LOCK_WAIT_SECONDS then
+                    logger.warn("KoofrSync: serial lock wait"
+                        .. " timed out, skipping auto sync"
+                        .. " (holder: " .. tostring(holder)
+                        .. ")")
+                    if not shared.syncing then
+                        self:_setStatus({
+                            phase = "skipped_serial",
+                            detail = "他の自動処理 ("
+                                .. tostring(holder)
+                                .. ") が終わらなかったため、"
+                                .. "この起動では自動更新を"
+                                .. "見送りました。手動の"
+                                .. "「今すぐ更新する」はいつでも"
+                                .. "実行できます。",
+                            checked = 0, downloaded = 0,
+                            skipped = 0, failed = 0,
+                            fail_reasons = {},
+                            finished_at = os.time(),
+                        })
+                    end
+                    return
+                end
+                if not shared.syncing then
+                    self:_setStatus({
+                        phase = "waiting_serial",
+                        detail = "他の自動処理 ("
+                            .. tostring(holder)
+                            .. ") の完了を待っています",
+                        checked = 0, downloaded = 0, skipped = 0,
+                        failed = 0, fail_reasons = {},
+                    })
+                end
+                if not schedule(SERIAL_LOCK_RETRY_SECONDS,
+                        start_sync) then
+                    logger.warn("KoofrSync: cannot schedule"
+                        .. " serial lock retry, skipping"
+                        .. " auto sync")
+                end
+                return
+            end
+            local ok, started = pcall(self.sync, self,
+                { quiet = true, auto = true,
+                  serial_lock = true })
             if not ok then
                 logger.warn("KoofrSync: auto sync failed:",
-                    tostring(err))
+                    tostring(started))
+            end
+            if not ok or not started then
+                -- Wi-Fi OFF等で開始できなかった場合はロックを
+                -- 解放し、次の自動処理へ譲る (本日実施済みにも
+                -- しないため、次回起動で再び試せる)。
+                pcall(release_serial_lock)
             end
         end
         local waited = false
         local wait_since = nil
         local idle_checks = 0
         local function check_backup()
+            if not self:_autoSyncDue() then
+                -- 待っている間に手動更新が実施された等。
+                -- 本日分は済んでいるので自動更新はしない。
+                return
+            end
             local state = backup_auto_state()
             local tmp = backup_tmp_active()
             if state == "done" or state == "disabled"
@@ -3510,6 +3977,14 @@ KoofrSync._internals = {
     async_http_request = async_http_request,
     ensure_menu_order = ensure_menu_order,
     wifi_state = wifi_state,
+    today_string = today_string,
+    auto_sync_due = auto_sync_due,
+    serial_lock_path = serial_lock_path,
+    read_serial_lock = read_serial_lock,
+    try_acquire_serial_lock = try_acquire_serial_lock,
+    release_serial_lock = release_serial_lock,
+    heartbeat_serial_lock = heartbeat_serial_lock,
+    history_last_read_time = history_last_read_time,
     backup_auto_state = backup_auto_state,
     backup_tmp_active = backup_tmp_active,
     shared = shared,

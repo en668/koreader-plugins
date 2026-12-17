@@ -27,7 +27,7 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
      旧コードが動き続けるため)。
 
 起動時の自動確認 (既定オン、1日1回):
-  KOReader起動の少し後 (20秒後) に、画面表示なしで更新を確認し、
+  KOReader起動の少し後 (60秒後) に、画面表示なしで更新を確認し、
   導入済みプラグインに更新がある場合だけ「N件の更新があります。
   まとめて更新しますか？」と尋ねる。更新が無い場合と、オフライン
   等で確認に失敗した場合は何も表示しない (失敗時は1時間後に再試行
@@ -35,6 +35,20 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
   選べ、自動確認自体をオフにもできる。未導入プラグインは自動確認
   では勝手に入れず、新しく公開されたものがある場合だけ1回知らせる。
   導入は手動の「更新を確認する」の一覧から選んで行う。
+
+起動時の自動処理の直列化:
+  自動確認は、自動バックアップの完了待ちに加え、共通ロック
+  (settings/kai_startup_serial.lock) を取ってから実行する。
+  Koofr自動更新やEPUB修正の自動処理が先にロックを持っていれば
+  10秒ごとに再確認して順番待ちし、30分待っても取れなければ
+  その起動では見送る (1時間後に再試行できるよう記録する)。
+  10分以上更新されていないロックは、落ちた処理の残骸として奪う。
+  手動の更新確認・更新実行は順番待ちせず即開始するが、実行中は
+  ロックを持つため、後から来る自動処理は割り込めない。手動開始時に
+  他の自動処理がロックを持っていた場合はロックを取り替える
+  (その自動処理自体は止められないが、次の自動処理からは直列化
+  される)。確認ダイアログや更新一覧を表示する段階ではロックを
+  解放し、ユーザーの操作待ちで他の自動処理を止めない。
 
 ダウンロードはノンブロッキングsocketの非同期・段階実行
 (接続・TLS・送信・受信を刻み、合間にUIへ戻す)、
@@ -181,8 +195,10 @@ local AUTO_CHECK_INTERVALS = {
     weekly = 604800,    -- 1週間1回
 }
 -- 他プラグインの起動処理と重ならないよう、起動直後ではなく
--- 少し空けてから確認する。
-local AUTO_CHECK_DELAY_SECONDS = 20
+-- 少し空けてから確認する。自動バックアップ (起動20秒後) や
+-- EPUB修正の起動時走査より後ろに回し、更新確認は急がない分
+-- 最後に回す。順番待ち自体は下の直列ロックが保証する。
+local AUTO_CHECK_DELAY_SECONDS = 60
 -- 自動確認に失敗したら、次回起動時にこの秒数だけ空けて再試行する
 -- (オフラインのたびに確認を繰り返して起動を重くしないため)。
 local AUTO_CHECK_RETRY_SECONDS = 3600
@@ -204,9 +220,34 @@ local MAX_EXTRACT_ENTRIES = 512
 local MAX_EXTRACT_BYTES = 32 * 1024 * 1024
 local MAX_MANIFEST_PLUGINS = 512
 
+-- 起動時自動処理の共通直列ロック。他の自作プラグイン (Koofr自動
+-- 更新、EPUB修正の自動処理) と同じファイル・同じ約束で使う:
+--   場所: DataStorage:getSettingsDir() .. "/kai_startup_serial.lock"
+--   中身: 1行目=所有者名、2行目=開始時刻 (epoch秒)
+--   取得: 無ければ作る。あれば更新時刻が10分以内なら他者が実行中
+--         として10秒ごとに再確認して待つ。10分以上古ければ残骸
+--         として奪ってよい。
+--   保持: 段階の区切りで更新時刻を新しくする (heartbeat)。
+--   解放: 終了・中止・例外時に、自分のロックの場合だけ消す。
+local SERIAL_LOCK_FILENAME = "kai_startup_serial.lock"
+local SERIAL_LOCK_OWNER = "pluginupdater"
+local SERIAL_LOCK_STALE_SECONDS = 600     -- 10分
+local SERIAL_LOCK_POLL_SECONDS = 10
+local SERIAL_LOCK_WAIT_MAX_SECONDS = 1800 -- 30分
+local SERIAL_HEARTBEAT_TIMER_SECONDS = 60
+local SERIAL_HEARTBEAT_THROTTLE_SECONDS = 30
+-- 段階がこの秒数まったく進んでいなければ、heartbeatタイマーでは
+-- ロックを延命しない (例外で処理が死んだ場合に、残骸として
+-- 10分後に奪える状態へ戻すため)。通常の段階は最長でも
+-- zip取得60秒デッドラインなので十分に余裕がある。
+local SERIAL_HEARTBEAT_ACTIVITY_SECONDS = 600
+
 -- ファイルマネージャと読書画面の両方でinitが呼ばれても、
 -- 自動確認は1回の起動で1度だけにするための共有状態。
-local auto_check_state = { scheduled = false, done = false }
+local auto_check_state = { scheduled = false, done = false,
+    active = false, cancel_fn = nil }
+-- 手動実行が自動確認を追い越すときに使う (実体は自動確認の節で代入)。
+local cancel_auto_check
 local plugin_init_at = os.time()
 
 -- 未設定時の既定の更新元。ユーザーがURLを保存している場合は
@@ -1509,6 +1550,7 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
         end
     end
     progress(entry.fullname .. " をダウンロード中…\n段階: 接続中")
+    local last_dl_shown, last_dl_stage = 0, nil
     local dl = async_http_get(zip_url, {
         dest_path = zip_path,
         inactivity_seconds = ZIP_DOWNLOAD_BLOCK_TIMEOUT_SECONDS,
@@ -1516,6 +1558,14 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
         max_bytes = MAX_ZIP_BYTES,
         retries = 1,
         on_stage = function(st, received)
+            -- 受信のたびに進捗ダイアログを作り直すと再描画が重い。
+            -- 段階が変わった時と0.5秒ごとのみに絞る (heartbeatは
+            -- progress側で間引かれるため、ここで落としてもよい)。
+            local t = now_sec()
+            if st == last_dl_stage and t - last_dl_shown < 0.5 then
+                return
+            end
+            last_dl_stage, last_dl_shown = st, t
             progress(string.format("%s をダウンロード中…\n段階: %s / %.1f MB受信",
                 entry.fullname, st, (received or 0) / 1048576))
         end,
@@ -1637,6 +1687,260 @@ function PluginUpdater:restoreBackup(name)
     return true
 end
 
+
+----------------------------------------------------------------------
+-- 起動時自動処理の直列ロック (共通プロトコルは定数の節を参照)
+-- ローカルバックアップは凍結中のためこのロックに参加しない。
+-- その分は従来のバックアップ完了待ち (下の節) で譲る。
+----------------------------------------------------------------------
+local serial_state = {
+    held = false,
+    path = nil,
+    start = nil,        -- 自分が書いた開始時刻 (所有確認に使う)
+    generation = 0,     -- heartbeatタイマーの世代管理
+    last_heartbeat = 0, -- ロック更新時刻を最後に新しくした時刻
+    last_activity = 0,  -- 段階が最後に進んだ時刻
+}
+
+local function serial_lock_path()
+    local ok, dir = pcall(function()
+        return DataStorage:getSettingsDir() end)
+    if not ok or type(dir) ~= "string" or dir == "" then return nil end
+    return (dir:gsub("/+$", "")) .. "/" .. SERIAL_LOCK_FILENAME
+end
+
+-- ロックファイルを読む。無ければ nil。読めない・形式不正でも
+-- 存在する場合は owner=nil のまま返し、更新時刻だけで判定する
+-- (新しいロックを形式不正を理由に奪わないため)。
+local function read_serial_lock(path)
+    local attr = path and lfs.attributes(path) or nil
+    if not attr then return nil end
+    local info = { mtime = attr.modification or 0 }
+    local f = io.open(path, "rb")
+    if f then
+        local content = f:read(256)
+        f:close()
+        if type(content) == "string" then
+            local owner, start = content:match("^([^\r\n]+)\r?\n(%d+)")
+            if owner then
+                info.owner = (owner:gsub("^%s+", ""):gsub("%s+$", ""))
+                info.start = tonumber(start)
+            end
+        end
+    end
+    return info
+end
+
+local function write_serial_lock(path, start, exclusive)
+    local mode = exclusive and "wx" or "w"
+    local ok_open, f = pcall(io.open, path, mode)
+    if not ok_open then f = nil end
+    if not f and exclusive and not lfs.attributes(path) then
+        -- "wx" (排他作成) が使えない環境では通常作成へ倒す。
+        -- ファイルが無いことは確認済みなので競合は増えない。
+        local ok2, f2 = pcall(io.open, path, "w")
+        if ok2 then f = f2 end
+    end
+    if not f then return false end
+    local ok_write = f:write(SERIAL_LOCK_OWNER .. "\n"
+        .. tostring(start) .. "\n")
+    local ok_close = f:close()
+    if not ok_write or not ok_close then return false end
+    -- 書いた直後に読み直し、同時取得で上書きされていないか確かめる。
+    local info = read_serial_lock(path)
+    return info ~= nil and info.owner == SERIAL_LOCK_OWNER
+        and info.start == start
+end
+
+local serial_heartbeat -- 前方宣言 (タイマーから呼ぶ)
+local function start_serial_heartbeat_timer(generation, start)
+    local function tick()
+        if not serial_state.held
+                or serial_state.generation ~= generation
+                or serial_state.start ~= start then
+            return
+        end
+        if now_sec() - serial_state.last_activity
+                <= SERIAL_HEARTBEAT_ACTIVITY_SECONDS then
+            serial_heartbeat(true)
+        else
+            logger.warn("PluginUpdater: serial lock heartbeat stopped"
+                .. " (no stage progress); lock will go stale")
+            return
+        end
+        if not schedule_in(SERIAL_HEARTBEAT_TIMER_SECONDS, tick) then
+            logger.warn("PluginUpdater: serial heartbeat timer"
+                .. " could not be rescheduled")
+        end
+    end
+    schedule_in(SERIAL_HEARTBEAT_TIMER_SECONDS, tick)
+end
+
+-- ロック取得を1回試みる。
+-- 戻り値: true, previous_info (奪った/取り替えた相手。無ければnil)
+--         false, holder_info (他者が保持中)
+-- force=true は手動実行用: 他者が保持中でも取り替えて開始する。
+-- ロック場所が取得できない環境では、処理自体は止めずに
+-- ロック無しで進む (単体動作を壊さないため)。
+local function try_acquire_serial(force)
+    if serial_state.held then
+        local info = read_serial_lock(serial_state.path)
+        if info and info.owner == SERIAL_LOCK_OWNER
+                and info.start == serial_state.start then
+            serial_state.last_activity = now_sec()
+            return true, nil
+        end
+        -- 自分のロックが奪われていた。保持状態を捨てて取り直す。
+        serial_state.held = false
+        serial_state.generation = serial_state.generation + 1
+    end
+    local path = serial_lock_path()
+    if not path then
+        logger.warn("PluginUpdater: settings dir unavailable;"
+            .. " running without serial lock")
+        return true, nil
+    end
+    local now = os.time()
+    local info = read_serial_lock(path)
+    local previous = nil
+    if info then
+        local age = now - (info.mtime or 0)
+        if age < SERIAL_LOCK_STALE_SECONDS and not force then
+            return false, info
+        end
+        previous = info
+        info._fresh = age < SERIAL_LOCK_STALE_SECONDS
+        if age >= SERIAL_LOCK_STALE_SECONDS then
+            logger.warn("PluginUpdater: taking over stale serial lock"
+                .. " from", tostring(info.owner),
+                "age", tostring(age))
+        else
+            logger.warn("PluginUpdater: manual run takes over serial"
+                .. " lock from", tostring(info.owner))
+        end
+    end
+    if not write_serial_lock(path, now, info == nil) then
+        -- 同時に他者が作った可能性がある。読み直して保持者を返す。
+        local holder = read_serial_lock(path)
+        if holder and not force
+                and now - (holder.mtime or 0)
+                    < SERIAL_LOCK_STALE_SECONDS then
+            return false, holder
+        end
+        if not force then return false, holder end
+        if not write_serial_lock(path, now, false) then
+            logger.warn("PluginUpdater: could not write serial lock;"
+                .. " running without it")
+            return true, previous
+        end
+    end
+    serial_state.held = true
+    serial_state.path = path
+    serial_state.start = now
+    serial_state.generation = serial_state.generation + 1
+    serial_state.last_heartbeat = now_sec()
+    serial_state.last_activity = now_sec()
+    start_serial_heartbeat_timer(serial_state.generation, now)
+    return true, previous
+end
+
+-- 段階の区切りで呼ぶ。ロックの更新時刻を新しくし、他者が
+-- 残骸と誤認して奪わないようにする。ファイル書き換えは
+-- 30秒に1回までに間引く (活動時刻の記録は毎回行う)。
+-- 自分のロックでなくなっていたら保持を諦め、相手のロックには
+-- 触らない。force=true はタイマーからの延命用。
+serial_heartbeat = function(force)
+    if not serial_state.held then return false end
+    local t = now_sec()
+    if not force then serial_state.last_activity = t end
+    if not force
+            and t - serial_state.last_heartbeat
+                < SERIAL_HEARTBEAT_THROTTLE_SECONDS then
+        return true
+    end
+    local info = read_serial_lock(serial_state.path)
+    if not info or info.owner ~= SERIAL_LOCK_OWNER
+            or info.start ~= serial_state.start then
+        logger.warn("PluginUpdater: serial lock lost to",
+            tostring(info and info.owner))
+        serial_state.held = false
+        serial_state.generation = serial_state.generation + 1
+        return false
+    end
+    local now = os.time()
+    local touched = false
+    if type(lfs.touch) == "function" then
+        local ok, ret = pcall(lfs.touch, serial_state.path, now, now)
+        touched = ok and ret ~= nil
+    end
+    if not touched then
+        -- touchが無い/効かない環境では同じ内容を書き直す。
+        if not write_serial_lock(serial_state.path,
+                serial_state.start, false) then
+            logger.warn("PluginUpdater: serial lock heartbeat failed")
+            return false
+        end
+    end
+    serial_state.last_heartbeat = t
+    return true
+end
+
+-- 自分のロックの場合だけ消す。expected_start を渡すと、その
+-- 取得分でなければ消さない (中止後に手動実行が取り替えた
+-- ロックを、遅れて来た自動確認の後始末で消さないため)。
+local function release_serial(expected_start)
+    if not serial_state.held then return end
+    if expected_start ~= nil
+            and serial_state.start ~= expected_start then
+        return
+    end
+    local path, start = serial_state.path, serial_state.start
+    serial_state.held = false
+    serial_state.path, serial_state.start = nil, nil
+    serial_state.generation = serial_state.generation + 1
+    local info = read_serial_lock(path)
+    if info and info.owner == SERIAL_LOCK_OWNER
+            and info.start == start then
+        os.remove(path)
+    end
+end
+
+-- ロックが取れるまで10秒ごとに再確認して待つ (自動処理用)。
+-- max_wait 秒待っても取れなければ on_timeout(holder_info)。
+-- progress があれば順番待ちの段階と保持者を表示する。
+-- 戻り値: 中止用ハンドル (abortで待機をやめる。ロックは持たない)
+local function wait_for_serial(progress, max_wait,
+        on_acquired, on_timeout)
+    local handle = { aborted = false }
+    local started = now_sec()
+    local function poll()
+        if handle.aborted then return end
+        local acquired, info = try_acquire_serial(false)
+        if handle.aborted then
+            if acquired then release_serial(serial_state.start) end
+            return
+        end
+        if acquired then on_acquired(info) return end
+        local elapsed = now_sec() - started
+        if elapsed >= max_wait then
+            on_timeout(info)
+            return
+        end
+        if progress then
+            progress(string.format(
+                "順番待ち中…\n段階: 他の自動処理（%s）と重ならないよう待機中 / %d秒経過",
+                tostring(info and info.owner or "不明"),
+                math.floor(elapsed)))
+        end
+        if not schedule_in(SERIAL_LOCK_POLL_SECONDS, poll) then
+            on_timeout(info)
+        end
+    end
+    poll()
+    handle.abort = function() handle.aborted = true end
+    return handle
+end
+
 ----------------------------------------------------------------------
 -- 実行中の入力ロックと進捗表示 (他の自作プラグインと同じ方式)
 ----------------------------------------------------------------------
@@ -1714,30 +2018,53 @@ function PluginUpdater:hideProgress()
     end
 end
 
--- 段階実行の共通枠。ロック・シールド・進捗を保持し、
--- finish で必ず解除する。cancel は現在の段階へ伝える。
+-- 段階実行の共通枠 (手動の更新確認・更新実行用)。ロック・
+-- シールド・進捗を保持し、finish で必ず解除する。cancel は
+-- 現在の段階へ伝える。手動実行は直列ロックの順番待ちをせず
+-- 即開始するが、実行中はロックを持つため後から来る自動処理は
+-- 割り込めない。自動確認が待機・実行中なら、手動を優先して
+-- そちらを中止する (同じ確認を二重に走らせないため)。
 function PluginUpdater:beginStaged(title)
     if run_state.running then
         showInfo("すでに実行中です。", 3)
         return nil
     end
+    if cancel_auto_check then pcall(cancel_auto_check) end
+    local _, previous = try_acquire_serial(true)
+    local lock_start = serial_state.held and serial_state.start or nil
     run_state.running = true
-    local ctx = { cancelled = false, cancel_fn = nil, label = title }
+    local ctx = { cancelled = false, cancel_fn = nil, label = nil,
+        _finished = false, _lock_start = lock_start }
+    local first_label = title
+    if previous and previous._fresh and previous.owner
+            and previous.owner ~= SERIAL_LOCK_OWNER then
+        first_label = title
+            .. "\n他の自動処理（" .. tostring(previous.owner)
+            .. "）が実行中でしたが、手動のため開始します。"
+            .. "終わるまで次の自動処理は順番待ちします。"
+    end
     local ok_setup, setup_err = pcall(function()
         self:showInputShield()
-        self:showProgress(title, function()
+        self:showProgress(first_label, function()
             ctx.cancelled = true
             if ctx.cancel_fn then pcall(ctx.cancel_fn) end
         end)
+        ctx.label = first_label
     end)
     if not ok_setup then
         run_state.running = false
+        release_serial(lock_start)
         pcall(function() self:hideProgress() end)
         pcall(function() self:hideInputShield() end)
         showInfo("処理を開始できませんでした。\n" .. tostring(setup_err), 6)
         return nil
     end
     function ctx.progress(label)
+        -- 段階の区切りとしてheartbeatする (書き換えは間引き済み)。
+        serial_heartbeat()
+        if label == ctx.label and run_state.progress_dialog then
+            return
+        end
         ctx.label = label
         pcall(function()
             self:showProgress(label, function()
@@ -1747,10 +2074,13 @@ function PluginUpdater:beginStaged(title)
         end)
     end
     function ctx.finish()
+        if ctx._finished then return end
+        ctx._finished = true
         ctx.cancel_fn = nil
         pcall(function() self:hideProgress() end)
         pcall(function() self:hideInputShield() end)
         run_state.running = false
+        release_serial(ctx._lock_start)
     end
     return ctx
 end
@@ -1858,6 +2188,17 @@ local function backup_tmp_info()
     if not ok then return nil end
     return newest
 end
+-- いま自動バックアップが動いていそうか (直列ロック取得直後の
+-- 再確認用)。ロック待ちの間にバックアップが始まっていたら、
+-- ロックを返してバックアップ待ちへ戻るために使う。作成中
+-- 一時ファイルの更新が止まっていれば残骸として動いていない
+-- 扱いにする (wait_for_backup の残骸判定と揃える)。
+local function backup_is_active()
+    local tmp = backup_tmp_info()
+    if tmp and os.time() - tmp.mtime < 30 then return true end
+    return backup_state() == "pending"
+        and os.time() - plugin_init_at < 90
+end
 -- バックアップが終わるまで段階的に待ってから next_fn を呼ぶ。
 -- progress があれば待機段階を表示する。最大 max_wait 秒。
 -- 戻り値: 中止用ハンドル
@@ -1912,6 +2253,7 @@ function PluginUpdater:fetchManifestAsync(source, progress, fetch_opts, on_done)
         send="送信中", recv="受信中" }
     local last_shown = 0
     opts.on_stage = function(stage, received)
+        serial_heartbeat()
         if not progress then return end
         local t = now_sec()
         if t - last_shown < 0.5 and stage ~= "connect" then return end
@@ -2256,7 +2598,16 @@ end
 -- マニフェストに載っていた名前をすべて知らせ済みとして記録する。
 function PluginUpdater:recordSeenPlugins(entries)
     local seen = self:seenPlugins()
-    for name in pairs(entries) do seen[name] = true end
+    local changed = false
+    for name in pairs(entries) do
+        if not seen[name] then
+            seen[name] = true
+            changed = true
+        end
+    end
+    -- 変化が無ければ設定ファイルへ書き直さない (自動確認の
+    -- たびに無駄な書き込みをしないため)。
+    if not changed then return end
     local list = {}
     for name in pairs(seen) do list[#list + 1] = name end
     table.sort(list)
@@ -2310,12 +2661,16 @@ end
 
 -- 起動時の自動確認本体。更新がある場合だけ確認ダイアログを出し、
 -- それ以外 (更新なし・オフライン・設定不足) は何も表示しない。
+-- 実行順序: バックアップ完了待ち → 直列ロック順番待ち →
+-- マニフェスト取得 → ロック解放 → 結果表示。ロックを持ったまま
+-- ユーザーの操作待ちに入らない。待ちの合計が30分を超えたら
+-- その起動では見送り、1時間後に再試行できるよう記録する。
 function PluginUpdater:runAutoCheck()
     if auto_check_state.done or run_state.running then return end
     if #essential_errors > 0 then return end
-    local now = os.time()
     if not should_auto_check(self:autoCheckEnabled(),
-            self:autoCheckInterval(), self:lastAutoCheck(), now) then
+            self:autoCheckInterval(), self:lastAutoCheck(),
+            os.time()) then
         return
     end
     local source, source_err = self:currentSource()
@@ -2324,93 +2679,204 @@ function PluginUpdater:runAutoCheck()
         return
     end
     auto_check_state.done = true
-    -- 進捗表示は出さず、非同期・段階実行で静かに確認する。
-    -- 自動バックアップ (起動20秒後) と重ならないよう、
-    -- 未実施なら完了を待ってから確認する。
-    wait_for_backup(nil, 1800, function()
-    if run_state.running then
+    auto_check_state.active = true
+    local started_at = now_sec()
+    local cancelled = false
+    local lock_start = nil
+    local wait_handle, serial_handle, fetch_handle
+    local function remaining()
+        return SERIAL_LOCK_WAIT_MAX_SECONDS
+            - (now_sec() - started_at)
+    end
+    local function finish_auto()
+        auto_check_state.active = false
+        auto_check_state.cancel_fn = nil
+        if lock_start then
+            release_serial(lock_start)
+            lock_start = nil
+        end
+    end
+    local function skip_auto(reason)
+        if cancelled then return end
+        logger.warn("PluginUpdater: auto check skipped:", reason)
         self:recordAutoCheck(auto_check_retry_timestamp(
-            self:autoCheckInterval(), now))
-        return
+            self:autoCheckInterval(), os.time()))
+        finish_auto()
     end
-    self:fetchManifestAsync(source, nil, {
-        inactivity_seconds = AUTO_CHECK_BLOCK_TIMEOUT_SECONDS,
-        deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
-        max_bytes = MAX_MANIFEST_BYTES,
-        retries = 0,
-    }, function(text, fetch_err)
-    local entries, validate_err, order
-    if text then
-        local data, decode_err = decode_json(text)
-        if data then
-            entries, validate_err, order = validate_manifest(data)
-        else
-            validate_err = decode_err
-        end
+    -- 手動実行に追い越されたら、待機・取得を止めてロックを返す。
+    -- 記録はしない (手動確認が成功すればそちらで記録される)。
+    cancel_auto_check = function()
+        if not auto_check_state.active then return end
+        cancelled = true
+        if wait_handle then wait_handle.abort() end
+        if serial_handle then serial_handle.abort() end
+        if fetch_handle then fetch_handle.abort() end
+        finish_auto()
     end
-    if not entries then
-        logger.warn("PluginUpdater: auto check failed:",
-            tostring(fetch_err or validate_err))
-        self:recordAutoCheck(auto_check_retry_timestamp(
-            self:autoCheckInterval(), now))
-        return
-    end
-    self:recordAutoCheck(now)
-    local updates = self:collectInstalledUpdates(entries, order)
-    -- 新しく公開されたプラグインは勝手に入れず、1回だけ知らせる。
-    local new_plugins = collect_new_plugins(entries, order,
-        self:seenPlugins())
-    self:recordSeenPlugins(entries)
-    if #updates == 0 then
-        if #new_plugins > 0 then
-            local names = {}
-            for _, entry in ipairs(new_plugins) do
-                names[#names + 1] = "・" .. entry.fullname
+    auto_check_state.cancel_fn = cancel_auto_check
+
+    local phase_backup, phase_serial, phase_fetch
+    local backup_loops = 0
+    phase_fetch = function()
+        if cancelled then return end
+        serial_heartbeat()
+        fetch_handle = self:fetchManifestAsync(source, nil, {
+            inactivity_seconds = AUTO_CHECK_BLOCK_TIMEOUT_SECONDS,
+            deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
+            max_bytes = MAX_MANIFEST_BYTES,
+            retries = 0,
+        }, function(text, fetch_err)
+            if cancelled then return end
+            local ok_cb, cb_err = pcall(function()
+                serial_heartbeat()
+                local entries, validate_err, order
+                if text then
+                    local data, decode_err = decode_json(text)
+                    if data then
+                        entries, validate_err, order =
+                            validate_manifest(data)
+                    else
+                        validate_err = decode_err
+                    end
+                end
+                if not entries then
+                    logger.warn("PluginUpdater: auto check failed:",
+                        tostring(fetch_err or validate_err))
+                    self:recordAutoCheck(auto_check_retry_timestamp(
+                        self:autoCheckInterval(), os.time()))
+                    finish_auto()
+                    return
+                end
+                self:recordAutoCheck(os.time())
+                local updates = self:collectInstalledUpdates(
+                    entries, order)
+                -- 新しく公開されたプラグインは勝手に入れず、
+                -- 1回だけ知らせる。
+                local new_plugins = collect_new_plugins(entries,
+                    order, self:seenPlugins())
+                self:recordSeenPlugins(entries)
+                -- 結果表示 (ユーザーの操作待ち) の前にロックを
+                -- 解放し、他の自動処理を待たせない。
+                finish_auto()
+                if #updates == 0 then
+                    if #new_plugins > 0 then
+                        local names = {}
+                        for _, entry in ipairs(new_plugins) do
+                            names[#names + 1] = "・" .. entry.fullname
+                        end
+                        showInfo("新しい自作プラグインがあります:\n"
+                            .. table.concat(names, "\n")
+                            .. "\n入れる場合はツール→「自作プラグインの更新」"
+                            .. "→「更新を確認する」から選んでください。", 8)
+                    end
+                    return
+                end
+                local lines = {
+                    string.format(
+                        "自作プラグインに %d件の更新があります。",
+                        #updates),
+                    "まとめて更新しますか？",
+                    "",
+                }
+                for _, update in ipairs(updates) do
+                    lines[#lines + 1] = string.format("・%s: %s → %s",
+                        update.entry.fullname,
+                        update.installed_version or "不明",
+                        update.entry.version)
+                end
+                if #new_plugins > 0 then
+                    lines[#lines + 1] = ""
+                    lines[#lines + 1] = "新しいプラグインも公開されています"
+                        .. "（まとめて更新には含まれません）:"
+                    for _, entry in ipairs(new_plugins) do
+                        lines[#lines + 1] = "・" .. entry.fullname
+                    end
+                end
+                lines[#lines + 1] = ""
+                lines[#lines + 1] = "更新前にバックアップを取ります。"
+                lines[#lines + 1] = "更新後はKOReaderの再起動が必要です。"
+                UIManager:show(ConfirmBox:new{
+                    text = table.concat(lines, "\n"),
+                    ok_text = "まとめて更新",
+                    cancel_text = "あとで",
+                    ok_callback = function()
+                        local to_install = {}
+                        for _, update in ipairs(updates) do
+                            to_install[#to_install + 1] = update.entry
+                        end
+                        self:runInstall(to_install, source)
+                    end,
+                })
+            end)
+            if not ok_cb then
+                logger.warn("PluginUpdater: auto check error:",
+                    tostring(cb_err))
+                if not cancelled then
+                    self:recordAutoCheck(auto_check_retry_timestamp(
+                        self:autoCheckInterval(), os.time()))
+                end
+                finish_auto()
             end
-            showInfo("新しい自作プラグインがあります:\n"
-                .. table.concat(names, "\n")
-                .. "\n入れる場合はツール→「自作プラグインの更新」"
-                .. "→「更新を確認する」から選んでください。", 8)
+        end)
+    end
+    phase_serial = function()
+        if cancelled then return end
+        if remaining() <= 0 then
+            skip_auto("waited too long for backup/serial lock")
+            return
         end
-        return
+        serial_handle = wait_for_serial(nil, remaining(),
+            function()
+                if cancelled then
+                    release_serial(serial_state.start)
+                    return
+                end
+                lock_start = serial_state.held
+                    and serial_state.start or nil
+                if run_state.running then
+                    skip_auto("manual run in progress")
+                    return
+                end
+                if backup_is_active() then
+                    -- ロック待ちの間にバックアップが始まっていた。
+                    -- ロックを返してバックアップ待ちへ戻る
+                    -- (合計30分の上限は remaining で守る)。
+                    backup_loops = backup_loops + 1
+                    if lock_start then
+                        release_serial(lock_start)
+                        lock_start = nil
+                    end
+                    if remaining() <= 0 or backup_loops > 10 then
+                        skip_auto("backup still running")
+                        return
+                    end
+                    if not schedule_in(SERIAL_LOCK_POLL_SECONDS,
+                            phase_backup) then
+                        skip_auto("could not reschedule")
+                    end
+                    return
+                end
+                phase_fetch()
+            end,
+            function(holder)
+                skip_auto("serial lock held by "
+                    .. tostring(holder and holder.owner))
+            end)
     end
-    local lines = {
-        string.format("自作プラグインに %d件の更新があります。",
-            #updates),
-        "まとめて更新しますか？",
-        "",
-    }
-    for _, update in ipairs(updates) do
-        lines[#lines + 1] = string.format("・%s: %s → %s",
-            update.entry.fullname,
-            update.installed_version or "不明",
-            update.entry.version)
-    end
-    if #new_plugins > 0 then
-        lines[#lines + 1] = ""
-        lines[#lines + 1] = "新しいプラグインも公開されています"
-            .. "（まとめて更新には含まれません）:"
-        for _, entry in ipairs(new_plugins) do
-            lines[#lines + 1] = "・" .. entry.fullname
+    phase_backup = function()
+        if cancelled then return end
+        if remaining() <= 0 then
+            skip_auto("waited too long for backup")
+            return
         end
+        -- 進捗表示は出さず静かに待つ。自動バックアップ
+        -- (起動20秒後) と重ならないよう、未実施なら完了を
+        -- 待ってから直列ロックの順番待ちへ進む。ロックを
+        -- 持ったままバックアップを待つと、他の自動処理まで
+        -- 止めてしまうため、この順序にする。
+        wait_handle = wait_for_backup(nil, remaining(), phase_serial)
     end
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = "更新前にバックアップを取ります。"
-    lines[#lines + 1] = "更新後はKOReaderの再起動が必要です。"
-    UIManager:show(ConfirmBox:new{
-        text = table.concat(lines, "\n"),
-        ok_text = "まとめて更新",
-        cancel_text = "あとで",
-        ok_callback = function()
-            local to_install = {}
-            for _, update in ipairs(updates) do
-                to_install[#to_install + 1] = update.entry
-            end
-            self:runInstall(to_install, source)
-        end,
-    })
-    end)
-    end)
+    phase_backup()
 end
 
 -- 更新一覧を表示する。更新できる項目をタップすると確認のうえ更新。
@@ -2577,6 +3043,7 @@ function PluginUpdater:runInstall(entries, source)
         })
     end
     local function next_plugin()
+        serial_heartbeat()
         index = index + 1
         if index > #entries or ctx.cancelled then
             if ctx.cancelled and index <= #entries then
@@ -2737,7 +3204,19 @@ PluginUpdater._test = {
     fetch_url = fetch_url,
     async_http_get = async_http_get,
     backup_state = backup_state,
+    backup_is_active = backup_is_active,
     wait_for_backup = wait_for_backup,
+    serial_lock_path = serial_lock_path,
+    read_serial_lock = read_serial_lock,
+    try_acquire_serial = try_acquire_serial,
+    serial_heartbeat = serial_heartbeat,
+    release_serial = release_serial,
+    wait_for_serial = wait_for_serial,
+    is_serial_held = function() return serial_state.held end,
+    serial_lock_owner = SERIAL_LOCK_OWNER,
+    serial_lock_stale_seconds = SERIAL_LOCK_STALE_SECONDS,
+    serial_lock_poll_seconds = SERIAL_LOCK_POLL_SECONDS,
+    serial_lock_wait_max_seconds = SERIAL_LOCK_WAIT_MAX_SECONDS,
     extract_zip = extract_zip,
     defer = defer,
     insert_into_tools = insert_into_tools,

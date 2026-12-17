@@ -37,7 +37,8 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 従来表示または%表示にフォールバックする。表示の差し替えに
 失敗しても本体表示のままになる。数え方を変えて古いキャッシュを
 捨てた場合は、起動後に自動で数え直しの走査を走らせる
-（読書中は延期し、画面タップで中止できる）。
+（読書中は延期し、低負荷のバックグラウンド処理として
+操作を妨げずに進め、完了時だけ知らせる）。
 
 あわせて、本のフォルダに残る余計なキャッシュ・残骸・同期
 コンフリクトを、確認してから消す掃除もできる。書籍設定本体
@@ -117,9 +118,10 @@ function FixEpubDates:init()
     end
     -- 古い話数キャッシュがあれば自動で数え直す。起動直後は
     -- 他プラグインの更新確認・同期・自動バックアップ等と重なる
-    -- ため、起動時日時チェック (15秒) より後へずらす。走査中・
-    -- 読書中ならさらに延期する (tryAutoEpisodeRecount)。
-    self:maybeAutoEpisodeRecount(50, true)
+    -- ため、起動時日時チェック (90秒) より後へ大きくずらす。
+    -- 走査中・読書中ならさらに延期する (tryAutoEpisodeRecount)。
+    -- 起動時チェックが先に数え直しまで済ませた場合は何もしない。
+    self:maybeAutoEpisodeRecount(180, true)
     self:maybeStartupDateCheck()
 end
 
@@ -133,11 +135,20 @@ end
 
 -- 本体に FileManagerReady イベントは無いため、実際に飛んでくる
 -- PathChanged 等でもパッチ適用を試みる (冪等なので何度でもよい)。
+-- フォルダ移動のたびに数え直し要否を調べ直さないための間引き。
+-- now_seconds は後方で定義するため前方宣言して差し替える。
+local now_seconds
+local recount_check_throttled_at = 0
 function FixEpubDates:onPathChanged()
     self:installProgressDisplayPatch()
     -- 読書を終えてファイルブラウザへ戻った時等に、延期していた
-    -- 話数の数え直しを走らせる (古いキャッシュがある時だけ)
-    self:maybeAutoEpisodeRecount(2)
+    -- 話数の数え直しを走らせる (古いキャッシュがある時だけ)。
+    -- フォルダ移動が続く間は始めず、確認自体も1分に1回まで。
+    local now = now_seconds()
+    if now - recount_check_throttled_at >= 60 then
+        recount_check_throttled_at = now
+        self:maybeAutoEpisodeRecount(15)
+    end
 end
 
 function FixEpubDates:onBookMetadataChanged()
@@ -147,17 +158,32 @@ end
 -- ファイルブラウザの一覧を作り直させる。走査で話数キャッシュが
 -- 増えた直後や表示形式を変えた直後は、既に構築済みの一覧項目が
 -- 古い文字列のまま残るため、これを呼ばないと画面に反映されない。
+-- 一覧の作り直しは重い (表紙・メタデータの再構築) ため、
+-- 短時間に重なった要求は1回にまとめて少し遅らせて実行する。
+local refresh_scheduled = false
 function FixEpubDates:refreshFileBrowser()
+    if refresh_scheduled then return true end
     local chooser = self.ui and self.ui.file_chooser
-    if chooser and type(chooser.refreshPath) == "function"
-            and chooser.path then
-        local ok, err = pcall(function() chooser:refreshPath() end)
-        if not ok then
-            logger.warn("FixEpubDates: refreshPath failed", err)
-        end
-        return ok
+    if not (chooser and type(chooser.refreshPath) == "function"
+            and chooser.path) then
+        return false
     end
-    return false
+    refresh_scheduled = true
+    UIManager:scheduleIn(0.5, function()
+        refresh_scheduled = false
+        local current = self.ui and self.ui.file_chooser
+        if current and type(current.refreshPath) == "function"
+                and current.path then
+            local ok, err = pcall(function()
+                current:refreshPath()
+            end)
+            if not ok then
+                logger.warn(
+                    "FixEpubDates: refreshPath failed", err)
+            end
+        end
+    end)
+    return true
 end
 
 function FixEpubDates:addToMainMenu(menu_items)
@@ -315,7 +341,7 @@ end
 -- 長時間処理をUIへ定期的に戻すための時刻と再スケジュール。
 -- 本体の UIManager:scheduleIn / nextTick を使う (Trapper の
 -- サブプロセス方式は記録テーブル等の受け渡しが重いため使わない)。
-local function now_seconds()
+now_seconds = function()
     if socket and socket.gettime then
         local ok, t = pcall(socket.gettime)
         if ok and type(t) == "number" then return t end
@@ -327,11 +353,14 @@ end
 -- 走査・掃除の開始時に設定し、終了時に消す。
 local schedule_fail_handler = nil
 
-local function schedule_next(fn)
+local function schedule_next(fn, delay)
     -- nextTick 直後再開だと入力イベントが挟まりにくいため、
-    -- わずかに間を空けてUIへ制御を戻す。
+    -- 間を空けてUIへ制御を戻す。手動処理は短く、起動時等の
+    -- バックグラウンド処理は長く空けて占有率を下げる
+    -- (スライス12ms＋間隔90msで約1割。従来は20ms＋20msで約5割)。
     if UIManager.scheduleIn then
-        local ok = pcall(UIManager.scheduleIn, UIManager, 0.02, fn)
+        local ok = pcall(UIManager.scheduleIn, UIManager,
+            delay or 0.03, fn)
         if ok then return true end
     end
     if UIManager.nextTick then
@@ -352,8 +381,10 @@ end
 
 -- 1スライスの上限 (秒)。Androidの「応答していない」を避けるため
 -- 1回の処理は数十msで切り上げ、進捗表示を更新して次へ回す。
-local SLICE_SECONDS = 0.04
-local SLICE_SECONDS_QUIET = 0.02 -- 起動時チェック用
+local SLICE_SECONDS = 0.03
+local SLICE_SECONDS_QUIET = 0.012 -- 起動時等のバックグラウンド用
+local GAP_SECONDS = 0.03
+local GAP_SECONDS_QUIET = 0.09
 
 local function is_file(path)
     return path and lfs.attributes(path, "mode") == "file"
@@ -383,7 +414,199 @@ local function canonical(path)
 end
 
 ----------------------------------------------------------------------
+-- 起動時自動処理の順番待ち (共通ロック)
+--
+-- 自動バックアップ・Koofr自動更新・自作プラグイン更新の自動確認・
+-- 本プラグインの自動処理 (起動時チェック/話数数え直し) が同時に
+-- 動いて重くならないよう、settings/kai_startup_serial.lock を
+-- 共通ロックとして1つずつ実行する。ファイルには所有者名と
+-- 開始時刻をテキストで書く。更新時刻が10分以内のロックは
+-- 保持中とみなし、自動処理は10秒ごとに再確認して待つ
+-- (上限30分。超えたらその起動では見送る)。10分以上古い
+-- ロックは残骸として奪う。処理中は区切りごとに更新時刻を
+-- 新しくし (heartbeat)、終了・中止・例外時は自分が所有者の
+-- 場合だけ消す。手動実行はロックに縛られないが、空いていれば
+-- 取得して自動処理が割り込まないようにする。
+-- ローカルバックアップは変更しないため、バックアップ作成中
+-- (localbackup-*.zip.tmp が新しく存在する) の間も待つ。
+-- 実行順序の目安は バックアップ → Koofr/プラグイン更新確認 →
+-- 本プラグイン、で、本プラグインの自動処理は最後に回るよう
+-- 起動90秒後 (日時チェック) / 180秒後 (話数数え直し) に置く。
+----------------------------------------------------------------------
 
+local SERIAL_LOCK_OWNER = "fixepubdates"
+local SERIAL_LOCK_STALE = 600 -- 10分
+local SERIAL_WAIT_LIMIT = 1800 -- 30分
+local serial_lock_owned = false
+local serial_lock_started = nil
+local serial_lock_heartbeat_at = 0
+
+local function serial_lock_path()
+    if not DataStorage
+            or type(DataStorage.getSettingsDir) ~= "function" then
+        return nil
+    end
+    local ok, dir = pcall(function()
+        return DataStorage:getSettingsDir()
+    end)
+    if not ok or type(dir) ~= "string" or dir == "" then
+        return nil
+    end
+    return dir:gsub("/+$", "") .. "/kai_startup_serial.lock"
+end
+
+local function serial_lock_owner(path)
+    if not io or not io.open then return nil end
+    local ok, owner = pcall(function()
+        local file = io.open(path, "r")
+        if not file then return nil end
+        local line = file:read("*l")
+        file:close()
+        return line
+    end)
+    if ok and type(owner) == "string" then
+        return owner:gsub("%s+$", "")
+    end
+    return nil
+end
+
+local function write_serial_lock(path)
+    if not io or not io.open then return false end
+    local ok = pcall(function()
+        local file = assert(io.open(path, "w"))
+        file:write(SERIAL_LOCK_OWNER, "\n",
+            tostring(serial_lock_started or os.time()), "\n")
+        file:close()
+    end)
+    return ok
+end
+
+-- 取得を1回試みる。戻り値: true=取得した (またはロックを
+-- 使えない環境でそのまま進んでよい), false=他者が保持中
+local function try_acquire_serial_lock()
+    if serial_lock_owned then return true end
+    local path = serial_lock_path()
+    if not path then return true end
+    local mtime = lfs.attributes(path, "modification")
+    if type(mtime) == "number"
+            and os.time() - mtime < SERIAL_LOCK_STALE then
+        local owner = serial_lock_owner(path)
+        if owner ~= SERIAL_LOCK_OWNER then
+            return false
+        end
+        -- 自分の名前のまま残っている場合は、前回起動の残骸
+        -- (同一プロセス内の同時実行は date_fix_running で
+        -- 防いでいる) として奪う
+    end
+    serial_lock_started = os.time()
+    if not write_serial_lock(path) then
+        -- 書けない環境では待ち続けず、そのまま進む
+        logger.warn("FixEpubDates: serial lock write failed")
+        serial_lock_started = nil
+        return true
+    end
+    serial_lock_owned = true
+    serial_lock_heartbeat_at = now_seconds()
+    return true
+end
+
+local function release_serial_lock()
+    if not serial_lock_owned then return end
+    serial_lock_owned = false
+    serial_lock_started = nil
+    local path = serial_lock_path()
+    if path and serial_lock_owner(path) == SERIAL_LOCK_OWNER then
+        pcall(os.remove, path)
+    end
+end
+
+-- 処理の区切りで呼ぶ。30秒に1回だけ更新時刻を新しくする。
+local function serial_lock_heartbeat()
+    if not serial_lock_owned then return end
+    local now = now_seconds()
+    if now - serial_lock_heartbeat_at < 30 then return end
+    serial_lock_heartbeat_at = now
+    local path = serial_lock_path()
+    if not path then return end
+    if serial_lock_owner(path) ~= SERIAL_LOCK_OWNER then
+        -- 奪われていたら自分のものとして扱わない
+        serial_lock_owned = false
+        serial_lock_started = nil
+        return
+    end
+    local ok = false
+    if type(lfs.touch) == "function" then
+        ok = pcall(lfs.touch, path)
+    end
+    if not ok then write_serial_lock(path) end
+end
+
+-- ローカルバックアップ作成中か (localbackup-*.zip.tmp の
+-- 存在と新しさで判定。30分以上前の残骸は作成中とみなさない)
+local function backup_tmp_active()
+    local folder
+    local ok_set, saved = pcall(function()
+        return G_reader_settings:readSetting("localbackup_folder")
+    end)
+    if ok_set and type(saved) == "string" and saved ~= "" then
+        folder = saved:gsub("/+$", "")
+    elseif DataStorage
+            and type(DataStorage.getDataDir) == "function" then
+        local ok, dir = pcall(function()
+            return DataStorage:getDataDir()
+        end)
+        if ok and type(dir) == "string" and dir ~= "" then
+            folder = dir:gsub("/+$", "") .. "/backups"
+        end
+    end
+    if not folder or not lfs.dir then return false end
+    local active = false
+    local ok_dir = pcall(function()
+        for name in lfs.dir(folder) do
+            if type(name) == "string"
+                    and (name:match("^localbackup%-.*%.zip%.tmp$")
+                        or name:match(
+                            "^snapshot%-.*%.zip%.tmp$")) then
+                local mtime = lfs.attributes(
+                    folder .. "/" .. name, "modification")
+                if type(mtime) ~= "number"
+                        or os.time() - mtime < 1800 then
+                    active = true
+                    break
+                end
+            end
+        end
+    end)
+    return ok_dir and active or false
+end
+
+-- 自動処理用: バックアップ作成中・他者保持中なら10秒ごとに
+-- 再確認して待ち、取得できたら on_ready を呼ぶ。on_ready が
+-- true を返したらロックは処理側が終了時に解放する約束とし、
+-- false ならここで解放する。待ち上限を超えたら on_giveup。
+local function acquire_serial_slot(deadline, on_ready, on_giveup)
+    local function attempt()
+        if os.time() > deadline then
+            if on_giveup then on_giveup() end
+            return
+        end
+        if backup_tmp_active()
+                or not try_acquire_serial_lock() then
+            UIManager:scheduleIn(10, attempt)
+            return
+        end
+        local ok, keep = pcall(on_ready)
+        if not ok then
+            logger.warn("FixEpubDates: serial slot start failed",
+                keep)
+            release_serial_lock()
+            if on_giveup then on_giveup() end
+            return
+        end
+        if not keep then release_serial_lock() end
+    end
+    attempt()
+end
 
 ----------------------------------------------------------------------
 -- 実行中の入力ロック
@@ -678,11 +901,31 @@ function FixEpubDates:loadDateRecords(force)
     if self._date_records and not force then
         return self._date_records
     end
+    if self._date_records and force
+            and not self._date_records_load_failed then
+        -- 別インスタンス (ファイルブラウザ側/読書画面側) が
+        -- 更新していた場合だけ読み直す。ファイルが変わって
+        -- いなければ全件の再解析はしない (走査開始のたびに
+        -- 同期的に固まる原因だった)。未保存の変更がある場合も
+        -- 捨てない。
+        if self._date_records_dirty then
+            return self._date_records
+        end
+        local path = self:dateRecordPath()
+        local mtime = path
+            and lfs.attributes(path, "modification") or nil
+        if mtime == self._date_records_file_mtime then
+            return self._date_records
+        end
+    end
     local records = {}
     self._date_records = records
     self._date_records_settings = nil
     self._date_records_dirty = false
     self._date_records_load_failed = false
+    self._date_records_file_mtime = nil
+    self._date_record_by_hash = nil
+    self._date_record_by_name = nil
     if not LuaSettings or type(LuaSettings.open) ~= "function" then
         self._date_records_load_failed = true
         return records
@@ -699,6 +942,8 @@ function FixEpubDates:loadDateRecords(force)
         return records
     end
     self._date_records_settings = settings
+    self._date_records_file_mtime =
+        lfs.attributes(path, "modification")
     local ok_read, raw = pcall(function()
         return settings:readSetting("records")
     end)
@@ -764,6 +1009,9 @@ function FixEpubDates:saveDateRecords()
         return false
     end
     self._date_records_dirty = false
+    local path = self:dateRecordPath()
+    self._date_records_file_mtime = path
+        and lfs.attributes(path, "modification") or nil
     return true
 end
 
@@ -901,9 +1149,11 @@ function FixEpubDates:recordNormalDate(path, name, mtime, size, hash, now)
             and existing.size == size
             and existing.name == name
             and (not hash or existing.hash == hash) then
-        -- 同じ記録の確認だけなら、保存を毎回走らせないよう
-        -- last_seen は1日に1回程度だけ更新する。
-        if not existing.last_seen or now - existing.last_seen >= 86400 then
+        -- 同じ記録の確認だけなら、記録ファイル全体の保存を
+        -- 頻繁に走らせないよう last_seen は週1回程度だけ更新する
+        -- (整理の保持期間は180日なので十分)。
+        if not existing.last_seen
+                or now - existing.last_seen >= 7 * 86400 then
             existing.last_seen = now
             self._date_records_dirty = true
         end
@@ -1000,6 +1250,7 @@ end
 -- 異常な本すべてについて、記録日時で直すか現在時刻で直すか決める。
 function FixEpubDates:resolveRecordedDates(abnormal, now)
     now = now or os.time()
+    if #abnormal == 0 then return 0, 0 end
     -- 走査中に記録した正常な複製からも引けるよう索引を作り直す。
     self:buildDateRecordIndexes()
     local recorded_count, now_count = 0, 0
@@ -1551,9 +1802,15 @@ local episode_cache_stale = nil
 -- をしないよう、確認は数秒に1回までにする
 local episode_cache_checked_at = 0
 local episode_recount_scheduled = false
+local episode_recount_waiting = false -- 共通ロックの順番待ち中
 -- ユーザーが数え直しを中止したら、その起動中は自動で再開しない
 -- (次回起動時にまた自動で数え直す)
 local episode_recount_cancelled = false
+-- 表示文字列の短期キャッシュ (path -> {text, reason, mode, at})。
+-- 一覧の再構築が短時間に重なっても sidecar を開き直さない。
+-- 話数キャッシュが更新されたら捨てる (update_episode_cache)。
+local display_string_cache = {}
+local display_string_cache_count = 0
 -- ファイルブラウザ側と読書画面側の別インスタンスで走査が
 -- 重ならないようにする全体ロック
 local date_fix_running = false
@@ -1652,43 +1909,25 @@ local function load_episode_cache(force)
         return records
     end
     episode_cache_stale = nil
+    -- 読み込んだ記録はそのまま使う。全話分のテーブルを複製して
+    -- 正規化し直すと、冊数×話数に比例して起動直後の表示が
+    -- 同期的に固まる。最低限の形だけ確認し、壊れた記録は
+    -- 表示側の pcall で本体表示にフォールバックする。
     for key, rec in pairs(raw) do
         if type(key) == "string" and key ~= ""
                 and type(rec) == "table"
                 and type(rec.total) == "number" and rec.total > 0
                 and type(rec.episodes) == "table"
-                and #rec.episodes > 0 then
-            local episodes = {}
-            for _, ep in ipairs(rec.episodes) do
-                if type(ep) == "table"
-                        and type(ep.i) == "number" and ep.i >= 1 then
-                    table.insert(episodes, {
-                        i = math.floor(ep.i),
-                        n = type(ep.n) == "number"
-                            and math.floor(ep.n) or nil,
-                        f = type(ep.f) == "number" and ep.f or nil,
-                    })
-                end
+                and #rec.episodes > 0
+                and type(rec.episodes[1]) == "table"
+                and type(rec.episodes[1].i) == "number"
+                and rec.episodes[1].i >= 1 then
+            rec.total = math.floor(rec.total)
+            if type(rec.method) ~= "string" then
+                rec.method = "spine"
             end
-            if #episodes > 0 then
-                records[key] = {
-                    mtime = type(rec.mtime) == "number"
-                        and rec.mtime or nil,
-                    size = type(rec.size) == "number"
-                        and rec.size or nil,
-                    total = math.floor(rec.total),
-                    episodes = episodes,
-                    offset = episodes[1].i - 1,
-                    spine_total = type(rec.spine_total) == "number"
-                        and rec.spine_total or nil,
-                    method = type(rec.method) == "string"
-                        and rec.method or "spine",
-                    diag = type(rec.diag) == "table"
-                        and rec.diag or nil,
-                    updated_at = type(rec.updated_at) == "number"
-                        and rec.updated_at or nil,
-                }
-            end
+            rec.offset = rec.episodes[1].i - 1
+            records[key] = rec
         end
     end
     return records
@@ -1758,7 +1997,8 @@ local function episode_cache_record(path, mtime, size)
         mtime, size = attr.modification, attr.size
     end
     local records = load_episode_cache()
-    local rec = records[canonical(path)] or records[path]
+    -- まずパスそのままで引き、realpath は外れた時だけ
+    local rec = records[path] or records[canonical(path)]
     if episode_record_matches(rec, mtime, size) then return rec end
     -- パス表記が走査時と表示時で違う場合 (SDカードのマウント表記、
     -- シンボリックリンク等) は、ファイル名＋サイズ＋日時が一致する
@@ -1797,7 +2037,7 @@ local function touch_episode_cache_mtime(path, mtime)
         return
     end
     local records = load_episode_cache()
-    local rec = records[canonical(path)] or records[path]
+    local rec = records[path] or records[canonical(path)]
     if rec and rec.mtime ~= mtime then
         rec.mtime = mtime
         episode_cache_dirty = true
@@ -1840,6 +2080,8 @@ local function update_episode_cache(path, name, mtime, size, info)
     }
     records[key] = new_record
     episode_cache_dirty = true
+    display_string_cache = {}
+    display_string_cache_count = 0
     -- 索引を丸ごと捨てると次の照合で全件分を作り直すため、
     -- この1冊分だけ差し替える
     if episode_cache_by_basename then
@@ -3014,6 +3256,8 @@ end
 function FixEpubDates:setProgressDisplayMode(mode)
     G_reader_settings:saveSetting("fixepubdates_progress_display", mode)
     progress_display_mode_cache = mode
+    display_string_cache = {}
+    display_string_cache_count = 0
     self:installProgressDisplayPatch()
     self:refreshFileBrowser()
     local labels = {
@@ -3037,6 +3281,12 @@ local function sidecar_display_info(path)
     if not DocSettings or type(path) ~= "string" then return nil end
     local cached = sidecar_display_cache[path]
     if cached then
+        -- 一覧再構築が短時間に重なる間は stat もしない
+        -- (本を読み終えて戻る頃には期限が切れて読み直す)
+        if not cached.missing and cached.checked_at
+                and now_seconds() - cached.checked_at < 8 then
+            return cached
+        end
         if cached.missing then
             if os.time() - cached.checked_at < 30 then
                 return nil
@@ -3081,6 +3331,7 @@ local function sidecar_display_info(path)
     local sidecar_mtime = lfs.attributes(sidecar_file, "modification")
     if cached and cached.sidecar_mtime == sidecar_mtime
             and not cached.missing then
+        cached.checked_at = now_seconds()
         return cached
     end
     local ok, doc_settings = pcall(function()
@@ -3091,6 +3342,7 @@ local function sidecar_display_info(path)
     local info = {
         sidecar_file = sidecar_file,
         sidecar_mtime = sidecar_mtime,
+        checked_at = now_seconds(),
         xpointer = type(data.last_xpointer) == "string"
             and data.last_xpointer or nil,
         percent = tonumber(data.percent_finished),
@@ -3109,13 +3361,11 @@ end
 
 -- 差し替え文字列。nil なら本体表示のまま。
 -- 戻り値: 文字列 or nil, 理由コード (診断用)
-local function episode_display_string(path)
+local function compute_episode_display_string(path, mode)
     if type(path) ~= "string"
-            or not path:lower():match("%.epub$") then
+            or path:sub(-5):lower() ~= ".epub" then
         return nil, "EPUB以外"
     end
-    local mode = progress_display_mode()
-    if mode == "original" then return nil, "本体通り設定" end
     local info = sidecar_display_info(path)
     if not info or (not info.xpointer and not info.percent) then
         return nil, "未読・位置情報なし"
@@ -3205,6 +3455,35 @@ local function episode_display_string(path)
     return percent_str, episode_reason
 end
 
+-- 表示フックは一覧の項目ごとに呼ばれるため、結果を短時間
+-- 覚えて sidecar オープン・キャッシュ照合を繰り返さない。
+-- 本体通り設定では何もしない。話数キャッシュ更新時と
+-- 表示形式変更時は捨てるので、古い文字列は残らない。
+local function episode_display_string(path)
+    local mode = progress_display_mode()
+    if mode == "original" then return nil, "本体通り設定" end
+    if type(path) ~= "string" then return nil, "EPUB以外" end
+    local cached = display_string_cache[path]
+    if cached and cached.mode == mode
+            and now_seconds() - cached.at < 8 then
+        return cached.text, cached.reason
+    end
+    local text, reason = compute_episode_display_string(path, mode)
+    if display_string_cache_count >= 2000
+            and not display_string_cache[path] then
+        display_string_cache = {}
+        display_string_cache_count = 0
+    end
+    if not display_string_cache[path] then
+        display_string_cache_count = display_string_cache_count + 1
+    end
+    display_string_cache[path] = {
+        text = text, reason = reason, mode = mode,
+        at = now_seconds(),
+    }
+    return text, reason
+end
+
 local function get_upvalue(func, wanted)
     if type(func) ~= "function" or not debug
             or not debug.getupvalue then
@@ -3243,6 +3522,10 @@ end
 local display_patch_done = {}
 
 function FixEpubDates:installProgressDisplayPatch()
+    -- 適用済みなら即戻る (PathChanged 等で何度も呼ばれるため)
+    if display_patch_done.list and display_patch_done.classic then
+        return
+    end
     -- CoverBrowser 詳細リスト (履歴の詳細リストも同じ部品)
     if not display_patch_done.list then
         local ok, err = pcall(function()
@@ -3674,20 +3957,33 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         return false
     end
     date_fix_running = true
+    -- 手動実行はロックに縛られないが、空いていれば取得して
+    -- 自動処理が割り込まないようにする。自動処理は順番待ちで
+    -- 取得済みのロックを持ってここへ来る。
+    if not opts.serial_lock then
+        try_acquire_serial_lock()
+    end
     local do_dates = opts.do_dates ~= false
     local do_progress = opts.do_progress ~= false
+    -- バックグラウンド走査は占有率を下げる (短いスライス＋
+    -- 長い間隔)。手動走査は従来に近い速さで進める。
+    local gap = opts.quiet_scan and GAP_SECONDS_QUIET
+        or GAP_SECONDS
     self._hash_cache = {}
     self._running = true
-    -- ファイルブラウザ側と読書画面側で別インスタンスが動くため、
-    -- 走査のたびに記録を読み直して古いキャッシュで上書きしない。
+    -- 記録はファイルが実際に変わっていた場合だけ読み直す
+    -- (loadDateRecords / load_episode_cache が更新日時で判定)。
+    -- 移動・改名照合の索引は必要になった時に作る。
     -- ここで例外が出てもロックを残さない。
     local ok_setup, setup_err = pcall(function()
         self:loadDateRecords(true)
-        self:buildDateRecordIndexes()
-        load_episode_cache(true)
+        self._date_record_by_hash = nil
+        self._date_record_by_name = nil
+        load_episode_cache()
     end)
     if not ok_setup then
         logger.warn("FixEpubDates: date fix setup error", setup_err)
+        release_serial_lock()
         self._running = false
         date_fix_running = false
         self._hash_cache = nil
@@ -3698,6 +3994,12 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         return false
     end
+    -- 古い話数キャッシュの数え直し中は、変更の無い本も含めて
+    -- キャッシュの無い本をすべて数える。それ以外のバック
+    -- グラウンド走査では、変更・新規の本だけ数える。
+    local recount_needed = episode_cache_stale ~= nil
+        or episode_recount_pending()
+    local scan_date_records = self:loadDateRecords()
     episode_stats = { cached = 0, toc = 0, spine = 0, failed = 0,
         example = nil }
     local cancelled = false
@@ -3723,11 +4025,13 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
         end)
         if not ok_save then record_save_failed = true end
+        -- 保存まで終わってから共通ロックを解放する
+        release_serial_lock()
         self._running = false
         date_fix_running = false
         self._hash_cache = nil
         pcall(function()
-            if not opts.quiet_scan then
+            if not opts.quiet_scan or opts.episode_recount then
                 -- 走査で増えた話数キャッシュを既存の一覧へ反映する
                 self:installProgressDisplayPatch()
                 self:refreshFileBrowser()
@@ -3921,6 +4225,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local fixed_recorded, fixed_now, failed = 0, 0, 0
         local progress_fixed, progress_fix_failed = 0, {}
         local function step()
+            serial_lock_heartbeat()
             local slice_start = now_seconds()
             local did = 0
             while index <= #abnormal and not cancelled
@@ -4045,8 +4350,24 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         for _, item in ipairs(abnormal) do
             if item.record_key then protected_keys[item.record_key] = true end
         end
-        self:pruneDateRecords(
-            roots, seen_files, protected_keys, truncated, now)
+        -- 記録の整理は全記録の確認を伴うため、バックグラウンド
+        -- 走査では週1回までにする (保持期間は180日)。
+        local last_prune = G_reader_settings:readSetting(
+            "fixepubdates_last_prune")
+        if not opts.quiet_scan or type(last_prune) ~= "number"
+                or now - last_prune >= 7 * 86400 then
+            self:pruneDateRecords(
+                roots, seen_files, protected_keys, truncated, now)
+            G_reader_settings:saveSetting(
+                "fixepubdates_last_prune", now)
+        end
+        -- 全冊の進捗一次判定まで済んだ走査は、次回の起動時
+        -- チェックを変更分だけに絞るための起点にする。
+        if not truncated and do_progress
+                and not opts.progress_changed_only then
+            G_reader_settings:saveSetting(
+                "fixepubdates_last_full_progress_check", now)
+        end
         if self._date_records_dirty and not self:saveDateRecords() then
             record_save_failed = true
         end
@@ -4083,7 +4404,14 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     "※ 件数が多いため途中で打ち切りました。"
                     .. "残りは次回起動時にまた自動で数え直します。")
             end
-            finish(table.concat(done_lines, "\n"))
+            -- バックグラウンド処理中に読書を始めていたら、
+            -- 完了通知で邪魔しない
+            if self.ui and self.ui.document
+                    and self.ui.document.file then
+                finish(nil)
+            else
+                finish(table.concat(done_lines, "\n"))
+            end
             return
         end
         if opts.startup and fixable == 0 then
@@ -4119,7 +4447,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             finish(table.concat(lines, "\n"))
             return
         end
-        -- 修正はファイル日時を変えるため、結果を見せて改めて確認する
+        -- 修正はファイル日時を変えるため、結果を見せて改めて確認する。
+        -- 確認待ちの間は共通ロックを解放し、他を待たせない。
+        release_serial_lock()
         self:hideInputShield()
         UIManager:show(ConfirmBox:new{
             dismissable = false,
@@ -4148,6 +4478,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 },
             } },
             ok_callback = guard(function()
+                try_acquire_serial_lock()
                 self:showInputShield(request_cancel)
                 schedule_next(guard(fixPhase))
             end),
@@ -4171,6 +4502,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         self:raiseInputShield()
     end
     local function scanStep()
+        serial_lock_heartbeat()
         -- 時間スライスで区切り、UIへ定期的に制御を戻す。
         -- 重い1冊 (ハッシュ計算・EPUB再計算) は1スライスに
         -- 原則1件までとし、終わったらすぐ次へ回す。
@@ -4180,11 +4512,14 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local entries_done = 0
         local hash_start = self._hash_computations or 0
         local parse_start = self._progress_parses or 0
+        local max_entries = opts.quiet_scan and 100 or 200
+        local max_hashes = opts.quiet_scan and 2 or 5
         while #stack > 0 and not cancelled
-                and entries_done < 200
+                and entries_done < max_entries
                 and (entries_done == 0
                     or now_seconds() - slice_start < slice)
-                and (self._hash_computations or 0) - hash_start < 5
+                and (self._hash_computations or 0) - hash_start
+                    < max_hashes
                 and (self._progress_parses or 0) - parse_start < 1 do
             local top = stack[#stack]
             if not top.iter then
@@ -4217,7 +4552,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                 { dir = full, depth = top.depth + 1 })
                         end
                     elseif mode == "file"
-                            and entry:lower():match("%.epub$") then
+                            and entry:sub(-5):lower() == ".epub" then
                         local key = canonical(full)
                         if not seen_files[key] then
                             seen_files[key] = true
@@ -4227,15 +4562,40 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                 break
                             end
                             scanned = scanned + 1
+                            -- 前回記録と日時・サイズが同じ本は
+                            -- 「変更なし」。起動時のバックグラウンド
+                            -- 走査では、進捗の sidecar 読みと話数
+                            -- 計算をこの本では省く (日時異常の
+                            -- 判定自体は全冊行う)。
+                            local existing = scan_date_records[key]
+                                or scan_date_records[full]
+                            local unchanged = existing ~= nil
+                                and existing.size == attr.size
+                                and type(existing.mtime) == "number"
+                                and type(attr.modification)
+                                    == "number"
+                                and math.abs(existing.mtime
+                                    - attr.modification)
+                                    <= DATE_RECORD_TOLERANCE
+                            local abnormal_item
                             if do_dates then
-                                local item = self:classifyAndRecordFile(
-                                    full, entry, attr.modification,
-                                    attr.size, now)
-                                if item then
-                                    table.insert(abnormal, item)
+                                abnormal_item =
+                                    self:classifyAndRecordFile(
+                                        full, entry,
+                                        attr.modification,
+                                        attr.size, now)
+                                if abnormal_item then
+                                    table.insert(abnormal,
+                                        abnormal_item)
                                 end
                             end
-                            if do_progress then
+                            if do_progress
+                                    and opts.progress_changed_only
+                                    and unchanged
+                                    and not abnormal_item then
+                                progress_normal =
+                                    progress_normal + 1
+                            elseif do_progress then
                                 -- 日時修正より前に進捗を判定する
                                 -- (日時を戻すと更新検出が鈍るため)
                                 local kind, result =
@@ -4268,8 +4628,12 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                         progress_normal + 1
                                 end
                             end
-                            if not episode_cache_record(full,
-                                    attr.modification, attr.size) then
+                            if (not opts.quiet_scan
+                                    or not unchanged
+                                    or recount_needed)
+                                    and not episode_cache_record(full,
+                                        attr.modification,
+                                        attr.size) then
                                 table.insert(episode_pending, {
                                     path = full, name = entry,
                                     mtime = attr.modification,
@@ -4283,7 +4647,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         if progress then progress:update(scanned) end
         if #stack > 0 and not cancelled then
-            schedule_next(guard(scanStep))
+            schedule_next(guard(scanStep), gap)
             return
         end
         if progress then progress:close() end
@@ -4325,11 +4689,14 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             self:raiseInputShield()
         end
         local function episodeStep()
+            serial_lock_heartbeat()
             local slice = opts.quiet_scan and SLICE_SECONDS_QUIET
                 or SLICE_SECONDS
             local slice_start = now_seconds()
-            local did = 0
+            local did, parsed = 0, 0
+            local max_parsed = opts.quiet_scan and 1 or 4
             while ep_index <= #episode_pending and not cancelled
+                    and parsed < max_parsed
                     and (did == 0
                         or now_seconds() - slice_start < slice) do
                 local item = episode_pending[ep_index]
@@ -4338,6 +4705,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 end
                 if not episode_cache_record(item.path, item.mtime,
                         item.size) then
+                    parsed = parsed + 1
                     local info = self:epubEpisodeInfo(item.path)
                     if info then
                         update_episode_cache(item.path, item.name,
@@ -4356,7 +4724,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 ep_progress:update(ep_index - 1)
             end
             if ep_index <= #episode_pending and not cancelled then
-                schedule_next(guard(episodeStep))
+                schedule_next(guard(episodeStep), gap)
                 return
             end
             if ep_progress then ep_progress:close() end
@@ -4382,9 +4750,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 return
             end
             -- 集計・記録保存で画面が固まらないよう1回UIへ戻す
-            schedule_next(guard(afterScan))
+            schedule_next(guard(afterScan), gap)
         end
-        schedule_next(guard(episodeStep))
+        schedule_next(guard(episodeStep), gap)
     end
     local ok_dispatch, dispatch_err = pcall(guard(scanStep))
     if not ok_dispatch then
@@ -4686,6 +5054,8 @@ function FixEpubDates:runCleanup(roots)
         return false
     end
     date_fix_running = true
+    -- 手動実行なので縛られないが、空いていれば取得する
+    try_acquire_serial_lock()
     self._running = true
     local cancelled = false
     local function request_cancel() cancelled = true end
@@ -4695,6 +5065,7 @@ function FixEpubDates:runCleanup(roots)
         if finished then return end
         finished = true
         schedule_fail_handler = nil
+        release_serial_lock()
         self._running = false
         date_fix_running = false
         pcall(function()
@@ -4780,6 +5151,7 @@ function FixEpubDates:runCleanup(roots)
         local index, deleted, failed, skipped = 1, 0, 0, 0
         local first_error
         local function step()
+            serial_lock_heartbeat()
             local slice_start = now_seconds()
             local did = 0
             while index <= #candidates and not cancelled
@@ -4871,6 +5243,8 @@ function FixEpubDates:runCleanup(roots)
             finish(table.concat(lines, "\n"))
             return
         end
+        -- 確認待ちの間は共通ロックを解放する
+        release_serial_lock()
         self:hideInputShield()
         local lines = {
             string.format("消すもの: %d 件", #candidates),
@@ -4890,6 +5264,7 @@ function FixEpubDates:runCleanup(roots)
             ok_text = "消す",
             cancel_text = "中止",
             ok_callback = guard(function()
+                try_acquire_serial_lock()
                 schedule_next(guard(function()
                     deletePhase(candidates, ambiguous)
                 end))
@@ -4901,6 +5276,7 @@ function FixEpubDates:runCleanup(roots)
     end
 
     local function scanStep()
+        serial_lock_heartbeat()
         local slice_start = now_seconds()
         local done = 0
         while #stack > 0 and not cancelled and done < 200
@@ -5008,12 +5384,15 @@ function FixEpubDates:setDateCheckMode(mode)
 end
 
 -- 古い話数キャッシュを検出したら、知らせて選ばせるのではなく
--- 自動で数え直しの走査を走らせる。起動直後は画面が安定して
--- いないため少し待ち、読書中や他の走査中は延期する。走査は
--- 時間スライス分割で進捗を表示し、画面タップで中止できる。
--- 中止した場合はその起動中は再開せず、次回起動時にまた走らせる。
+-- 自動で数え直しの走査を走らせる。起動直後は他プラグインの
+-- 起動時処理と重なるため大きく待ち、読書中や他の走査中は
+-- 延期する。走査は進捗ダイアログや入力ロックを出さない
+-- 低負荷のバックグラウンド処理として進め、完了時だけ知らせる
+-- (読書中なら完了通知も出さない)。途中で終了した分は
+-- 次回起動時にまた自動で数え直す。
 function FixEpubDates:maybeAutoEpisodeRecount(delay, force_schedule)
-    if episode_recount_scheduled or episode_recount_cancelled then
+    if episode_recount_scheduled or episode_recount_waiting
+            or episode_recount_cancelled then
         return
     end
     if not force_schedule then
@@ -5042,7 +5421,7 @@ function FixEpubDates:tryAutoEpisodeRecount()
         return
     end
     -- 読書中は邪魔しない。ファイルブラウザへ戻った時
-    -- (onPathChanged) か、30秒ごとの再確認で走らせる。
+    -- (onPathChanged) か、1分ごとの再確認で走らせる。
     if self.ui and self.ui.document and self.ui.document.file then
         self:maybeAutoEpisodeRecount(60, true)
         return
@@ -5055,11 +5434,36 @@ function FixEpubDates:tryAutoEpisodeRecount()
             .. " no scan roots")
         return
     end
-    self:runDateFix(false, roots, {
-        episode_recount = true,
-        do_dates = false,
-        do_progress = false,
-    })
+    -- 共通ロックの順番待ち: バックアップ作成中や他の自動処理が
+    -- 実行中なら10秒ごとに再確認し、上限30分を超えたら
+    -- その起動では見送る (数え直しが必要な状態は残る)。
+    episode_recount_waiting = true
+    acquire_serial_slot(os.time() + SERIAL_WAIT_LIMIT, function()
+        episode_recount_waiting = false
+        if episode_recount_cancelled then return false end
+        if self._running or date_fix_running
+                or (self.ui and self.ui.document
+                    and self.ui.document.file) then
+            self:maybeAutoEpisodeRecount(60, true)
+            return false
+        end
+        local current_roots = self:dateFixRoots()
+        if #current_roots == 0 then return false end
+        local started = self:runDateFix(false, current_roots, {
+            episode_recount = true,
+            quiet_scan = true, -- 操作を妨げない低負荷処理
+            serial_lock = true,
+            do_dates = false,
+            do_progress = false,
+        })
+        return started ~= false
+    end, function()
+        episode_recount_waiting = false
+        -- その起動では見送る。次回起動時にまた自動で数え直す。
+        episode_recount_cancelled = true
+        logger.warn("FixEpubDates: episode recount gave up"
+            .. " waiting for serial lock")
+    end)
 end
 
 local startup_date_check_done = false
@@ -5067,32 +5471,74 @@ function FixEpubDates:maybeStartupDateCheck()
     if startup_date_check_done then return end
     startup_date_check_done = true
     if self:dateCheckMode() == "off" then return end
-    -- 起動直後は画面が安定していないため少し待つ。読書画面と
-    -- ファイルブラウザの両方で init されても1回だけ実行する。
-    local function check()
-        if self._running or date_fix_running then
-            -- 話数の数え直し等が走っている間は後回しにする
-            UIManager:scheduleIn(60, check)
+    -- 起動直後は自動バックアップ・Koofr自動更新・プラグイン
+    -- 更新確認と重なるため、最後に回るよう90秒後までずらし、
+    -- さらに共通ロックで順番待ちする。読書画面とファイル
+    -- ブラウザの両方で init されても1回だけ実行する。
+    local function check(deadline)
+        deadline = deadline or os.time() + SERIAL_WAIT_LIMIT
+        if os.time() > deadline then
+            logger.warn("FixEpubDates: startup check gave up"
+                .. " waiting for serial lock")
             return
         end
-        local mode = self:dateCheckMode()
-        if mode == "off" then return end
-        local roots = self:dateFixRoots()
-        if #roots == 0 then return end
-        self:runDateFix(true, roots, {
-            startup = true,
-            quiet_scan = true,
-            auto_fix = mode == "auto",
-            do_dates = true,
-            do_progress = true,
-            -- 起動時は重くならないよう、書籍設定を読む一次判定で
-            -- 絞り、EPUB本文の再計算は「EPUBが書籍設定より新しい
-            -- 本」と「100%・総ページ数1など疑いのある本」だけに
-            -- 限る。自動修正モードでは日時とあわせて進捗も直す。
-            progress_light = true,
-        })
+        if self._running or date_fix_running then
+            -- 他の走査が走っている間は後回しにする
+            UIManager:scheduleIn(60, function()
+                check(deadline)
+            end)
+            return
+        end
+        if self:dateCheckMode() == "off" then return end
+        if #self:dateFixRoots() == 0 then return end
+        -- 進捗の sidecar 読みは、通常は前回記録から日時・
+        -- サイズが変わった本と新規・異常な本だけに絞る。
+        -- EPUB未変更でも疑いのある本 (100%・総ページ数1等) を
+        -- 拾う全冊の一次判定は週1回だけ行う (手動走査でも
+        -- 行われ、その時点で起点が更新される)。記録が無い
+        -- 初回は、従来版が起動のたびに全冊調べていたため、
+        -- ここを起点として変更分だけから始める。
+        -- 共通ロックの順番待ち: バックアップ作成中や他の自動
+        -- 処理が実行中なら10秒ごとに再確認し、上限30分を
+        -- 超えたらその起動では見送る。
+        acquire_serial_slot(deadline, function()
+            if self._running or date_fix_running then
+                UIManager:scheduleIn(60, function()
+                    check(deadline)
+                end)
+                return false
+            end
+            local mode = self:dateCheckMode()
+            if mode == "off" then return false end
+            local roots = self:dateFixRoots()
+            if #roots == 0 then return false end
+            local last_full = G_reader_settings:readSetting(
+                "fixepubdates_last_full_progress_check")
+            local changed_only = true
+            if type(last_full) ~= "number" then
+                G_reader_settings:saveSetting(
+                    "fixepubdates_last_full_progress_check",
+                    os.time())
+            elseif os.time() - last_full >= 7 * 86400 then
+                changed_only = false
+            end
+            local started = self:runDateFix(true, roots, {
+                startup = true,
+                quiet_scan = true,
+                serial_lock = true,
+                auto_fix = mode == "auto",
+                do_dates = true,
+                do_progress = true,
+                progress_light = true,
+                progress_changed_only = changed_only,
+            })
+            return started ~= false
+        end, function()
+            logger.warn("FixEpubDates: startup check gave up"
+                .. " waiting for serial lock")
+        end)
     end
-    UIManager:scheduleIn(15, check)
+    UIManager:scheduleIn(90, check)
 end
 
 
