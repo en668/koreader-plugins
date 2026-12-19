@@ -44,6 +44,8 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 コンフリクトを、確認してから消す掃除もできる。書籍設定本体
 (metadata.*.lua) や用途不明のJSON、本体が無い/新しいものは消さない。
 
+あわせて、本を開いた時に最後に読んだ日時を記録しておき、本の更新や
+日時の付け直しでアクセス日時が変わっても、走査時に記録へ戻せる。
 他のプラグインへの依存はない。対象フォルダはホームフォルダ、
 追加で指定したフォルダ、開いている本のフォルダ。
 
@@ -131,6 +133,14 @@ end
 
 function FixEpubDates:onReaderReady()
     self:installProgressDisplayPatch()
+    -- 最後に読んだ日を随時記録する (読みを邪魔しないよう
+    -- 保存は少し遅らせてまとめる)。
+    pcall(function() self:recordLastReadNow(false) end)
+end
+
+function FixEpubDates:onCloseDocument()
+    -- 閉じた時点を最後に読んだ日時として確定し、すぐ保存する。
+    pcall(function() self:recordLastReadNow(true) end)
 end
 
 -- 本体に FileManagerReady イベントは無いため、実際に飛んでくる
@@ -1611,7 +1621,8 @@ function FixEpubDates:confirmResetDateRecords()
             .. "すべてリセットしますか？\n\n"
             .. "EPUBファイル自体は変更されません。\n"
             .. "リセット後は、正常な日時を再び走査して\n"
-            .. "記録するまで、異常な日時は現在時刻へ修正されます。",
+            .. "記録するまで、異常な日時は現在時刻へ修正されます。\n"
+            .. "最後に読んだ日の記録も消えます。",
         ok_text = "リセットする",
         ok_callback = function()
             self._date_records = {}
@@ -1635,6 +1646,13 @@ function FixEpubDates:confirmResetDateRecords()
             end
             self._date_record_by_hash = nil
             self._date_record_by_name = nil
+            -- 最後に読んだ日の記録もあわせて消す
+            self:loadLastReadRecords(true)
+            self._lastread_records = {}
+            self._lastread_dirty = true
+            if not self:saveLastReadRecords() then
+                saved = false
+            end
             if saved then
                 showInfo("記録した日時をリセットしました。", 3)
             else
@@ -1734,6 +1752,284 @@ function FixEpubDates:fixAbnormalMtime(path, now, recorded_mtime)
         return false, false, "now", mtime
     end
     return true, true, "now", mtime
+end
+
+
+----------------------------------------------------------------------
+-- 最後に読んだ日の記録と復元
+--
+-- ファイルブラウザの「最後に読んだ日」は EPUB ファイルの
+-- アクセス日時 (atime) そのもので、本を更新で置き換えたり
+-- 日時を付け直したりすると変わってしまう。そこで本を開いた時
+-- (ReaderReady) と閉じた時 (CloseDocument) に、パスと日時を
+-- settings/fixepubdates_lastread.lua へ随時記録する。走査時に
+-- atime が記録とずれていたら記録の方へ戻す (mtime は変えない)。
+-- 本当に新しく読んだ場合は開いた時点で記録が更新されているため、
+-- 古い記録で上書きすることはない。逆に、記録より新しい atime は
+-- 更新・同期等による外部の付け直しとみなして戻す (プラグインを
+-- 無効にしている間に読んだ分は戻ってしまう点に注意)。
+-- 記録が無い本は、読書履歴の日時があればそれを、無ければ現在の
+-- atime (正常な場合) を最初の記録として取り込む。
+----------------------------------------------------------------------
+
+local LASTREAD_FILE = "fixepubdates_lastread.lua"
+local LASTREAD_TOLERANCE = 120 -- 開いた時刻と atime のずれ許容 (秒)
+local lastread_save_scheduled = false
+
+function FixEpubDates:lastReadPath()
+    if not DataStorage
+            or type(DataStorage.getSettingsDir) ~= "function" then
+        return nil
+    end
+    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
+    if not ok or type(dir) ~= "string" or dir == "" then return nil end
+    return dir:gsub("/+$", "") .. "/" .. LASTREAD_FILE
+end
+
+function FixEpubDates:loadLastReadRecords(force)
+    if self._lastread_records and not force then
+        return self._lastread_records
+    end
+    if self._lastread_records and force
+            and not self._lastread_load_failed
+            and not self._lastread_dirty then
+        local path = self:lastReadPath()
+        local mtime = path
+            and lfs.attributes(path, "modification") or nil
+        if mtime == self._lastread_file_mtime then
+            return self._lastread_records
+        end
+    end
+    local records = {}
+    self._lastread_records = records
+    self._lastread_settings = nil
+    self._lastread_dirty = false
+    self._lastread_load_failed = false
+    self._lastread_file_mtime = nil
+    if not LuaSettings or type(LuaSettings.open) ~= "function" then
+        self._lastread_load_failed = true
+        return records
+    end
+    local path = self:lastReadPath()
+    if not path then
+        self._lastread_load_failed = true
+        return records
+    end
+    local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
+    if not ok or not settings then
+        logger.warn("FixEpubDates: lastread records open failed", settings)
+        self._lastread_load_failed = true
+        return records
+    end
+    self._lastread_settings = settings
+    self._lastread_file_mtime = lfs.attributes(path, "modification")
+    local ok_read, raw = pcall(function()
+        return settings:readSetting("records")
+    end)
+    if not ok_read or (raw ~= nil and type(raw) ~= "table") then
+        logger.warn("FixEpubDates: lastread records read failed", raw)
+        self._lastread_load_failed = true
+        return records
+    end
+    if raw == nil then return records end
+    local now = os.time()
+    for key, rec in pairs(raw) do
+        if type(key) == "string" and key ~= ""
+                and type(rec) == "table"
+                and type(rec.last_read) == "number"
+                and not self:abnormalMtime(rec.last_read, now) then
+            records[key] = {
+                last_read = rec.last_read,
+                name = type(rec.name) == "string" and rec.name or nil,
+                size = type(rec.size) == "number" and rec.size or nil,
+            }
+        end
+    end
+    return records
+end
+
+function FixEpubDates:saveLastReadRecords()
+    if not self._lastread_dirty then return true end
+    if self._lastread_load_failed or not self._lastread_settings then
+        return false
+    end
+    local ok, err = pcall(function()
+        self._lastread_settings:saveSetting("version", 1)
+        self._lastread_settings:saveSetting(
+            "records", self._lastread_records or {})
+        self._lastread_settings:saveSetting("updated_at", os.time())
+        self._lastread_settings:flush()
+    end)
+    if not ok then
+        logger.warn("FixEpubDates: save lastread records failed", err)
+        return false
+    end
+    self._lastread_dirty = false
+    local path = self:lastReadPath()
+    self._lastread_file_mtime = path
+        and lfs.attributes(path, "modification") or nil
+    return true
+end
+
+-- 保存を少し遅らせてまとめる (開くたびに全記録を書き直さない)。
+function FixEpubDates:scheduleSaveLastRead()
+    if lastread_save_scheduled then return end
+    lastread_save_scheduled = true
+    UIManager:scheduleIn(3, function()
+        lastread_save_scheduled = false
+        pcall(function() self:saveLastReadRecords() end)
+    end)
+end
+
+-- 開いている本の最後に読んだ日時を今として記録する。
+-- flush=true (閉じた時) はすぐ保存し、それ以外は遅延保存。
+function FixEpubDates:recordLastReadNow(flush)
+    local file = self.ui and self.ui.document
+        and self.ui.document.file
+    if type(file) ~= "string" or file == "" then return false end
+    if file:sub(-5):lower() ~= ".epub" then return false end
+    local now = os.time()
+    local records = self:loadLastReadRecords(true)
+    local key = canonical(file) or file
+    local existing = records[key]
+    if existing
+            and math.abs(existing.last_read - now)
+                <= LASTREAD_TOLERANCE
+            and not flush then
+        return true -- ほぼ同じ記録があるので書き直さない
+    end
+    local attr = lfs.attributes(file)
+    records[key] = {
+        last_read = now,
+        name = basename(file),
+        size = attr and attr.size or (existing and existing.size),
+    }
+    self._lastread_dirty = true
+    if flush then
+        return self:saveLastReadRecords()
+    end
+    self:scheduleSaveLastRead()
+    return true
+end
+
+-- 読書履歴から最後に開いた日時を引く (記録の初期取り込み用)。
+function FixEpubDates:historyLastRead(path, now)
+    now = now or os.time()
+    if not self._history_map then
+        self._history_map = {}
+        local ok, ReadHistory = pcall(require, "readhistory")
+        if ok and type(ReadHistory) == "table"
+                and type(ReadHistory.hist) == "table" then
+            for _, v in ipairs(ReadHistory.hist) do
+                if type(v) == "table" and type(v.file) == "string"
+                        and type(v.time) == "number" then
+                    local key = canonical(v.file) or v.file
+                    if not self._history_map[key]
+                            or v.time > self._history_map[key] then
+                        self._history_map[key] = v.time
+                    end
+                end
+            end
+        end
+    end
+    local key = canonical(path) or path
+    local t = self._history_map[key] or self._history_map[path]
+    if type(t) == "number" and not self:abnormalMtime(t, now) then
+        return t
+    end
+    return nil
+end
+
+-- 走査中の1冊について、最後に読んだ日のずれを判定する。
+-- 戻り値: 復元候補なら item、無ければ nil。
+-- 記録が無い本は履歴日時 or 現在の atime を記録として取り込む。
+function FixEpubDates:checkLastRead(path, name, atime, size, now)
+    now = now or os.time()
+    -- 開いている本は読書中なので対象にしない (記録は開いた時に済む)
+    local current = self.ui and self.ui.document
+        and self.ui.document.file
+    if current and (canonical(current) or current)
+            == (canonical(path) or path) then
+        return nil
+    end
+    local records = self:loadLastReadRecords()
+    local key = canonical(path) or path
+    local record = records[key]
+    if not record then
+        -- 移動・改名した本はファイル名+サイズが一意な場合だけ引き継ぐ
+        local found_key, found = nil, nil
+        for k, rec in pairs(records) do
+            if rec.name == name and rec.size == size
+                    and not is_file(k) then
+                if found then found = false break end
+                found_key, found = k, rec
+            end
+        end
+        if found then
+            record = found
+            records[key] = record
+            records[found_key] = nil
+            self._lastread_dirty = true
+        end
+    end
+    if not record then
+        local seed = self:historyLastRead(path, now)
+        if not seed and type(atime) == "number"
+                and not self:abnormalMtime(atime, now) then
+            seed = atime
+        end
+        if seed then
+            records[key] = {
+                last_read = seed, name = name, size = size,
+            }
+            self._lastread_dirty = true
+            record = records[key]
+        else
+            return nil
+        end
+    end
+    if type(atime) == "number"
+            and not self:abnormalMtime(atime, now)
+            and math.abs(atime - record.last_read)
+                <= LASTREAD_TOLERANCE then
+        if record.size ~= size or record.name ~= name then
+            record.size, record.name = size, name
+            self._lastread_dirty = true
+        end
+        return nil
+    end
+    return {
+        path = path, name = name, size = size,
+        atime = atime, last_read = record.last_read,
+        reason = "最後に読んだ日が記録と異なる",
+    }
+end
+
+-- atime だけを記録へ戻す (mtime は現在のまま変えない)。
+function FixEpubDates:restoreLastRead(item, now)
+    now = now or os.time()
+    if type(lfs.touch) ~= "function" then return false end
+    local mtime = lfs.attributes(item.path, "modification")
+    if type(mtime) ~= "number"
+            or self:abnormalMtime(mtime, now) then
+        -- mtime 自体が異常な本は日時修正側に任せる
+        return false
+    end
+    pcall(function()
+        return lfs.touch(item.path, item.last_read, mtime)
+    end)
+    local atime = lfs.attributes(item.path, "access")
+    local new_mtime = lfs.attributes(item.path, "modification")
+    if type(atime) == "number"
+            and not self:abnormalMtime(atime, os.time())
+            and math.abs(atime - item.last_read) <= 86400
+            and type(new_mtime) == "number"
+            and math.abs(new_mtime - mtime) <= 86400 then
+        return true
+    end
+    logger.warn("FixEpubDates: lastread restore failed",
+        item.path, item.last_read, atime)
+    return false
 end
 
 ----------------------------------------------------------------------
@@ -4396,6 +4692,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     -- ここで例外が出てもロックを残さない。
     local ok_setup, setup_err = pcall(function()
         self:loadDateRecords(true)
+        self:loadLastReadRecords(true)
+        self._history_map = nil
         self._date_record_by_hash = nil
         self._date_record_by_name = nil
         load_episode_cache()
@@ -4450,6 +4748,10 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local ok_save = pcall(function()
             if self._date_records_dirty
                     and not self:saveDateRecords() then
+                record_save_failed = true
+            end
+            if self._lastread_dirty
+                    and not self:saveLastReadRecords() then
                 record_save_failed = true
             end
             if not save_episode_cache() then
@@ -4510,6 +4812,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     local scanned, abnormal, truncated = 0, {}, false
     local recorded_candidates, now_candidates = 0, 0
     local progress_candidates, progress_failed = {}, {}
+    local lastread_candidates = {}
     local progress_normal, progress_unopened, progress_skipped = 0, 0, 0
     -- 調べられなかった・対象外の理由別集計 (表示用。題名は出さない)
     local progress_reasons = {} -- category -> {label, count, error}
@@ -4542,6 +4845,11 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             table.insert(lines, string.format(
                 "記録した日時で修正: %d 冊／記録なし（現在時刻）: %d 冊",
                 recorded_candidates, now_candidates))
+        end
+        if do_dates then
+            table.insert(lines, string.format(
+                "最後に読んだ日が記録と異なる本: %d 冊",
+                #lastread_candidates))
         end
         -- 題名は列挙せず、異常の理由ごとの件数だけ出す
         local abnormal_reasons = {}
@@ -4661,7 +4969,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     end
 
     local function fixPhase()
-        local total_fix = #abnormal + #progress_candidates
+        local total_fix = #abnormal + #lastread_candidates
+            + #progress_candidates
         local progress = ProgressReporter:new(
             "日時と進捗を修正中…", total_fix, "冊")
         progress.cancelable = true
@@ -4671,6 +4980,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local index = 1
         local fixed_recorded, fixed_now, failed = 0, 0, 0
         local progress_fixed, progress_fix_failed = 0, {}
+        local lastread_fixed, lastread_failed = 0, 0
+        local lr_index = 1
         local function step()
             current_stage = "修正中"
             scheduler:touch(current_stage, { scanned = scanned,
@@ -4716,6 +5027,28 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
                 return
             end
+            -- 続けて最後に読んだ日の復元 (atime だけ戻す)
+            local lrdid = 0
+            while lr_index <= #lastread_candidates and not cancelled
+                    and (lrdid == 0
+                        or now_seconds() - slice_start
+                            < SLICE_SECONDS) do
+                local item = lastread_candidates[lr_index]
+                progress:update(#abnormal + lr_index - 1)
+                local ok_lr = self:restoreLastRead(item, os.time())
+                if ok_lr then
+                    lastread_fixed = lastread_fixed + 1
+                else
+                    lastread_failed = lastread_failed + 1
+                end
+                lr_index = lr_index + 1
+                lrdid = lrdid + 1
+            end
+            progress:update(#abnormal + lr_index - 1)
+            if lr_index <= #lastread_candidates and not cancelled then
+                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
+                return
+            end
             -- 続けて進捗の書き換え (同じポップアップのまま)
             local pindex = progress_fixed + #progress_fix_failed + 1
             local pdid = 0
@@ -4724,7 +5057,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                         or now_seconds() - slice_start
                             < SLICE_SECONDS) do
                 local item = progress_candidates[pindex]
-                progress:update(#abnormal + pindex - 1)
+                progress:update(#abnormal + #lastread_candidates
+                    + pindex - 1)
                 local ok, err = self:applyProgressFix(item)
                 if ok then
                     progress_fixed = progress_fixed + 1
@@ -4735,7 +5069,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 pindex = pindex + 1
                 pdid = pdid + 1
             end
-            progress:update(#abnormal + pindex - 1)
+            progress:update(#abnormal + #lastread_candidates
+                + pindex - 1)
             if pindex <= #progress_candidates and not cancelled then
                 scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
                 return
@@ -4745,17 +5080,26 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     and not self:saveDateRecords() then
                 record_save_failed = true
             end
+            if self._lastread_dirty
+                    and not self:saveLastReadRecords() then
+                record_save_failed = true
+            end
             local lines = summary_lines()
             table.insert(lines, "")
             table.insert(lines, string.format(
                 "日時を直した件数: %d 冊（記録 %d／現在時刻 %d）",
                 fixed_recorded + fixed_now, fixed_recorded, fixed_now))
+            if do_dates then
+                table.insert(lines, string.format(
+                    "最後に読んだ日を戻した件数: %d 冊",
+                    lastread_fixed))
+            end
             if do_progress then
                 table.insert(lines, string.format(
                     "進捗を直した件数: %d 冊", progress_fixed))
             end
-            local total_failed = failed + #progress_fix_failed
-                + #progress_failed
+            local total_failed = failed + lastread_failed
+                + #progress_fix_failed + #progress_failed
             if total_failed > 0 then
                 table.insert(lines, string.format(
                     "失敗件数: %d 件", total_failed))
@@ -4768,6 +5112,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             if cancelled then
                 local remaining = total_fix
                     - (fixed_recorded + fixed_now + failed
+                        + lastread_fixed + lastread_failed
                         + progress_fixed + #progress_fix_failed)
                 table.insert(lines, "")
                 table.insert(lines, string.format(
@@ -4823,8 +5168,13 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         if self._date_records_dirty and not self:saveDateRecords() then
             record_save_failed = true
         end
+        if self._lastread_dirty
+                and not self:saveLastReadRecords() then
+            record_save_failed = true
+        end
         local lines = summary_lines()
-        local fixable = #abnormal + #progress_candidates
+        local fixable = #abnormal + #lastread_candidates
+            + #progress_candidates
         -- 話数の数え直しまで走査が終わったので、古いキャッシュの
         -- 数え直しは済んだものとして記録を消す (打ち切り時は残し、
         -- 次回起動時にまた自動で走らせる)。
@@ -4917,6 +5267,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 .. table.concat(lines, "\n") .. "\n\n"
                 .. "まとめて修正しますか？\n"
                 .. "日時は記録した日時へ（記録が無い本は現在時刻へ）、\n"
+                .. "最後に読んだ日は記録した日時へ、\n"
                 .. "進捗は読書位置から再計算した値へ直します。\n"
                 .. "本文や読書位置には影響しません。\n"
                 .. "※ 日時を変えると同期アプリが「更新された」と\n"
@@ -5067,6 +5418,21 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                 if abnormal_item then
                                     table.insert(abnormal,
                                         abnormal_item)
+                                end
+                                -- 最後に読んだ日のずれも同じ走査で見る
+                                -- (atime は走査で本を読む前の値を使う)
+                                local ok_lr, lr_item = pcall(
+                                    self.checkLastRead, self,
+                                    full, entry, attr.access,
+                                    attr.size, now)
+                                if ok_lr and lr_item then
+                                    table.insert(
+                                        lastread_candidates, lr_item)
+                                elseif not ok_lr then
+                                    logger.warn(
+                                        "FixEpubDates: lastread"
+                                        .. " check failed, skipped",
+                                        lr_item)
                                 end
                             end
                             if do_progress
