@@ -54,37 +54,73 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 
 local ConfirmBox = require("ui/widget/confirmbox")
 local InfoMessage = require("ui/widget/infomessage")
-local ok_input, InputContainer = pcall(require, "ui/widget/container/inputcontainer")
-if not ok_input then InputContainer = nil end
-local ok_progressbar, ProgressbarDialog = pcall(require, "ui/widget/progressbardialog")
-if not ok_progressbar then ProgressbarDialog = nil end
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local ffiutil = require("ffi/util")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
--- 日時記録用。読めない環境でも従来どおり現在時刻への修正は使えるよう、
--- 必須にはしない。
-local ok_datastorage, DataStorage = pcall(require, "datastorage")
-if not ok_datastorage then DataStorage = nil end
-local ok_luasettings, LuaSettings = pcall(require, "luasettings")
-if not ok_luasettings then LuaSettings = nil end
-local ok_util, util = pcall(require, "util")
-if not ok_util then util = nil end
--- 進捗の取得し直し用。読めない環境では日時修正だけ従来どおり使える。
-local ok_docsettings, DocSettings = pcall(require, "docsettings")
-if not ok_docsettings then DocSettings = nil end
-local ok_archiver, Archiver = pcall(require, "ffi/archiver")
-if not ok_archiver then Archiver = nil end
-local ok_booklist, BookList = pcall(require, "ui/widget/booklist")
-if not ok_booklist then BookList = nil end
-local ok_socket, socket = pcall(require, "socket")
-if not ok_socket then socket = nil end
+-- 無ければその機能だけ使えないモジュール。読めない環境でも
+-- 日時修正など残りは従来どおり使えるよう、必須にはしない。
+local function optional_require(name)
+    local ok, mod = pcall(require, name)
+    if ok and mod ~= nil then return mod end
+    return nil
+end
+local InputContainer = optional_require(
+    "ui/widget/container/inputcontainer")
+local ProgressbarDialog = optional_require(
+    "ui/widget/progressbardialog")
+local DataStorage = optional_require("datastorage")
+local LuaSettings = optional_require("luasettings")
+local util = optional_require("util")
+local DocSettings = optional_require("docsettings")
+local Archiver = optional_require("ffi/archiver")
+local BookList = optional_require("ui/widget/booklist")
+local socket = optional_require("socket")
 
 local FixEpubDates = WidgetContainer:extend{
     name = "fixepubdates",
     is_doc_only = false, -- ファイルブラウザでも読書中でも使える
 }
+
+-- 起動時チェックと進捗表示形式の選択肢 (メニュー・表示名の正本)。
+-- short はメニュー見出しや診断での短い表示名。
+local DATE_CHECK_MODES = {
+    { value = "off", label = "オフ" },
+    { value = "notify", label = "通知のみ（確認してから修正）",
+        short = "通知のみ" },
+    { value = "auto", label = "自動で修正" },
+}
+local PROGRESS_DISPLAY_MODES = {
+    { value = "episode", label = "話数のみ（123話/456話）",
+        short = "話数のみ" },
+    { value = "percent", label = "%のみ" },
+    { value = "both", label = "%と話数" },
+    { value = "original", label = "本体通り" },
+}
+local function mode_label(modes, value, short)
+    for _, mode in ipairs(modes) do
+        if mode.value == value then
+            return (short and mode.short) or mode.label
+        end
+    end
+    return nil
+end
+-- 選択肢メニューの共通形
+local function radio_items(modes, get_value, set_value)
+    local items = {}
+    for _, mode in ipairs(modes) do
+        local value = mode.value
+        items[#items + 1] = {
+            text = mode.label,
+            checked_func = function()
+                return get_value() == value
+            end,
+            callback = function() set_value(value) end,
+        }
+    end
+    return items
+end
 
 do
     local function insert_into_tools(order)
@@ -231,86 +267,26 @@ function FixEpubDates:addToMainMenu(menu_items)
             },
             {
                 text_func = function()
-                    local mode = self:dateCheckMode()
-                    local label = mode == "auto" and "自動で修正"
-                        or mode == "notify" and "通知のみ"
-                        or "オフ"
-                    return "起動時チェック: " .. label
+                    return "起動時チェック: "
+                        .. (mode_label(DATE_CHECK_MODES,
+                            self:dateCheckMode(), true) or "オフ")
                 end,
-                sub_item_table = {
-                    {
-                        text = "オフ",
-                        checked_func = function()
-                            return self:dateCheckMode() == "off"
-                        end,
-                        callback = function() self:setDateCheckMode("off") end,
-                    },
-                    {
-                        text = "通知のみ（確認してから修正）",
-                        checked_func = function()
-                            return self:dateCheckMode() == "notify"
-                        end,
-                        callback = function() self:setDateCheckMode("notify") end,
-                    },
-                    {
-                        text = "自動で修正",
-                        checked_func = function()
-                            return self:dateCheckMode() == "auto"
-                        end,
-                        callback = function() self:setDateCheckMode("auto") end,
-                    },
-                },
+                sub_item_table = radio_items(DATE_CHECK_MODES,
+                    function() return self:dateCheckMode() end,
+                    function(mode) self:setDateCheckMode(mode) end),
             },
             {
                 text_func = function()
-                    local labels = {
-                        episode = "話数のみ（123話/456話）",
-                        percent = "%のみ",
-                        both = "%と話数",
-                        original = "本体通り",
-                    }
                     return "ファイルブラウザの進捗表示: "
-                        .. (labels[self:progressDisplayMode()]
+                        .. (mode_label(PROGRESS_DISPLAY_MODES,
+                            self:progressDisplayMode())
                             or "話数のみ")
                 end,
-                sub_item_table = {
-                    {
-                        text = "話数のみ（123話/456話）",
-                        checked_func = function()
-                            return self:progressDisplayMode() == "episode"
-                        end,
-                        callback = function()
-                            self:setProgressDisplayMode("episode")
-                        end,
-                    },
-                    {
-                        text = "%のみ",
-                        checked_func = function()
-                            return self:progressDisplayMode() == "percent"
-                        end,
-                        callback = function()
-                            self:setProgressDisplayMode("percent")
-                        end,
-                    },
-                    {
-                        text = "%と話数",
-                        checked_func = function()
-                            return self:progressDisplayMode() == "both"
-                        end,
-                        callback = function()
-                            self:setProgressDisplayMode("both")
-                        end,
-                    },
-                    {
-                        text = "本体通り",
-                        checked_func = function()
-                            return self:progressDisplayMode() == "original"
-                        end,
-                        callback = function()
-                            self:setProgressDisplayMode("original")
-                        end,
-                    },
-                },
+                sub_item_table = radio_items(PROGRESS_DISPLAY_MODES,
+                    function() return self:progressDisplayMode() end,
+                    function(mode)
+                        self:setProgressDisplayMode(mode)
+                    end),
             },
             {
                 text = "話数表示の診断",
@@ -414,18 +390,68 @@ local GAP_SECONDS_QUIET = 0.09
 local checkpoint_state = nil
 local checkpoint_written_at = 0
 
-local function checkpoint_path()
+-- DataStorage のディレクトリ取得を1か所にまとめる (読めなければ nil)
+local function data_storage_dir(method)
     if not DataStorage
-            or type(DataStorage.getSettingsDir) ~= "function" then
+            or type(DataStorage[method]) ~= "function" then
         return nil
     end
-    local ok, dir = pcall(function()
-        return DataStorage:getSettingsDir()
-    end)
+    local ok, dir = pcall(DataStorage[method], DataStorage)
     if not ok or type(dir) ~= "string" or dir == "" then
         return nil
     end
-    return dir:gsub("/+$", "") .. "/fixepubdates_checkpoint.txt"
+    return dir:gsub("/+$", "")
+end
+local function settings_path(name)
+    local dir = data_storage_dir("getSettingsDir")
+    return dir and (dir .. "/" .. name) or nil
+end
+
+-- LuaSettings 形式の記録ファイル (日時記録・最後に読んだ日・話数
+-- キャッシュ) の読み書きを共通化する。
+-- open: settings, raw, status ("ok"/"missing"/"failed")。
+--   missing は記録がまだ無いだけで、保存はできる。
+--   failed は読めなかった形で、呼び出し側は上書き保存しない。
+local function open_records_file(path, label)
+    if not LuaSettings or type(LuaSettings.open) ~= "function"
+            or not path then
+        return nil, nil, "failed"
+    end
+    local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
+    if not ok or not settings then
+        logger.warn("FixEpubDates: " .. label .. " open failed",
+            settings)
+        return nil, nil, "failed"
+    end
+    local ok_read, raw = pcall(function()
+        return settings:readSetting("records")
+    end)
+    if not ok_read or (raw ~= nil and type(raw) ~= "table") then
+        logger.warn("FixEpubDates: " .. label .. " read failed", raw)
+        return settings, nil, "failed"
+    end
+    if raw == nil then return settings, nil, "missing" end
+    return settings, raw, "ok"
+end
+-- 戻り値: ok, 保存後ファイルの更新日時
+local function save_records_file(settings, records, version, path,
+        label)
+    local ok, err = pcall(function()
+        settings:saveSetting("version", version)
+        settings:saveSetting("records", records or {})
+        settings:saveSetting("updated_at", os.time())
+        settings:flush()
+    end)
+    if not ok then
+        logger.warn("FixEpubDates: save " .. label .. " failed", err)
+        return false
+    end
+    return true, path
+        and lfs.attributes(path, "modification") or nil
+end
+
+local function checkpoint_path()
+    return settings_path("fixepubdates_checkpoint.txt")
 end
 
 local function checkpoint_sanitize(value)
@@ -636,17 +662,7 @@ local serial_lock_started = nil
 local serial_lock_heartbeat_at = 0
 
 local function serial_lock_path()
-    if not DataStorage
-            or type(DataStorage.getSettingsDir) ~= "function" then
-        return nil
-    end
-    local ok, dir = pcall(function()
-        return DataStorage:getSettingsDir()
-    end)
-    if not ok or type(dir) ~= "string" or dir == "" then
-        return nil
-    end
-    return dir:gsub("/+$", "") .. "/kai_startup_serial.lock"
+    return settings_path("kai_startup_serial.lock")
 end
 
 local function serial_lock_owner(path)
@@ -748,14 +764,9 @@ local function backup_tmp_active()
     end)
     if ok_set and type(saved) == "string" and saved ~= "" then
         folder = saved:gsub("/+$", "")
-    elseif DataStorage
-            and type(DataStorage.getDataDir) == "function" then
-        local ok, dir = pcall(function()
-            return DataStorage:getDataDir()
-        end)
-        if ok and type(dir) == "string" and dir ~= "" then
-            folder = dir:gsub("/+$", "") .. "/backups"
-        end
+    else
+        local dir = data_storage_dir("getDataDir")
+        if dir then folder = dir .. "/backups" end
     end
     if not folder or not lfs.dir then return false end
     local active = false
@@ -1119,12 +1130,7 @@ local function valid_record_mtime(self, mtime, now)
 end
 
 function FixEpubDates:dateRecordPath()
-    if not DataStorage or type(DataStorage.getSettingsDir) ~= "function" then
-        return nil
-    end
-    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
-    if not ok or type(dir) ~= "string" or dir == "" then return nil end
-    return dir:gsub("/+$", "") .. "/" .. DATE_RECORD_FILE
+    return settings_path(DATE_RECORD_FILE)
 end
 
 function FixEpubDates:loadDateRecords(force)
@@ -1156,38 +1162,19 @@ function FixEpubDates:loadDateRecords(force)
     self._date_records_file_mtime = nil
     self._date_record_by_hash = nil
     self._date_record_by_name = nil
-    if not LuaSettings or type(LuaSettings.open) ~= "function" then
-        self._date_records_load_failed = true
-        return records
-    end
     local path = self:dateRecordPath()
-    if not path then
-        self._date_records_load_failed = true
-        return records
-    end
-    local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
-    if not ok or not settings then
-        logger.warn("FixEpubDates: date records open failed", settings)
-        self._date_records_load_failed = true
-        return records
-    end
+    local settings, raw, status = open_records_file(
+        path, "date records")
     self._date_records_settings = settings
-    self._date_records_file_mtime =
-        lfs.attributes(path, "modification")
-    local ok_read, raw = pcall(function()
-        return settings:readSetting("records")
-    end)
-    if not ok_read then
-        logger.warn("FixEpubDates: date records read failed", raw)
+    if settings then
+        self._date_records_file_mtime =
+            lfs.attributes(path, "modification")
+    end
+    if status == "failed" then
         self._date_records_load_failed = true
         return records
     end
-    if raw == nil then return records end
-    if type(raw) ~= "table" then
-        logger.warn("FixEpubDates: date records are not a table")
-        self._date_records_load_failed = true
-        return records
-    end
+    if status == "missing" then return records end
     local now = os.time()
     for key, raw_record in pairs(raw) do
         if type(key) == "string" and key ~= ""
@@ -1227,21 +1214,12 @@ function FixEpubDates:saveDateRecords()
             or not self._date_records_settings then
         return false
     end
-    local ok, err = pcall(function()
-        self._date_records_settings:saveSetting("version", 1)
-        self._date_records_settings:saveSetting(
-            "records", self._date_records or {})
-        self._date_records_settings:saveSetting("updated_at", os.time())
-        self._date_records_settings:flush()
-    end)
-    if not ok then
-        logger.warn("FixEpubDates: save date records failed", err)
-        return false
-    end
+    local ok, mtime = save_records_file(
+        self._date_records_settings, self._date_records, 1,
+        self:dateRecordPath(), "date records")
+    if not ok then return false end
     self._date_records_dirty = false
-    local path = self:dateRecordPath()
-    self._date_records_file_mtime = path
-        and lfs.attributes(path, "modification") or nil
+    self._date_records_file_mtime = mtime
     return true
 end
 
@@ -1666,6 +1644,16 @@ end
 -- 現在の atime が正常ならそれをそのまま守る。atime 自体が
 -- 異常値 (1997年・未来等) の場合は読書履歴の日時を使う。
 -- どちらも無ければ nil (呼び出し側で修正先の日時を使う)。
+-- 読書履歴リスト (読めなければ nil)
+local function read_history_hist()
+    local ok, ReadHistory = pcall(require, "readhistory")
+    if ok and type(ReadHistory) == "table"
+            and type(ReadHistory.hist) == "table" then
+        return ReadHistory.hist
+    end
+    return nil
+end
+
 function FixEpubDates:preservedAtime(path, now)
     now = now or os.time()
     local atime = lfs.attributes(path, "access")
@@ -1673,11 +1661,10 @@ function FixEpubDates:preservedAtime(path, now)
             and not self:abnormalMtime(atime, now) then
         return atime
     end
-    local ok, ReadHistory = pcall(require, "readhistory")
-    if ok and type(ReadHistory) == "table"
-            and type(ReadHistory.hist) == "table" then
+    local hist = read_history_hist()
+    if hist then
         local real = canonical(path)
-        for _, v in ipairs(ReadHistory.hist) do
+        for _, v in ipairs(hist) do
             if type(v) == "table" and type(v.file) == "string"
                     and (v.file == path or v.file == real
                         or canonical(v.file) == real)
@@ -1777,13 +1764,7 @@ local LASTREAD_TOLERANCE = 120 -- 開いた時刻と atime のずれ許容 (秒)
 local lastread_save_scheduled = false
 
 function FixEpubDates:lastReadPath()
-    if not DataStorage
-            or type(DataStorage.getSettingsDir) ~= "function" then
-        return nil
-    end
-    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
-    if not ok or type(dir) ~= "string" or dir == "" then return nil end
-    return dir:gsub("/+$", "") .. "/" .. LASTREAD_FILE
+    return settings_path(LASTREAD_FILE)
 end
 
 function FixEpubDates:loadLastReadRecords(force)
@@ -1806,32 +1787,19 @@ function FixEpubDates:loadLastReadRecords(force)
     self._lastread_dirty = false
     self._lastread_load_failed = false
     self._lastread_file_mtime = nil
-    if not LuaSettings or type(LuaSettings.open) ~= "function" then
-        self._lastread_load_failed = true
-        return records
-    end
     local path = self:lastReadPath()
-    if not path then
-        self._lastread_load_failed = true
-        return records
-    end
-    local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
-    if not ok or not settings then
-        logger.warn("FixEpubDates: lastread records open failed", settings)
-        self._lastread_load_failed = true
-        return records
-    end
+    local settings, raw, status = open_records_file(
+        path, "lastread records")
     self._lastread_settings = settings
-    self._lastread_file_mtime = lfs.attributes(path, "modification")
-    local ok_read, raw = pcall(function()
-        return settings:readSetting("records")
-    end)
-    if not ok_read or (raw ~= nil and type(raw) ~= "table") then
-        logger.warn("FixEpubDates: lastread records read failed", raw)
+    if settings then
+        self._lastread_file_mtime =
+            lfs.attributes(path, "modification")
+    end
+    if status == "failed" then
         self._lastread_load_failed = true
         return records
     end
-    if raw == nil then return records end
+    if status == "missing" then return records end
     local now = os.time()
     for key, rec in pairs(raw) do
         if type(key) == "string" and key ~= ""
@@ -1853,21 +1821,12 @@ function FixEpubDates:saveLastReadRecords()
     if self._lastread_load_failed or not self._lastread_settings then
         return false
     end
-    local ok, err = pcall(function()
-        self._lastread_settings:saveSetting("version", 1)
-        self._lastread_settings:saveSetting(
-            "records", self._lastread_records or {})
-        self._lastread_settings:saveSetting("updated_at", os.time())
-        self._lastread_settings:flush()
-    end)
-    if not ok then
-        logger.warn("FixEpubDates: save lastread records failed", err)
-        return false
-    end
+    local ok, mtime = save_records_file(
+        self._lastread_settings, self._lastread_records, 1,
+        self:lastReadPath(), "lastread records")
+    if not ok then return false end
     self._lastread_dirty = false
-    local path = self:lastReadPath()
-    self._lastread_file_mtime = path
-        and lfs.attributes(path, "modification") or nil
+    self._lastread_file_mtime = mtime
     return true
 end
 
@@ -1917,10 +1876,9 @@ function FixEpubDates:historyLastRead(path, now)
     now = now or os.time()
     if not self._history_map then
         self._history_map = {}
-        local ok, ReadHistory = pcall(require, "readhistory")
-        if ok and type(ReadHistory) == "table"
-                and type(ReadHistory.hist) == "table" then
-            for _, v in ipairs(ReadHistory.hist) do
+        local hist = read_history_hist()
+        if hist then
+            for _, v in ipairs(hist) do
                 if type(v) == "table" and type(v.file) == "string"
                         and type(v.time) == "number" then
                     local key = canonical(v.file) or v.file
@@ -2401,12 +2359,7 @@ local function set_episode_recount_pending(on)
 end
 
 local function episode_cache_path()
-    if not DataStorage or type(DataStorage.getSettingsDir) ~= "function" then
-        return nil
-    end
-    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
-    if not ok or type(dir) ~= "string" or dir == "" then return nil end
-    return dir:gsub("/+$", "") .. "/" .. EPISODE_CACHE_FILE
+    return settings_path(EPISODE_CACHE_FILE)
 end
 
 local function load_episode_cache(force)
@@ -2433,31 +2386,17 @@ local function load_episode_cache(force)
     episode_cache_load_failed = false
     episode_cache_file_mtime = path
         and lfs.attributes(path, "modification") or nil
-    if not LuaSettings or type(LuaSettings.open) ~= "function"
-            or not path then
-        episode_cache_load_failed = true
-        return records
-    end
-    local ok, settings = pcall(LuaSettings.open, LuaSettings, path)
-    if not ok or not settings then
-        logger.warn("FixEpubDates: episode cache open failed", settings)
-        episode_cache_load_failed = true
-        return records
-    end
+    local settings, raw, status = open_records_file(
+        path, "episode cache")
     episode_cache_settings = settings
-    local ok_read, raw = pcall(function()
-        return settings:readSetting("records")
-    end)
+    if status == "failed" then
+        episode_cache_load_failed = true
+        return records
+    end
+    if status == "missing" then return records end
     local ok_ver, cache_version = pcall(function()
         return settings:readSetting("version")
     end)
-    if not ok_read or type(raw) ~= "table" then
-        if raw ~= nil then
-            logger.warn("FixEpubDates: episode cache read failed", raw)
-            episode_cache_load_failed = true
-        end
-        return records
-    end
     -- 現在の版と違う記録は話数の数え方が古く実話数とずれるため
     -- 捨てる (章が無い本で少なく数えた記録も含む)。
     -- 捨てた分は起動後に自動で数え直す走査を走らせて作り直す。
@@ -2519,21 +2458,12 @@ local function save_episode_cache()
             episode_cache[keys[i].key] = nil
         end
     end
-    local ok, err = pcall(function()
-        episode_cache_settings:saveSetting(
-            "version", EPISODE_CACHE_VERSION)
-        episode_cache_settings:saveSetting("records", episode_cache or {})
-        episode_cache_settings:saveSetting("updated_at", os.time())
-        episode_cache_settings:flush()
-    end)
-    if not ok then
-        logger.warn("FixEpubDates: save episode cache failed", err)
-        return false
-    end
+    local ok, mtime = save_records_file(
+        episode_cache_settings, episode_cache, EPISODE_CACHE_VERSION,
+        episode_cache_path(), "episode cache")
+    if not ok then return false end
     episode_cache_dirty = false
-    local path = episode_cache_path()
-    episode_cache_file_mtime = path
-        and lfs.attributes(path, "modification") or nil
+    episode_cache_file_mtime = mtime
     return true
 end
 
@@ -3586,7 +3516,6 @@ end
 -- 話数情報だけをEPUBから数える (キャッシュ作成用)。
 -- 戻り値: info または nil, エラー文字列, 理由カテゴリ
 function FixEpubDates:epubEpisodeInfo(path)
-    self._episode_parses = (self._episode_parses or 0) + 1
     return self:epubSpineTextStats(path, nil)
 end
 
@@ -3951,14 +3880,9 @@ function FixEpubDates:setProgressDisplayMode(mode)
     display_string_cache_count = 0
     self:installProgressDisplayPatch()
     self:refreshFileBrowser()
-    local labels = {
-        episode = "話数のみ（123話/456話）",
-        percent = "%のみ",
-        both = "%と話数",
-        original = "本体通り",
-    }
     showInfo("ファイルブラウザの進捗表示を「"
-        .. (labels[mode] or mode) .. "」にしました。\n"
+        .. (mode_label(PROGRESS_DISPLAY_MODES, mode) or mode)
+        .. "」にしました。\n"
         .. "話数がまだ出ない本は、一度「異常な日時と進捗を\n"
         .. "検出して修正する」を実行して情報を集めてください。", 6)
 end
@@ -4378,14 +4302,11 @@ end
 
 function FixEpubDates:showEpisodeDisplayDiagnostics()
     self:installProgressDisplayPatch()
-    local labels = {
-        episode = "話数のみ", percent = "%のみ",
-        both = "%と話数", original = "本体通り",
-    }
     local lines = {
         "話数表示の診断",
         "",
-        "表示形式: " .. (labels[self:progressDisplayMode()]
+        "表示形式: " .. (mode_label(PROGRESS_DISPLAY_MODES,
+            self:progressDisplayMode(), true)
             or self:progressDisplayMode()),
         "詳細リストのパッチ: " .. tostring(display_diag.list),
         "クラシック表示のパッチ: "
@@ -4591,21 +4512,115 @@ function FixEpubDates:showRoots()
     showInfo(table.concat(lines, "\n"))
 end
 
-function FixEpubDates:confirmDateFix(fix_mode, opts)
-    opts = opts or {}
-    local do_dates = opts.do_dates ~= false
-    local do_progress = opts.do_progress and true or false
+-- 実行中チェックと対象フォルダ確認 (確認画面の共通入口)。
+-- 実行できない場合は理由を表示して nil を返す。
+local function confirm_roots(self)
     if self._running or date_fix_running then
         showInfo("日時・進捗の検出・修正を実行中です。終わるまでお待ちください。", 3)
-        return
+        return nil
     end
     local roots = self:dateFixRoots()
     if #roots == 0 then
         showInfo("走査するフォルダが決まっていません。\n"
             .. "ファイルブラウザでホームフォルダを設定するか、\n"
             .. "「対象フォルダを追加」で指定してください。", 6)
-        return
+        return nil
     end
+    return roots
+end
+
+-- 日時・進捗の走査と掃除で共通のジョブ足場。段階実行スケジューラ、
+-- チェックポイント、停滞・予約失敗・例外時の終了処理、共通ロック
+-- 解放、入力シールドの片付けをまとめる。
+-- opts: stage, stall_text, stall_suffix, error_text, log_label,
+--       before_release() -> 結果文へ足す注意書き|nil
+--         (ロック解放前に記録保存等を行う)
+--       after_release(), on_finish_ui(), refresh_after_hide
+-- 戻り値: job { stage, finished, scheduler, finish, guard, start }
+local function make_scan_job(self, opts)
+    local job = { stage = opts.stage, finished = false }
+    local scheduler
+    local function finish(text, state)
+        if job.finished then return end
+        job.finished = true
+        set_checkpoint({ state = state or "finished",
+            stage = job.stage,
+            recovered = scheduler.recovered }, true)
+        schedule_fail_handler = nil
+        -- 保存や表示で例外が出てもロック解除は必ず行う
+        local note
+        if opts.before_release then
+            local ok, result = pcall(opts.before_release)
+            note = ok and result or opts.before_release_fail_note
+        end
+        -- 保存まで終わってから共通ロックを解放する
+        release_serial_lock()
+        self._running = false
+        date_fix_running = false
+        if opts.after_release then opts.after_release() end
+        pcall(function()
+            if opts.on_finish_ui then opts.on_finish_ui() end
+            if self._input_shield then
+                self._input_shield.on_cancel = nil
+            end
+            self:hideInputShield()
+            if opts.refresh_after_hide then
+                self:refreshFileBrowser()
+            end
+        end)
+        if text and note then text = text .. note end
+        if text then pcall(showInfo, text) end
+    end
+    job.finish = finish
+    scheduler = make_step_scheduler(function()
+        return job.finished, job.stage
+    end, function(stage)
+        finish(opts.stall_text .. "\n"
+            .. "段階: " .. tostring(stage) .. "\n"
+            .. "もう一度実行してください。"
+            .. (opts.stall_suffix or ""))
+    end)
+    job.scheduler = scheduler
+    schedule_fail_handler = function()
+        set_checkpoint({ state = "error", stage = job.stage,
+            error = "処理の再開予約に失敗しました" }, true)
+        finish("処理の再開予約に失敗したため中止しました。\n"
+            .. "段階: " .. job.stage .. "\n"
+            .. "もう一度実行してください。", "error")
+    end
+    function job.guard(fn)
+        return function(...)
+            local ok, err = pcall(fn, ...)
+            if not ok then
+                logger.warn(opts.log_label, err)
+                set_checkpoint({ state = "error",
+                    stage = job.stage,
+                    error = tostring(err) }, true)
+                finish(opts.error_text .. "\n"
+                    .. "段階: " .. job.stage .. "\n"
+                    .. "もう一度実行してください。\n"
+                    .. tostring(err), "error")
+            end
+        end
+    end
+    function job.start(fields)
+        checkpoint_state = { started = os.time() }
+        fields = fields or {}
+        fields.state = "running"
+        fields.stage = job.stage
+        fields.recovered = 0
+        set_checkpoint(fields, true)
+        scheduler:start_watchdog()
+    end
+    return job
+end
+
+function FixEpubDates:confirmDateFix(fix_mode, opts)
+    opts = opts or {}
+    local do_dates = opts.do_dates ~= false
+    local do_progress = opts.do_progress and true or false
+    local roots = confirm_roots(self)
+    if not roots then return end
     local lines = {}
     if do_dates and do_progress then
         table.insert(lines, "対象フォルダを1回走査して、EPUBの異常な更新日時と")
@@ -4724,89 +4739,47 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     if not opts.quiet_scan then
         self:showInputShield(request_cancel)
     end
-    local finished = false
-    local record_save_failed = false
-    local current_stage = "走査開始"
-    local finish
-    local scheduler = make_step_scheduler(function()
-        return finished, current_stage
-    end, function(stage)
-        finish("処理が途中で止まったため終了しました。\n"
-            .. "段階: " .. tostring(stage) .. "\n"
-            .. "もう一度実行してください。\n"
-            .. "詳しくは「話数表示の診断」を見てください。")
-    end)
-    finish = function(text, state)
-        if finished then return end
-        finished = true
-        set_checkpoint({ state = state or "finished",
-            stage = current_stage,
-            recovered = scheduler.recovered }, true)
-        schedule_fail_handler = nil
-        -- 中止・エラー経路でも、走査中に記録した正常な日時は保存する。
-        -- 保存や表示で例外が出てもロック解除は必ず行う。
-        local ok_save = pcall(function()
+    local job = make_scan_job(self, {
+        stage = "走査開始",
+        stall_text = "処理が途中で止まったため終了しました。",
+        stall_suffix = "\n詳しくは「話数表示の診断」を見てください。",
+        error_text = "日時・進捗の検出・修正中にエラーが発生しました。",
+        log_label = "FixEpubDates: date fix error",
+        before_release_fail_note =
+            "\n\n※ 日時の記録または話数表示の情報を"
+            .. "保存できませんでした。",
+        before_release = function()
+            -- 中止・エラー経路でも、走査中に記録した正常な
+            -- 日時と話数情報は保存する
+            local save_failed = false
             if self._date_records_dirty
                     and not self:saveDateRecords() then
-                record_save_failed = true
+                save_failed = true
             end
             if self._lastread_dirty
                     and not self:saveLastReadRecords() then
-                record_save_failed = true
+                save_failed = true
             end
             if not save_episode_cache() then
-                record_save_failed = true
+                save_failed = true
             end
-        end)
-        if not ok_save then record_save_failed = true end
-        -- 保存まで終わってから共通ロックを解放する
-        release_serial_lock()
-        self._running = false
-        date_fix_running = false
-        self._hash_cache = nil
-        pcall(function()
+            if save_failed then
+                return "\n\n※ 日時の記録または話数表示の情報を"
+                    .. "保存できませんでした。"
+            end
+        end,
+        after_release = function() self._hash_cache = nil end,
+        on_finish_ui = function()
             if not opts.quiet_scan or opts.episode_recount then
                 -- 走査で増えた話数キャッシュを既存の一覧へ反映する
                 self:installProgressDisplayPatch()
                 self:refreshFileBrowser()
             end
-            if self._input_shield then
-                self._input_shield.on_cancel = nil
-            end
-            self:hideInputShield()
-        end)
-        if text and record_save_failed then
-            text = text .. "\n\n※ 日時の記録または話数表示の情報を"
-                .. "保存できませんでした。"
-        end
-        if text then pcall(showInfo, text) end
-    end
-    schedule_fail_handler = function()
-        set_checkpoint({ state = "error", stage = current_stage,
-            error = "処理の再開予約に失敗しました" }, true)
-        finish("処理の再開予約に失敗したため中止しました。\n"
-            .. "段階: " .. current_stage .. "\n"
-            .. "もう一度実行してください。", "error")
-    end
-    local function guard(fn)
-        return function(...)
-            local ok, err = pcall(fn, ...)
-            if not ok then
-                logger.warn("FixEpubDates: date fix error", err)
-                set_checkpoint({ state = "error",
-                    stage = current_stage,
-                    error = tostring(err) }, true)
-                finish("日時・進捗の検出・修正中にエラーが発生しました。\n"
-                    .. "段階: " .. current_stage .. "\n"
-                    .. "もう一度実行してください。\n"
-                    .. tostring(err), "error")
-            end
-        end
-    end
-    checkpoint_state = { started = os.time() }
-    set_checkpoint({ state = "running", stage = current_stage,
-        scanned = 0, recovered = 0 }, true)
-    scheduler:start_watchdog()
+        end,
+    })
+    local scheduler, finish, guard =
+        job.scheduler, job.finish, job.guard
+    job.start({ scanned = 0 })
 
     local now = os.time()
     local scanned, abnormal, truncated = 0, {}, false
@@ -4983,8 +4956,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local lastread_fixed, lastread_failed = 0, 0
         local lr_index = 1
         local function step()
-            current_stage = "修正中"
-            scheduler:touch(current_stage, { scanned = scanned,
+            job.stage = "修正中"
+            scheduler:touch(job.stage, { scanned = scanned,
                 total = total_fix, index = index })
             serial_lock_heartbeat()
             local slice_start = now_seconds()
@@ -5024,7 +4997,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             progress:update(index - 1)
             if index <= #abnormal and not cancelled then
-                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
+                scheduler:schedule(guard(step), GAP_SECONDS, job.stage)
                 return
             end
             -- 続けて最後に読んだ日の復元 (atime だけ戻す)
@@ -5046,7 +5019,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             progress:update(#abnormal + lr_index - 1)
             if lr_index <= #lastread_candidates and not cancelled then
-                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
+                scheduler:schedule(guard(step), GAP_SECONDS, job.stage)
                 return
             end
             -- 続けて進捗の書き換え (同じポップアップのまま)
@@ -5072,7 +5045,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             progress:update(#abnormal + #lastread_candidates
                 + pindex - 1)
             if pindex <= #progress_candidates and not cancelled then
-                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
+                scheduler:schedule(guard(step), GAP_SECONDS, job.stage)
                 return
             end
             progress:close()
@@ -5139,8 +5112,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     end
 
     local function afterScan()
-        current_stage = "集計中"
-        scheduler:touch(current_stage, { scanned = scanned })
+        job.stage = "集計中"
+        scheduler:touch(job.stage, { scanned = scanned })
         recorded_candidates, now_candidates =
             self:resolveRecordedDates(abnormal, now)
         local protected_keys = {}
@@ -5257,9 +5230,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         -- 確認待ちの間は共通ロックを解放し、他を待たせない。
         release_serial_lock()
         self:hideInputShield()
-        current_stage = "修正の確認待ち"
+        job.stage = "修正の確認待ち"
         scheduler.waiting = true
-        scheduler:touch(current_stage, { scanned = scanned })
+        scheduler:touch(job.stage, { scanned = scanned })
         UIManager:show(ConfirmBox:new{
             dismissable = false,
             text = (opts.startup
@@ -5315,8 +5288,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         self:raiseInputShield()
     end
     local function scanStep()
-        current_stage = "走査中"
-        scheduler:touch(current_stage, { scanned = scanned,
+        job.stage = "走査中"
+        scheduler:touch(job.stage, { scanned = scanned,
             entries = #stack })
         serial_lock_heartbeat()
         -- 時間スライスで区切り、UIへ定期的に制御を戻す。
@@ -5546,8 +5519,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             self:raiseInputShield()
         end
         local function episodeStep()
-            current_stage = "話数を数えています"
-            scheduler:touch(current_stage, { scanned = scanned,
+            job.stage = "話数を数えています"
+            scheduler:touch(job.stage, { scanned = scanned,
                 total = #episode_pending, index = ep_index })
             serial_lock_heartbeat()
             local slice = opts.quiet_scan and SLICE_SECONDS_QUIET
@@ -5604,7 +5577,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                                     or "話数が数えられませんでした")
                             set_checkpoint({
                                 state = "running",
-                                stage = current_stage,
+                                stage = job.stage,
                                 scanned = scanned,
                                 total = #episode_pending,
                                 index = ep_index,
@@ -5655,8 +5628,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         scheduler:schedule(guard(episodeStep), gap, "話数を数えています")
     end
-    current_stage = "走査中"
-    scheduler:touch(current_stage, { scanned = 0 })
+    job.stage = "走査中"
+    scheduler:touch(job.stage, { scanned = 0 })
     local ok_dispatch, dispatch_err = pcall(guard(scanStep))
     if not ok_dispatch then
         logger.warn("FixEpubDates: date fix dispatch error", dispatch_err)
@@ -5912,17 +5885,8 @@ FixEpubDates._cleanup_conflict_base = cleanup_conflict_base
 FixEpubDates._cleanup_duplicate_base = cleanup_duplicate_base
 
 function FixEpubDates:confirmCleanup()
-    if self._running or date_fix_running then
-        showInfo("日時・進捗の検出・修正を実行中です。終わるまでお待ちください。", 3)
-        return
-    end
-    local roots = self:dateFixRoots()
-    if #roots == 0 then
-        showInfo("走査するフォルダが決まっていません。\n"
-            .. "ファイルブラウザでホームフォルダを設定するか、\n"
-            .. "「対象フォルダを追加」で指定してください。", 6)
-        return
-    end
+    local roots = confirm_roots(self)
+    if not roots then return end
     local lines = {
         "対象フォルダ配下の、余計なキャッシュ・残骸・",
         "同期コンフリクトを調べて、確認してから消します。",
@@ -5966,57 +5930,15 @@ function FixEpubDates:runCleanup(roots)
     local cancelled = false
     local function request_cancel() cancelled = true end
     self:showInputShield(request_cancel)
-    local finished = false
-    local current_stage = "掃除の走査中"
-    local finish
-    local scheduler = make_step_scheduler(function()
-        return finished, current_stage
-    end, function(stage)
-        finish("掃除が途中で止まったため終了しました。\n"
-            .. "段階: " .. tostring(stage) .. "\n"
-            .. "もう一度実行してください。")
-    end)
-    finish = function(text, state)
-        if finished then return end
-        finished = true
-        set_checkpoint({ state = state or "finished",
-            stage = current_stage,
-            recovered = scheduler.recovered }, true)
-        schedule_fail_handler = nil
-        release_serial_lock()
-        self._running = false
-        date_fix_running = false
-        pcall(function()
-            if self._input_shield then
-                self._input_shield.on_cancel = nil
-            end
-            self:hideInputShield()
-            self:refreshFileBrowser()
-        end)
-        if text then pcall(showInfo, text) end
-    end
-    schedule_fail_handler = function()
-        set_checkpoint({ state = "error", stage = current_stage,
-            error = "処理の再開予約に失敗しました" }, true)
-        finish("処理の再開予約に失敗したため中止しました。\n"
-            .. "段階: " .. current_stage .. "\n"
-            .. "もう一度実行してください。", "error")
-    end
-    local function guard(fn)
-        return function(...)
-            local ok, err = pcall(fn, ...)
-            if not ok then
-                logger.warn("FixEpubDates: cleanup error", err)
-                set_checkpoint({ state = "error",
-                    stage = current_stage,
-                    error = tostring(err) }, true)
-                finish("掃除中にエラーが発生しました。\n"
-                    .. "段階: " .. current_stage .. "\n"
-                    .. "もう一度実行してください。\n"
-                    .. tostring(err), "error")
-            end
-        end
-    end
+    local job = make_scan_job(self, {
+        stage = "掃除の走査中",
+        stall_text = "掃除が途中で止まったため終了しました。",
+        error_text = "掃除中にエラーが発生しました。",
+        log_label = "FixEpubDates: cleanup error",
+        refresh_after_hide = true,
+    })
+    local scheduler, finish, guard =
+        job.scheduler, job.finish, job.guard
 
     local files, dirs, seen_dirs = {}, {}, {}
     local entries_seen, truncated = 0, false
@@ -6036,26 +5958,23 @@ function FixEpubDates:runCleanup(roots)
             by_kind[item.kind] = (by_kind[item.kind] or 0) + 1
         end
         local lines = {}
-        local kinds = {}
-        for kind in pairs(by_kind) do table.insert(kinds, kind) end
-        table.sort(kinds)
-        for _, kind in ipairs(kinds) do
-            table.insert(lines, string.format("・%s: %d 件",
-                CLEANUP_LABELS[kind] or kind, by_kind[kind]))
+        local function add_kind_lines(counts, labels)
+            local kinds = {}
+            for kind in pairs(counts) do
+                table.insert(kinds, kind)
+            end
+            table.sort(kinds)
+            for _, kind in ipairs(kinds) do
+                table.insert(lines, string.format("・%s: %d 件",
+                    labels[kind] or kind, counts[kind]))
+            end
+            return #kinds
         end
-        local amb_kinds = {}
-        for kind in pairs(ambiguous) do
-            table.insert(amb_kinds, kind)
-        end
-        table.sort(amb_kinds)
-        if #amb_kinds > 0 then
+        add_kind_lines(by_kind, CLEANUP_LABELS)
+        if next(ambiguous) ~= nil then
             table.insert(lines, "")
             table.insert(lines, "判断がつかないため残すもの:")
-            for _, kind in ipairs(amb_kinds) do
-                table.insert(lines, string.format("・%s: %d 件",
-                    CLEANUP_AMBIGUOUS_LABELS[kind] or kind,
-                    ambiguous[kind]))
-            end
+            add_kind_lines(ambiguous, CLEANUP_AMBIGUOUS_LABELS)
         end
         if truncated then
             table.insert(lines,
@@ -6076,8 +5995,8 @@ function FixEpubDates:runCleanup(roots)
         local index, deleted, failed, skipped = 1, 0, 0, 0
         local first_error
         local function step()
-            current_stage = "掃除の削除中"
-            scheduler:touch(current_stage,
+            job.stage = "掃除の削除中"
+            scheduler:touch(job.stage,
                 { total = #candidates, index = index })
             serial_lock_heartbeat()
             local slice_start = now_seconds()
@@ -6120,7 +6039,7 @@ function FixEpubDates:runCleanup(roots)
             end
             del_progress:update(index - 1)
             if index <= #candidates and not cancelled then
-                scheduler:schedule(guard(step), GAP_SECONDS, current_stage)
+                scheduler:schedule(guard(step), GAP_SECONDS, job.stage)
                 return
             end
             del_progress:close()
@@ -6154,8 +6073,8 @@ function FixEpubDates:runCleanup(roots)
     end
 
     local function afterScan()
-        current_stage = "掃除の集計中"
-        scheduler:touch(current_stage, { entries = entries_seen })
+        job.stage = "掃除の集計中"
+        scheduler:touch(job.stage, { entries = entries_seen })
         local current_file = self.ui.document
             and self.ui.document.file
         local function hash_fn(path)
@@ -6176,9 +6095,9 @@ function FixEpubDates:runCleanup(roots)
         -- 確認待ちの間は共通ロックを解放する
         release_serial_lock()
         self:hideInputShield()
-        current_stage = "掃除の確認待ち"
+        job.stage = "掃除の確認待ち"
         scheduler.waiting = true
-        scheduler:touch(current_stage, { entries = entries_seen })
+        scheduler:touch(job.stage, { entries = entries_seen })
         local lines = {
             string.format("消すもの: %d 件", #candidates),
             "",
@@ -6211,8 +6130,8 @@ function FixEpubDates:runCleanup(roots)
     end
 
     local function scanStep()
-        current_stage = "掃除の走査中"
-        scheduler:touch(current_stage, { entries = entries_seen })
+        job.stage = "掃除の走査中"
+        scheduler:touch(job.stage, { entries = entries_seen })
         serial_lock_heartbeat()
         local slice_start = now_seconds()
         local done = 0
@@ -6290,10 +6209,7 @@ function FixEpubDates:runCleanup(roots)
         end
         scheduler:schedule(guard(afterScan), GAP_SECONDS, "掃除の集計中")
     end
-    checkpoint_state = { started = os.time() }
-    set_checkpoint({ state = "running", stage = current_stage,
-        entries = 0, recovered = 0 }, true)
-    scheduler:start_watchdog()
+    job.start({ entries = 0 })
     local ok_dispatch, dispatch_err = pcall(guard(scanStep))
     if not ok_dispatch then
         logger.warn("FixEpubDates: cleanup dispatch error",

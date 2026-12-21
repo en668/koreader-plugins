@@ -36,10 +36,17 @@ gettextの翻訳テーブル (gettext.translation / gettext.context) へ
 
 local function stub_module()
     local stub = {}
-    function stub:extend(o) o = o or {}; setmetatable(o, { __index = self }); return o end
-    function stub:new(o) o = o or {}; setmetatable(o, { __index = self }); return o end
-    setmetatable(stub, { __index = function() return function() return 0 end end,
-        __call = function(_, o) return stub:new(o) end })
+    -- extend と new は同じ形 (テーブルに __index を付けて返す)
+    local function extend(self, o)
+        o = o or {}
+        setmetatable(o, { __index = self })
+        return o
+    end
+    stub.extend, stub.new = extend, extend
+    setmetatable(stub, {
+        __index = function() return function() return 0 end end,
+        __call = function(_, o) return stub:new(o) end,
+    })
     return stub
 end
 local load_errors = {}
@@ -2501,24 +2508,26 @@ local applied_lang = nil
 local menu_rebuild_pending = false
 
 local function refresh_state_cache()
-    cached_enabled = true -- 既定オン
-    if G_reader_settings then
-        local v = G_reader_settings:readSetting(SETTING_ENABLED)
-        if v ~= nil then cached_enabled = v and true or false end
-    end
+    local v = G_reader_settings
+        and G_reader_settings:readSetting(SETTING_ENABLED)
+    cached_enabled = v == nil or not not v -- 未設定は既定オン
     cached_lang = gettext.current_lang
     cached_is_japanese = type(cached_lang) == "string"
-        and (cached_lang == "ja" or cached_lang:sub(1, 3) == "ja_"
-            or cached_lang:sub(1, 3) == "ja-")
+        and (cached_lang == "ja"
+            or cached_lang:match("^ja[_-]") ~= nil)
+end
+
+local function ensure_state_cache()
+    if cached_enabled == nil then refresh_state_cache() end
 end
 
 local function is_enabled()
-    if cached_enabled == nil then refresh_state_cache() end
+    ensure_state_cache()
     return cached_enabled
 end
 
 local function is_japanese()
-    if cached_enabled == nil then refresh_state_cache() end
+    ensure_state_cache()
     return cached_is_japanese
 end
 
@@ -2566,11 +2575,11 @@ local function patch_collate_labels()
                 body = nil
             end
             local desired = body or label.ja
-            if current == label.msgid or (label.bad and label.bad[current]) then
-                if current ~= desired then
-                    collate.text = desired
-                    patched = patched + 1
-                end
+            if (current == label.msgid
+                    or (label.bad and label.bad[current]))
+                    and current ~= desired then
+                collate.text = desired
+                patched = patched + 1
             end
         end
     end
@@ -2640,7 +2649,6 @@ local ALIASES = {
     ["File browser"] = "ファイルブラウザー",
     ["Reading status"] = "本の状態",
     ["Book status filter"] = "本の状態で絞り込み",
-    ["Table of Contents"] = "目次",
     ["Sleep Screen"] = "スリープ画面",
     ["Status Bar"] = "ステータスバー",
     ["Night Mode"] = "夜間モード",
@@ -2737,11 +2745,8 @@ local function patch_dispatcher_names()
         local ja = lookup_ja(result)
         if ja then return ja end
         local head, rest = result:match("^(.-)(: .*)$")
-        if head then
-            ja = lookup_ja(head)
-            if ja then return ja .. rest end
-        end
-        return result
+        ja = head and lookup_ja(head)
+        return ja and ja .. rest or result
     end
     Dispatcher._jatranslation_wrapped = true
     return 1
@@ -2752,60 +2757,42 @@ local function apply_translations()
     if not is_enabled() or not is_japanese() then return 0 end
     if applied_lang == cached_lang then return 0 end
     if type(gettext.translation) ~= "table" then return 0 end
-    local added = 0
-    for msgid, ja in pairs(TRANSLATIONS) do
-        if gettext.translation[msgid] == nil then
-            gettext.translation[msgid] = ja
-            added = added + 1
+    -- 不足分だけ追加する (既存の訳は上書きしない)。
+    -- plural のときは複数形テーブル { [0] = 訳 } の形で入れる。
+    local function add_missing(dst, src, plural)
+        local n = 0
+        for msgid, ja in pairs(src) do
+            if dst[msgid] == nil then
+                dst[msgid] = plural and { [0] = ja } or ja
+                n = n + 1
+            end
         end
+        return n
     end
-    for msgid, ja in pairs(ALIASES) do
-        if gettext.translation[msgid] == nil then
-            gettext.translation[msgid] = ja
-            added = added + 1
-        end
-    end
-    for msgid, ja in pairs(PLURAL_TRANSLATIONS) do
-        if gettext.translation[msgid] == nil then
-            gettext.translation[msgid] = { [0] = ja }
-            added = added + 1
-        end
-    end
-    if type(gettext.context) == "table" then
-        for ctxt, tbl in pairs(CONTEXT_TRANSLATIONS) do
+    local function add_context(src, plural)
+        if type(gettext.context) ~= "table" then return 0 end
+        local n = 0
+        for ctxt, tbl in pairs(src) do
             if type(gettext.context[ctxt]) ~= "table" then
                 gettext.context[ctxt] = {}
             end
-            for msgid, ja in pairs(tbl) do
-                if gettext.context[ctxt][msgid] == nil then
-                    gettext.context[ctxt][msgid] = ja
-                    added = added + 1
-                end
-            end
+            n = n + add_missing(gettext.context[ctxt], tbl, plural)
         end
+        return n
     end
-    if type(gettext.context) == "table"
-            and type(CONTEXT_PLURAL_TRANSLATIONS) == "table" then
-        for ctxt, tbl in pairs(CONTEXT_PLURAL_TRANSLATIONS) do
-            if type(gettext.context[ctxt]) ~= "table" then
-                gettext.context[ctxt] = {}
-            end
-            for msgid, ja in pairs(tbl) do
-                if gettext.context[ctxt][msgid] == nil then
-                    gettext.context[ctxt][msgid] = { [0] = ja }
-                    added = added + 1
-                end
-            end
-        end
+    local added = add_missing(gettext.translation, TRANSLATIONS)
+        + add_missing(gettext.translation, ALIASES)
+        + add_missing(gettext.translation, PLURAL_TRANSLATIONS, true)
+        + add_context(CONTEXT_TRANSLATIONS)
+        + add_context(CONTEXT_PLURAL_TRANSLATIONS, true)
+    -- 確定済みラベルの差し替え類。失敗しても静かに諦める。
+    for _, patch in ipairs({
+        patch_collate_labels, patch_book_status_string,
+        patch_option_labels, patch_dispatcher_names,
+    }) do
+        local ok, n = pcall(patch)
+        if ok and type(n) == "number" then added = added + n end
     end
-    local ok, patched = pcall(patch_collate_labels)
-    if ok and type(patched) == "number" then added = added + patched end
-    local ok2, wrapped = pcall(patch_book_status_string)
-    if ok2 and type(wrapped) == "number" then added = added + wrapped end
-    local ok3, labels = pcall(patch_option_labels)
-    if ok3 and type(labels) == "number" then added = added + labels end
-    local ok4, disp = pcall(patch_dispatcher_names)
-    if ok4 and type(disp) == "number" then added = added + disp end
     applied_lang = cached_lang
     if added > 0 then menu_rebuild_pending = true end
     return added

@@ -413,9 +413,9 @@ function BookSearch:init()
         if not ok then
             logger.warn("BookSearch: addFileDialogButtons failed", err)
         end
-    end
-    if not ENABLE_SAME_AUTHOR_LONG_PRESS and self.ui
+    elseif self.ui
             and type(self.ui.removeFileDialogButtons) == "function" then
+        -- 無効化中は、旧版が登録した長押し項目が残らないよう外す。
         pcall(self.ui.removeFileDialogButtons, self.ui,
             "booksearch_same_author")
     end
@@ -445,76 +445,53 @@ function BookSearch:addToMainMenu(menu_items)
     if type(menu_items) ~= "table" then return end
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
+    -- 索引を使う項目は、表示を次の描画タイミングへ遅らせてから開く。
+    local function item(text, callback)
+        return {
+            text = text,
+            callback = function() defer(callback) end,
+        }
+    end
+    local function index_item(text, callback)
+        return item(text, function() self:withIndex(callback) end)
+    end
+    local open_next_items = {}
+    for _, mode in ipairs({ "off", "confirm", "auto" }) do
+        local labels = { off = "オフ", confirm = "確認して開く",
+            auto = "自動で開く" }
+        open_next_items[#open_next_items + 1] = {
+            text = labels[mode],
+            checked_func = function()
+                return self:openNextMode() == mode
+            end,
+            callback = function() self:setOpenNextMode(mode) end,
+        }
+    end
     local sub_item_table = {
-            {
-                text = "著者一覧",
-                callback = function() defer(function() self:withIndex(function() self:showAuthors() end) end) end,
-            },
-            {
-                text = "題名で検索",
-                callback = function() defer(function() self:withIndex(function() self:promptSearch("title") end) end) end,
-            },
-            {
-                text = "著者名で検索",
-                callback = function() defer(function() self:withIndex(function() self:promptSearch("authors") end) end) end,
-            },
-            {
-                text = "題名・著者・ファイル名で検索",
-                callback = function() defer(function() self:withIndex(function() self:promptSearch("all") end) end) end,
-            },
-            {
-                text_func = function()
-                    local labels = { off = "オフ", confirm = "確認して開く",
-                        auto = "自動で開く" }
-                    return "読了後に次の作品（自由順のみ）: "
-                        .. (labels[self:openNextMode()] or "オフ")
-                end,
-                sub_item_table = {
-                    {
-                        text = "オフ",
-                        checked_func = function()
-                            return self:openNextMode() == "off"
-                        end,
-                        callback = function() self:setOpenNextMode("off") end,
-                    },
-                    {
-                        text = "確認して開く",
-                        checked_func = function()
-                            return self:openNextMode() == "confirm"
-                        end,
-                        callback = function()
-                            self:setOpenNextMode("confirm")
-                        end,
-                    },
-                    {
-                        text = "自動で開く",
-                        checked_func = function()
-                            return self:openNextMode() == "auto"
-                        end,
-                        callback = function() self:setOpenNextMode("auto") end,
-                    },
-                },
-            },
-            {
-                text = "索引を再スキャン",
-                callback = function() defer(function() self:confirmScan(true) end) end,
-            },
-            {
-                text = "索引を削除して作り直す",
-                callback = function() defer(function() self:confirmRebuildIndex() end) end,
-            },
-            {
-                text = "対象フォルダを表示",
-                callback = function() defer(function() self:showRoots() end) end,
-            },
-            {
-                text = "対象フォルダを追加",
-                callback = function() defer(function() self:addCustomRoot() end) end,
-            },
-            {
-                text = "追加した対象フォルダを解除",
-                callback = function() defer(function() self:clearCustomRoots() end) end,
-            },
+        index_item("著者一覧", function() self:showAuthors() end),
+        index_item("題名で検索",
+            function() self:promptSearch("title") end),
+        index_item("著者名で検索",
+            function() self:promptSearch("authors") end),
+        index_item("題名・著者・ファイル名で検索",
+            function() self:promptSearch("all") end),
+        {
+            text_func = function()
+                local labels = { off = "オフ", confirm = "確認して開く",
+                    auto = "自動で開く" }
+                return "読了後に次の作品（自由順のみ）: "
+                    .. (labels[self:openNextMode()] or "オフ")
+            end,
+            sub_item_table = open_next_items,
+        },
+        item("索引を再スキャン", function() self:confirmScan() end),
+        item("索引を削除して作り直す",
+            function() self:confirmRebuildIndex() end),
+        item("対象フォルダを表示", function() self:showRoots() end),
+        item("対象フォルダを追加",
+            function() self:addCustomRoot() end),
+        item("追加した対象フォルダを解除",
+            function() self:clearCustomRoots() end),
     }
     menu_items[MENU_KEY] = {
         text = "著者・題名で本を探す",
@@ -569,6 +546,13 @@ local function canonical(path)
     if not path then return nil end
     local real = ffiutil.realpath and ffiutil.realpath(path)
     return real or path
+end
+
+-- フォルダパスの末尾スラッシュを落とす (ルートは "/" のまま)。
+local function normalize_dir(dir)
+    dir = dir:gsub("/+$", "")
+    if dir == "" then dir = "/" end
+    return dir
 end
 
 local function filename_of(path)
@@ -1094,8 +1078,7 @@ function BookSearch:roots()
     local roots, seen = {}, {}
     local function add(dir)
         if type(dir) ~= "string" or dir == "" then return end
-        dir = dir:gsub("/+$", "")
-        if dir == "" then dir = "/" end
+        dir = normalize_dir(dir)
         local key = canonical(dir)
         if not seen[key] and is_dir(dir) then
             seen[key] = true
@@ -1128,8 +1111,7 @@ function BookSearch:addCustomRoot()
         path = start,
         onConfirm = function(dir)
             if type(dir) ~= "string" or dir == "" then return end
-            dir = dir:gsub("/+$", "")
-            if dir == "" then dir = "/" end
+            dir = normalize_dir(dir)
             local roots = self:customRoots()
             for _, existing in ipairs(roots) do
                 if canonical(existing) == canonical(dir) then
@@ -1199,12 +1181,16 @@ end
 -- 索引の保存・読み込み
 ----------------------------------------------------------------------
 
-function BookSearch:indexPath()
+local function settings_path(filename)
     local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
     if not ok or type(dir) ~= "string" or dir == "" then
         error("設定フォルダが取得できません: " .. tostring(dir))
     end
-    return dir .. "/booksearch_index.lua"
+    return dir .. "/" .. filename
+end
+
+function BookSearch:indexPath()
+    return settings_path("booksearch_index.lua")
 end
 
 function BookSearch:loadIndex()
@@ -1360,17 +1346,14 @@ function BookSearch:withIndex(callback)
         safe_call(callback, "索引を使った表示")
         return
     end
-    local text = "本の索引がまだ作られていません。\n"
-        .. "対象フォルダを走査して索引を作りますか？\n"
-        .. "冊数が多いと時間がかかります。\n"
-        .. "実行中は画面を操作できません。"
-    if self._index_corrupt then
-        text = "索引ファイルが壊れているため、\n"
+    local text = (self._index_corrupt
+        and "索引ファイルが壊れているため、\n"
             .. "作り直す必要があります。\n"
             .. "対象フォルダを走査して索引を作り直しますか？\n"
-            .. "冊数が多いと時間がかかります。\n"
-            .. "実行中は画面を操作できません。"
-    end
+        or "本の索引がまだ作られていません。\n"
+            .. "対象フォルダを走査して索引を作りますか？\n")
+        .. "冊数が多いと時間がかかります。\n"
+        .. "実行中は画面を操作できません。"
     UIManager:show(ConfirmBox:new{
         text = text,
         ok_text = "索引を作る",
@@ -1384,7 +1367,7 @@ function BookSearch:withIndex(callback)
     })
 end
 
-function BookSearch:confirmScan(force)
+function BookSearch:confirmScan()
     if not essential_ok() then return end
     if self._running then
         showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
@@ -1477,24 +1460,23 @@ function BookSearch:fetchMetadata(path)
         end
     end
     -- 2. 書籍設定の doc_props (本を開かない)
-    if not title and not authors
-            and ui.bookinfo and ui.bookinfo.getDocProps then
-        local ok, props = pcall(ui.bookinfo.getDocProps,
-            ui.bookinfo, path, nil, true)
-        if ok and type(props) == "table" and (props.title or props.authors) then
-            title, authors, source = props.title, props.authors, "sidecar"
-        end
-    end
     -- 3. 本をメタデータだけ開いて取得
-    if not title and not authors
-            and ui.bookinfo and ui.bookinfo.getDocProps then
-        opened_document = true
+    local function try_doc_props(source_name, ...)
+        if title or authors
+                or not (ui.bookinfo and ui.bookinfo.getDocProps) then
+            return
+        end
+        if source_name == "document" then opened_document = true end
         local ok, props = pcall(ui.bookinfo.getDocProps,
-            ui.bookinfo, path)
-        if ok and type(props) == "table" and (props.title or props.authors) then
-            title, authors, source = props.title, props.authors, "document"
+            ui.bookinfo, path, ...)
+        if ok and type(props) == "table"
+                and (props.title or props.authors) then
+            title, authors, source = props.title, props.authors,
+                source_name
         end
     end
+    try_doc_props("sidecar", nil, true)
+    try_doc_props("document")
     title = sanitize_text(title, 200)
     if title == "" then
         title = sanitize_text(stem_of(path), 200)
@@ -1941,13 +1923,14 @@ function BookSearch:progressOf(book)
     local percent = nil
     -- sidecarが無い本は未読。DocSettings:open は無い場合でも
     -- 空の設定を返すため、先に有無を確認する (ファイルブラウザと同じ)。
-    local has_sidecar = sidecar_file ~= nil
-    if not can_cache
-            and type(DocSettings.hasSidecarFile) == "function" then
+    local has_sidecar
+    if can_cache then
+        has_sidecar = sidecar_file ~= nil
+    elseif type(DocSettings.hasSidecarFile) == "function" then
         local ok_has, has = pcall(DocSettings.hasSidecarFile,
             DocSettings, book.path)
         has_sidecar = ok_has and has or false
-    elseif not can_cache then
+    else
         has_sidecar = true
     end
     if has_sidecar then
@@ -2030,18 +2013,35 @@ BookSearch.SORT_LABELS = {
 -- 検索結果一覧の切り替え状態を入れるキー (著者キーと衝突しない形)
 BookSearch.SEARCH_SORT_KEY = "\0search"
 
+local function is_mode(modes, mode)
+    for _, candidate in ipairs(modes) do
+        if mode == candidate then return true end
+    end
+    return false
+end
+
+-- modes の中で mode の次を返す (最後の次は先頭)。skip は飛ばす。
+local function next_mode(modes, mode, skip)
+    for i, candidate in ipairs(modes) do
+        if mode == candidate then
+            local next_candidate = modes[i % #modes + 1]
+            if next_candidate == skip then
+                next_candidate = modes[(i + 1) % #modes + 1]
+            end
+            return next_candidate
+        end
+    end
+    return modes[1]
+end
+
 function BookSearch.isSortMode(mode)
-    return mode == "name" or mode == "manual" or mode == "updated"
+    return is_mode(BookSearch.SORT_MODES, mode)
 end
 
 -- 次の並び順を返す。allow_manual=false (検索結果) では自由を飛ばす。
 function BookSearch.nextSortMode(mode, allow_manual)
-    if mode == "name" then
-        return allow_manual and "manual" or "updated"
-    elseif mode == "manual" then
-        return "updated"
-    end
-    return "name"
+    return next_mode(BookSearch.SORT_MODES, mode,
+        not allow_manual and "manual" or nil)
 end
 
 -- 著者一覧の並び順 (v1.11.0)。履歴順は最後に著書一覧を開いた
@@ -2055,17 +2055,12 @@ BookSearch.AUTHOR_SORT_LABELS = {
 BookSearch.UNKNOWN_AUTHOR_NAME = "(著者不明)"
 
 function BookSearch.isAuthorSortMode(mode)
-    return mode == "name" or mode == "history" or mode == "count"
+    return is_mode(BookSearch.AUTHOR_SORT_MODES, mode)
 end
 
 -- 著者一覧の次の並び順を返す (名前順 → 履歴順 → 冊数順)。
 function BookSearch.nextAuthorSortMode(mode)
-    if mode == "name" then
-        return "history"
-    elseif mode == "history" then
-        return "count"
-    end
-    return "name"
+    return next_mode(BookSearch.AUTHOR_SORT_MODES, mode)
 end
 
 -- 履歴レコードから「最後に開いた日時」と通し番号を取り出す。
@@ -2140,7 +2135,7 @@ end
 BookSearch.OPEN_NEXT_MODES = { "off", "confirm", "auto" }
 
 function BookSearch.isOpenNextMode(mode)
-    return mode == "off" or mode == "confirm" or mode == "auto"
+    return is_mode(BookSearch.OPEN_NEXT_MODES, mode)
 end
 
 -- chain の entries から current_path の次の作品を返す。
@@ -2167,56 +2162,55 @@ function BookSearch.authorOrderKey(author_name)
     return BookSearch.normalize(author_name)
 end
 
--- 名前順に並べた本の配列を返す (元の配列は変更しない)
-function BookSearch.sortBooksByName(books)
+-- 本を並べ替えた新しい配列を返す (元の配列は変更しない)。
+-- extra(book) が返した項目を比較用に各本へ付ける。
+local function sort_books(books, extra, less)
     local sorted = {}
     for _, book in ipairs(books or {}) do
         if type(book) == "table" and type(book.path) == "string" then
-            sorted[#sorted + 1] = {
-                book = book,
-                _key = title_key_of(book),
-            }
+            local entry = { book = book, _key = title_key_of(book) }
+            if extra then
+                for key, value in pairs(extra(book)) do
+                    entry[key] = value
+                end
+            end
+            sorted[#sorted + 1] = entry
         end
     end
-    table.sort(sorted, function(a, b)
-        if a._key ~= b._key then return a._key < b._key end
-        return a.book.path < b.book.path
-    end)
+    table.sort(sorted, less)
     local out = {}
     for _, entry in ipairs(sorted) do out[#out + 1] = entry.book end
     return out
 end
 
--- 更新日時の新しい順に並べた本の配列を返す (元の配列は変更しない)。
+local function by_name_then_path(a, b)
+    if a._key ~= b._key then return a._key < b._key end
+    return a.book.path < b.book.path
+end
+
+-- 名前順に並べた本の配列を返す
+function BookSearch.sortBooksByName(books)
+    return sort_books(books, nil, by_name_then_path)
+end
+
+-- 更新日時の新しい順に並べた本の配列を返す。
 -- mtime_of(book) があればそれを使い、無ければ索引の book.mtime を使う。
 -- 同じ更新日時 (または不明) の本同士は名前順にする。
 function BookSearch.sortBooksByUpdated(books, mtime_of)
-    local sorted = {}
-    for _, book in ipairs(books or {}) do
-        if type(book) == "table" and type(book.path) == "string" then
-            local mtime = nil
-            if type(mtime_of) == "function" then
-                local ok, value = pcall(mtime_of, book)
-                if ok and type(value) == "number" then mtime = value end
-            end
-            if not mtime and type(book.mtime) == "number" then
-                mtime = book.mtime
-            end
-            sorted[#sorted + 1] = {
-                book = book,
-                _mtime = mtime or 0,
-                _key = title_key_of(book),
-            }
+    return sort_books(books, function(book)
+        local mtime
+        if type(mtime_of) == "function" then
+            local ok, value = pcall(mtime_of, book)
+            if ok and type(value) == "number" then mtime = value end
         end
-    end
-    table.sort(sorted, function(a, b)
+        if not mtime and type(book.mtime) == "number" then
+            mtime = book.mtime
+        end
+        return { _mtime = mtime or 0 }
+    end, function(a, b)
         if a._mtime ~= b._mtime then return a._mtime > b._mtime end
-        if a._key ~= b._key then return a._key < b._key end
-        return a.book.path < b.book.path
+        return by_name_then_path(a, b)
     end)
-    local out = {}
-    for _, entry in ipairs(sorted) do out[#out + 1] = entry.book end
-    return out
 end
 
 -- 保存済み順序 (entries) を現在の本一覧へ適用する。
@@ -2289,11 +2283,7 @@ function BookSearch.moveInList(list, from, to)
 end
 
 function BookSearch:orderPath()
-    local ok, dir = pcall(function() return DataStorage:getSettingsDir() end)
-    if not ok or type(dir) ~= "string" or dir == "" then
-        error("設定フォルダが取得できません: " .. tostring(dir))
-    end
-    return dir .. "/booksearch_order.lua"
+    return settings_path("booksearch_order.lua")
 end
 
 function BookSearch:loadOrders()
@@ -2307,53 +2297,44 @@ function BookSearch:loadOrders()
     self._open_next_chain = nil
     local ok, settings = pcall(LuaSettings.open, LuaSettings,
         self:orderPath())
-    if ok and settings then
-        local ok_read, orders = pcall(function()
-            return settings:readSetting("orders")
-        end)
-        if ok_read and type(orders) == "table" then
-            self._orders = orders
-        end
-        local ok_modes, modes = pcall(function()
-            return settings:readSetting("sort_modes")
-        end)
-        if ok_modes and type(modes) == "table" then
-            self._sort_modes = modes
-        end
-        local ok_history, history = pcall(function()
-            return settings:readSetting("author_history")
-        end)
-        if ok_history and type(history) == "table" then
-            self._author_history = history
-        end
-        local ok_seq, seq = pcall(function()
-            return settings:readSetting("author_history_seq")
-        end)
-        if ok_seq and type(seq) == "number" and seq > 0 then
-            self._author_history_seq = math.floor(seq)
-        end
-        local ok_mode, mode = pcall(function()
-            return settings:readSetting("author_list_sort_mode")
-        end)
-        if ok_mode and BookSearch.isAuthorSortMode(mode) then
-            self._author_list_sort_mode = mode
-        end
-        local ok_next_mode, next_mode = pcall(function()
-            return settings:readSetting("open_next_mode")
-        end)
-        if ok_next_mode and BookSearch.isOpenNextMode(next_mode) then
-            self._open_next_mode = next_mode
-        end
-        local ok_chain, chain = pcall(function()
-            return settings:readSetting("open_next_chain")
-        end)
-        if ok_chain and type(chain) == "table"
-                and chain.sort_mode == "manual"
-                and type(chain.entries) == "table" then
-            self._open_next_chain = chain
-        end
-    else
+    if not ok or not settings then
         logger.warn("BookSearch: order file open failed", settings)
+        return self._orders
+    end
+    -- 壊れた項目は既定値のままにして、他は読み込む。
+    local function read_table(key)
+        local ok_read, value = pcall(function()
+            return settings:readSetting(key)
+        end)
+        if ok_read and type(value) == "table" then return value end
+        return nil
+    end
+    self._orders = read_table("orders") or self._orders
+    self._sort_modes = read_table("sort_modes") or self._sort_modes
+    self._author_history = read_table("author_history")
+        or self._author_history
+    local ok_seq, seq = pcall(function()
+        return settings:readSetting("author_history_seq")
+    end)
+    if ok_seq and type(seq) == "number" and seq > 0 then
+        self._author_history_seq = math.floor(seq)
+    end
+    local ok_mode, mode = pcall(function()
+        return settings:readSetting("author_list_sort_mode")
+    end)
+    if ok_mode and BookSearch.isAuthorSortMode(mode) then
+        self._author_list_sort_mode = mode
+    end
+    local ok_next_mode, next_mode_value = pcall(function()
+        return settings:readSetting("open_next_mode")
+    end)
+    if ok_next_mode and BookSearch.isOpenNextMode(next_mode_value) then
+        self._open_next_mode = next_mode_value
+    end
+    local chain = read_table("open_next_chain")
+    if chain and chain.sort_mode == "manual"
+            and type(chain.entries) == "table" then
+        self._open_next_chain = chain
     end
     return self._orders
 end
@@ -2765,23 +2746,6 @@ function BookSearch:promptMovePosition(book, position, total, do_move)
     if dialog.onShowKeyboard then dialog:onShowKeyboard() end
 end
 
--- 画面サイズは表示のたびに取得する。読み込み時に捕まえたScreenが
--- スタブ (幅0) だとMenu生成でエラーになるため、値が妥当なときだけ使う。
-local function screen_size()
-    local ok, Device = pcall(require, "device")
-    local screen = ok and Device and Device.screen or Screen
-    if screen and type(screen.getWidth) == "function"
-            and type(screen.getHeight) == "function" then
-        local ok_w, w = pcall(function() return screen:getWidth() end)
-        local ok_h, h = pcall(function() return screen:getHeight() end)
-        if ok_w and ok_h and type(w) == "number" and type(h) == "number"
-                and w > 0 and h > 0 then
-            return w, h
-        end
-    end
-    return nil, nil
-end
-
 -- 論理的な一覧のスタック。一番上が現在表示中の一覧。
 -- 物理Menuは1枚だけ使い回し、各entryは題名・項目・戻り先関係を
 -- 保持する。書籍から開く場合はその作者だけの著者一覧entryを
@@ -2797,14 +2761,6 @@ function BookSearch:_syncMenuRef()
     local stack = self:_menuStack()
     local top = stack[#stack]
     self._menu = top and top.menu or nil
-end
-
-function BookSearch:_entryIndex(entry)
-    local stack = self:_menuStack()
-    for i = #stack, 1, -1 do
-        if stack[i] == entry then return i end
-    end
-    return nil
 end
 
 -- 物理Menuが実際に表示中か。外部で閉じられた参照を再利用して
@@ -3016,8 +2972,26 @@ end
 function BookSearch:closeList()
     local stack = self:_menuStack()
     for i = #stack, 1, -1 do stack[i] = nil end
-    self._list_back_state = nil
     self:_closePhysicalListMenu()
+end
+
+-- 一覧の操作項目 (並び順切替・ページ切替等)。タップ処理の中で
+-- 一覧を差し替えると表示が壊れる経路があるため、次の描画
+-- タイミングへ遅らせる。stage を渡すとエラー表示付きで実行する。
+local function deferred_item(text, mandatory, stage, fn)
+    return {
+        text = text,
+        mandatory = mandatory,
+        callback = function()
+            defer(function()
+                if stage then
+                    safe_call(fn, stage)
+                else
+                    fn()
+                end
+            end)
+        end,
+    }
 end
 
 -- 本一覧を出す。多い場合は LIST_CHUNK 冊ごとに切り替える。
@@ -3161,77 +3135,50 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
     local items = {}
     if total > 1 then
         if reorder then
-            items[#items + 1] = {
-                text = "✓ 並び替えを終わる",
-                mandatory = "自由・タップで移動",
-                callback = function()
-                    defer(function()
-                        safe_call(function()
-                            show_again(offset,
-                                { author_name = author_name })
-                        end, "著書一覧の表示")
-                    end)
-                end,
-            }
+            items[#items + 1] = deferred_item(
+                "✓ 並び替えを終わる", "自由・タップで移動",
+                "著書一覧の表示", function()
+                    show_again(offset, { author_name = author_name })
+                end)
         else
             -- 並び順切り替えボタン。タップで次の並び順へ循環する。
             -- 手動順そのものは消えず、切り替え状態だけが保存される。
             local next_mode = BookSearch.nextSortMode(sort_mode,
                 author_name ~= nil)
-            items[#items + 1] = {
-                text = string.format("並び順: %s ▸",
+            items[#items + 1] = deferred_item(
+                string.format("並び順: %s ▸",
                     BookSearch.SORT_LABELS[sort_mode]),
-                mandatory = string.format("次は%s",
+                string.format("次は%s",
                     BookSearch.SORT_LABELS[next_mode]),
-                callback = function()
-                    defer(function()
-                        safe_call(function()
-                            if author_name then
-                                self:setSortMode(
-                                    BookSearch.authorOrderKey(author_name),
-                                    next_mode)
-                            else
-                                self:setSortMode(
-                                    BookSearch.SEARCH_SORT_KEY, next_mode)
-                            end
-                            show_again(1, opts)
-                        end, "並び順の切り替え")
-                    end)
-                end,
-            }
+                "並び順の切り替え", function()
+                    self:setSortMode(author_name
+                        and BookSearch.authorOrderKey(author_name)
+                        or BookSearch.SEARCH_SORT_KEY, next_mode)
+                    show_again(1, opts)
+                end)
             if author_name then
-                items[#items + 1] = {
-                    text = "⇅ 並び替える",
-                    mandatory = check_has_manual_order()
+                items[#items + 1] = deferred_item(
+                    "⇅ 並び替える",
+                    check_has_manual_order()
                         and "自由順を編集" or "自由順を作る",
-                    callback = function()
-                        defer(function()
-                            safe_call(function()
-                                -- 並び替えを始めたら表示は自由順にする
-                                self:setSortMode(
-                                    BookSearch.authorOrderKey(author_name),
-                                    "manual")
-                                show_again(offset,
-                                    { author_name = author_name,
-                                      reorder = true })
-                            end, "並び替えモードの表示")
-                        end)
-                    end,
-                }
+                    "並び替えモードの表示", function()
+                        -- 並び替えを始めたら表示は自由順にする
+                        self:setSortMode(
+                            BookSearch.authorOrderKey(author_name),
+                            "manual")
+                        show_again(offset,
+                            { author_name = author_name,
+                              reorder = true })
+                    end)
             end
         end
     end
     if offset > 1 then
-        items[#items + 1] = {
-            text = string.format("← 前の %d 冊", LIST_CHUNK),
-            callback = function()
-                defer(function()
-                    safe_call(function()
-                        show_again(math.max(1, offset - LIST_CHUNK))
-                    end, "本一覧の表示")
-                end)
-            end,
-        }
+        items[#items + 1] = deferred_item(
+            string.format("← 前の %d 冊", LIST_CHUNK), nil,
+            "本一覧の表示", function()
+                show_again(math.max(1, offset - LIST_CHUNK))
+            end)
     end
     for i = offset, last do
         local book = ordered[i]
@@ -3249,17 +3196,12 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
         })
     end
     if last < total then
-        items[#items + 1] = {
-            text = string.format("次の %d 冊 →（残り %d 冊）",
-                LIST_CHUNK, total - last),
-            callback = function()
-                defer(function()
-                    safe_call(function()
-                        show_again(last + 1)
-                    end, "本一覧の表示")
-                end)
-            end,
-        }
+        items[#items + 1] = deferred_item(
+            string.format("次の %d 冊 →（残り %d 冊）",
+                LIST_CHUNK, total - last), nil,
+            "本一覧の表示", function()
+                show_again(last + 1)
+            end)
     end
     local list_title = string.format("%s（%d 冊）", title, total)
     if reorder then
@@ -3357,31 +3299,23 @@ function BookSearch:_buildAuthorsList(offset, opts)
         -- 並び順切り替えボタン。タップで次の並び順へ循環する
         -- (著書一覧の切り替えボタンと同じ操作感)。
         local next_mode = BookSearch.nextAuthorSortMode(author_sort_mode)
-        items[#items + 1] = {
-            text = string.format("並び順: %s ▸",
+        items[#items + 1] = deferred_item(
+            string.format("並び順: %s ▸",
                 BookSearch.AUTHOR_SORT_LABELS[author_sort_mode]),
-            mandatory = string.format("次は%s",
+            string.format("次は%s",
                 BookSearch.AUTHOR_SORT_LABELS[next_mode]),
-            callback = function()
-                defer(function()
-                    safe_call(function()
-                        self:setAuthorListSortMode(next_mode)
-                        self:showAuthors(1, true, opts)
-                    end, "著者一覧の並び順の切り替え")
-                end)
-            end,
-        }
+            "著者一覧の並び順の切り替え", function()
+                self:setAuthorListSortMode(next_mode)
+                self:showAuthors(1, true, opts)
+            end)
     end
     if offset > 1 then
-        items[#items + 1] = {
-            text = string.format("← 前の %d 人", LIST_CHUNK),
-            callback = function()
-                defer(function()
-                    self:showAuthors(math.max(1, offset - LIST_CHUNK),
-                        true, opts)
-                end)
-            end,
-        }
+        items[#items + 1] = deferred_item(
+            string.format("← 前の %d 人", LIST_CHUNK), nil, nil,
+            function()
+                self:showAuthors(math.max(1, offset - LIST_CHUNK),
+                    true, opts)
+            end)
     end
     for i = offset, last do
         local group = groups[i]
@@ -3404,15 +3338,12 @@ function BookSearch:_buildAuthorsList(offset, opts)
         }
     end
     if last < total then
-        items[#items + 1] = {
-            text = string.format("次の %d 人 →（残り %d 人）",
-                LIST_CHUNK, total - last),
-            callback = function()
-                defer(function()
-                    self:showAuthors(last + 1, true, opts)
-                end)
-            end,
-        }
+        items[#items + 1] = deferred_item(
+            string.format("次の %d 人 →（残り %d 人）",
+                LIST_CHUNK, total - last), nil, nil,
+            function()
+                self:showAuthors(last + 1, true, opts)
+            end)
     end
     return list_title, items
 end
@@ -3450,9 +3381,10 @@ end
 function BookSearch:closeFileDialog()
     local owners = {}
     if self.ui then
-        if self.ui.file_chooser then owners[#owners + 1] = self.ui.file_chooser end
-        if self.ui.history then owners[#owners + 1] = self.ui.history end
-        if self.ui.collections then owners[#owners + 1] = self.ui.collections end
+        for _, key in ipairs({ "file_chooser", "history",
+                "collections" }) do
+            if self.ui[key] then owners[#owners + 1] = self.ui[key] end
+        end
     end
     -- 候補をすべて閉じると、既に閉じた古いダイアログ参照まで
     -- UIManager:close してしまう。実際に表示中 (_window_stack内)
@@ -3554,8 +3486,8 @@ function BookSearch:showSameAuthorBooks(file, book_props)
             end
             local names = BookSearch.splitAuthors(authors_text)
             if #names == 0 then
-                showInfo("この本の著者が分かりませんでした。\\n"
-                    .. "メタデータに著者が無い本では使えません。\\n"
+                showInfo("この本の著者が分かりませんでした。\n"
+                    .. "メタデータに著者が無い本では使えません。\n"
                     .. "索引を再スキャンすると直る場合があります。", 6)
                 return
             end

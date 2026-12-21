@@ -111,77 +111,48 @@ function ReadestBulkSync:init()
 end
 
 function ReadestBulkSync:addToMainMenu(menu_items)
+    local function item(text, callback)
+        return { text = text, callback = callback }
+    end
+    local function submenu(text, items)
+        return { text = text, sub_item_table = items }
+    end
     menu_items.readest_bulk_sync = {
         text = "Readest進捗・履歴を一括同期",
         sorting_hint = "tools",
         sub_item_table = {
-            {
-                text = "両方向（進んでいる方を優先）",
-                callback = function() self:confirmAndRun("both") end,
-            },
-            {
-                text = "Push（この端末 → Readest）",
-                callback = function() self:confirmAndRun("push") end,
-            },
-            {
-                text = "Pull（Readest → この端末）",
-                callback = function() self:confirmAndRun("pull") end,
-            },
-            {
-                text = "全書籍を強制同期（絞り込みなし・両方向）",
-                callback = function() self:confirmAndRun("both", true) end,
-            },
-            {
-                text = "前回同期時刻をリセット（次回は全書籍）",
-                callback = function() self:confirmResetLastBulkSync() end,
-            },
-            {
-                text = "Readestライブラリの重複を整理",
-                sub_item_table = {
-                    {
-                        text = "重複を検出のみ（削除しない）",
-                        callback = function() self:confirmDedupe(false) end,
-                    },
-                    {
-                        text = "重複を検出して削除する",
-                        callback = function() self:confirmDedupe(true) end,
-                    },
-                },
-            },
-            {
-                text = "題名＋著者で読書位置を守る",
-                sub_item_table = {
-                    {
-                        text = "位置の控えを一括保存",
-                        callback = function() self:confirmBackupPositions() end,
-                    },
-                    {
-                        text = "開いている本の位置を控えから復元",
-                        callback = function() self:checkRestoreOnOpen(true) end,
-                    },
-                    {
-                        text = "全書籍の位置を控えから復元（閉じている本）",
-                        callback = function() self:confirmRestorePositions() end,
-                    },
-                    {
-                        text = "位置復元の診断を表示",
-                        callback = function() self:showPositionDiagnostic() end,
-                    },
-                },
-            },
-            {
-                text = "Readestライブラリから履歴を取り込む",
-                sub_item_table = {
-                    {
-                        text = "履歴だけ取り込む（ダウンロードしない）",
-                        callback = function() self:confirmLibraryImport(false) end,
-                    },
-                    {
-                        text = "未ダウンロードの本もダウンロードして取り込む",
-                        callback = function() self:confirmLibraryImport(true) end,
-                    },
-                },
-            },
+            item("両方向（進んでいる方を優先）",
+                function() self:confirmAndRun("both") end),
+            item("Push（この端末 → Readest）",
+                function() self:confirmAndRun("push") end),
+            item("Pull（Readest → この端末）",
+                function() self:confirmAndRun("pull") end),
+            item("全書籍を強制同期（絞り込みなし・両方向）",
+                function() self:confirmAndRun("both", true) end),
+            item("前回同期時刻をリセット（次回は全書籍）",
+                function() self:confirmResetLastBulkSync() end),
+            submenu("Readestライブラリの重複を整理", {
+                item("重複を検出のみ（削除しない）",
+                    function() self:confirmDedupe(false) end),
+                item("重複を検出して削除する",
+                    function() self:confirmDedupe(true) end),
+            }),
+            submenu("題名＋著者で読書位置を守る", {
+                item("位置の控えを一括保存",
+                    function() self:confirmBackupPositions() end),
+                item("開いている本の位置を控えから復元",
+                    function() self:checkRestoreOnOpen(true) end),
+                item("全書籍の位置を控えから復元（閉じている本）",
+                    function() self:confirmRestorePositions() end),
+                item("位置復元の診断を表示",
+                    function() self:showPositionDiagnostic() end),
+            }),
+            submenu("Readestライブラリから履歴を取り込む", {
+                item("履歴だけ取り込む（ダウンロードしない）",
+                    function() self:confirmLibraryImport(false) end),
+                item("未ダウンロードの本もダウンロードして取り込む",
+                    function() self:confirmLibraryImport(true) end),
+            }),
         },
     }
 end
@@ -196,6 +167,13 @@ end
 
 local function is_dir(path)
     return path and lfs.attributes(path, "mode") == "directory"
+end
+
+-- partialMD5 を安全に取る。取れなければ nil。
+local function partial_md5(file)
+    local ok, md5 = pcall(util.partialMD5, file)
+    if ok then return md5 end
+    return nil
 end
 
 local function canonical(path)
@@ -262,6 +240,19 @@ function ReadestBulkSync:getSettings()
     local settings = G_reader_settings:readSetting("readest_sync")
     if type(settings) == "table" then return settings end
     return nil
+end
+
+-- ログイン済みの公式設定を返す。未ログインなら nil, 理由。
+function ReadestBulkSync:loggedInSettings()
+    local settings = self:getSettings()
+    if not settings or settings.auth_required
+            or not settings.user_id
+            or (not settings.access_token
+                and not settings.refresh_token) then
+        return nil, "Readestにログインしていません。\n"
+            .. "先にツール → Readest からログインしてください。"
+    end
+    return settings
 end
 
 ----------------------------------------------------------------------
@@ -408,13 +399,8 @@ end
 function ReadestBulkSync:getClient()
     local SyncAuth, _SyncConfig, readest_path_or_err = self:loadOfficial()
     if not SyncAuth then return nil, readest_path_or_err end
-    local settings = G_reader_settings:readSetting("readest_sync")
-    if type(settings) ~= "table" or settings.auth_required
-            or not settings.user_id
-            or (not settings.access_token and not settings.refresh_token) then
-        return nil, "Readestにログインしていません。\n"
-            .. "先にツール → Readest からログインしてください。"
-    end
+    local settings, settings_err = self:loggedInSettings()
+    if not settings then return nil, settings_err end
     local client = SyncAuth:getAuthenticatedClient(settings, readest_path_or_err)
     if not client then
         return nil, "Readestの認証クライアントを作成できませんでした。"
@@ -431,13 +417,8 @@ end
 function ReadestBulkSync:loadLibraryOfficial()
     local SyncAuth, SyncConfig, readest_path = self:loadOfficial()
     if not SyncAuth then return nil, SyncConfig end
-    local settings = self:getSettings()
-    if type(settings) ~= "table" or settings.auth_required
-            or not settings.user_id
-            or (not settings.access_token and not settings.refresh_token) then
-        return nil, "Readestにログインしていません。\n"
-            .. "先にツール → Readest からログインしてください。"
-    end
+    local settings, settings_err = self:loggedInSettings()
+    if not settings then return nil, settings_err end
     if not is_file(readest_path .. "/library/syncbooks.lua")
             or not is_file(readest_path .. "/library/librarystore.lua") then
         return nil, "お使いのReadest公式プラグインにはライブラリ機能がありません。\n"
@@ -626,28 +607,28 @@ end
 -- 書籍ごとの情報 (サイドカーから)
 ----------------------------------------------------------------------
 
+-- 書籍の設定を開く。開いている本は現在の設定をそのまま使う。
+-- 戻り値: doc_settings, is_current / nil
+function ReadestBulkSync:docSettingsFor(file)
+    local current_file = self.ui.document and self.ui.document.file
+    if current_file and canonical(file) == canonical(current_file) then
+        return self.ui.doc_settings, true
+    end
+    local ok, ds = pcall(function() return DocSettings:open(file) end)
+    if not ok or not ds then return nil end
+    return ds, false
+end
+
 -- 戻り値: info テーブル / nil, 理由
 function ReadestBulkSync:bookInfo(file, SyncConfig)
-    local current_file = self.ui.document and self.ui.document.file
-    local is_current = current_file and canonical(file) == canonical(current_file)
-    local doc_settings
-    if is_current then
-        doc_settings = self.ui.doc_settings
-    else
-        local ok, ds = pcall(function() return DocSettings:open(file) end)
-        if not ok or not ds then return nil, "設定ファイルを開けません" end
-        doc_settings = ds
+    local doc_settings, is_current = self:docSettingsFor(file)
+    if not doc_settings then
+        return nil, "設定ファイルを開けません"
     end
     local data = doc_settings.data or {}
 
-    local book_hash = data.partial_md5_checksum
-    if not book_hash then
-        local ok, md5 = pcall(util.partialMD5, file)
-        if ok and md5 then
-            book_hash = md5
-            data.partial_md5_checksum = md5
-        end
-    end
+    local book_hash = data.partial_md5_checksum or partial_md5(file)
+    if book_hash then data.partial_md5_checksum = book_hash end
     if not book_hash then return nil, "書籍を識別できません" end
 
     local sync_state = data.readest_sync or {}
@@ -732,8 +713,11 @@ local function buildConfig(info)
     }
 end
 
+-- config テーブルでも progress の値 ("[page,total]" / {page,total})
+-- でも受け付ける。戻り値: percent, page, total / nil
 local function remotePercent(config)
-    local progress = config and config.progress
+    local progress = type(config) == "table"
+        and (config.progress or config) or config
     local page, total
     if type(progress) == "table" then
         page, total = tonumber(progress[1]), tonumber(progress[2])
@@ -1059,6 +1043,18 @@ function ReadestBulkSync:tocEntries()
     return nil
 end
 
+-- entries[index] の章の次の章の開始ページ。無ければ nil。
+local function next_chapter_page(entries, index)
+    local entry = entries[index]
+    for i = index + 1, #entries do
+        if type(entries[i].page) == "number"
+                and entries[i].page > entry.page then
+            return entries[i].page
+        end
+    end
+    return nil
+end
+
 -- ページ位置から章の手がかりを作る。目次が無い本では nil。
 local function chapter_clue_from_toc(entries, page, total_pages)
     if type(entries) ~= "table" or type(page) ~= "number" then
@@ -1074,14 +1070,7 @@ local function chapter_clue_from_toc(entries, page, total_pages)
     end
     if not index then return nil end
     local entry = entries[index]
-    local next_page
-    for i = index + 1, #entries do
-        if type(entries[i].page) == "number"
-                and entries[i].page > entry.page then
-            next_page = entries[i].page
-            break
-        end
-    end
+    local next_page = next_chapter_page(entries, index)
     local chapter_end = next_page and (next_page - 1) or total_pages
     local length
     if chapter_end and chapter_end >= entry.page then
@@ -1243,16 +1232,10 @@ local function record_from_data(file, data, override)
     }
 end
 
--- 開いている本の現在位置を控える
-function ReadestBulkSync:captureCurrentPosition(force)
-    if not self.ui.document or not self.ui.doc_settings then
-        return false
-    end
-    local file = self.ui.document.file
+-- 開いている本の現在位置から控えレコードを作る。
+function ReadestBulkSync:currentPositionRecord(file)
     local page = self.ui:getCurrentPage()
     local total = self.ui.document:getPageCount()
-    local percent = (total and total > 0 and page)
-        and (page / total) or nil
     local xpointer
     if self.ui.rolling then
         local ok, xp = pcall(function()
@@ -1260,16 +1243,25 @@ function ReadestBulkSync:captureCurrentPosition(force)
         end)
         if ok then xpointer = xp end
     end
-    local record = record_from_data(file, self.ui.doc_settings.data, {
-        percent = percent,
+    return record_from_data(file, self.ui.doc_settings.data, {
+        percent = (total and total > 0 and page)
+            and (page / total) or nil,
         page = page,
         total_pages = total,
         xpointer = xpointer,
         chapter = self:currentChapterClue(page, total),
     })
+end
+
+-- 開いている本の現在位置を控える
+function ReadestBulkSync:captureCurrentPosition(force)
+    if not self.ui.document or not self.ui.doc_settings then
+        return false
+    end
+    local file = self.ui.document.file
+    local record = self:currentPositionRecord(file)
     if record and not record.hash then
-        local ok, md5 = pcall(util.partialMD5, file)
-        if ok then record.hash = md5 end
+        record.hash = partial_md5(file)
     end
     if self:capturePositionRecord(record, force) then
         return self:savePositionBackups()
@@ -1289,24 +1281,7 @@ function ReadestBulkSync:backupAllPositions(files)
         local record
         if current_file and canonical(file) == canonical(current_file) then
             -- 開いている本は現在位置で控える (保存は後でまとめて)
-            local page = self.ui:getCurrentPage()
-            local total = self.ui.document:getPageCount()
-            local xpointer
-            if self.ui.rolling then
-                local ok, xp = pcall(function()
-                    return self.ui.rolling:getLastProgress()
-                end)
-                if ok then xpointer = xp end
-            end
-            record = record_from_data(
-                file, self.ui.doc_settings.data, {
-                    percent = (total and total > 0 and page)
-                        and (page / total) or nil,
-                    page = page,
-                    total_pages = total,
-                    xpointer = xpointer,
-                    chapter = self:currentChapterClue(page, total),
-                })
+            record = self:currentPositionRecord(file)
         else
             local ok, ds = pcall(function()
                 return DocSettings:open(file)
@@ -1341,12 +1316,9 @@ function ReadestBulkSync:currentPositionBackup()
     local total = self.ui.document:getPageCount()
     local percent = (total and total > 0 and page)
         and (page / total) or 0
-    local hash = self.ui.doc_settings.data
-        and self.ui.doc_settings.data.partial_md5_checksum
-    if not hash then
-        local ok, md5 = pcall(util.partialMD5, file)
-        if ok then hash = md5 end
-    end
+    local hash = (self.ui.doc_settings.data
+        and self.ui.doc_settings.data.partial_md5_checksum)
+        or partial_md5(file)
     return backup, {
         file = file,
         page = page,
@@ -1463,14 +1435,7 @@ function ReadestBulkSync:applyRestoreToCurrent(backup)
             diag.chapter_found = entry.title
             -- 章の終わり (次の目次項目の直前) を求め、章内相対位置を適用
             local total = self.ui.document:getPageCount()
-            local next_page
-            for i = index + 1, #entries do
-                if type(entries[i].page) == "number"
-                        and entries[i].page > entry.page then
-                    next_page = entries[i].page
-                    break
-                end
-            end
+            local next_page = next_chapter_page(entries, index)
             local chapter_end = next_page and (next_page - 1) or total
             local target = entry.page
             local rel = backup.chapter.percent
@@ -1793,10 +1758,7 @@ function ReadestBulkSync:onCloseDocument()
     return false
 end
 
-function ReadestBulkSync:onSuspend()
-    pcall(function() self:captureCurrentPosition() end)
-    return false
-end
+ReadestBulkSync.onSuspend = ReadestBulkSync.onCloseDocument
 
 ----------------------------------------------------------------------
 -- 位置の控え: 手動メニュー (モーダル＋進捗表示)
@@ -1845,46 +1807,45 @@ function ReadestBulkSync:runPositionTask(title, worker, summary_format)
     step()
 end
 
-function ReadestBulkSync:confirmBackupPositions()
+-- 位置の控えの一括保存・一括復元の確認ダイアログ共通枠。
+-- worker(file) は1冊分の処理で、更新件数を返す。
+function ReadestBulkSync:confirmPositionTask(text, ok_text, title,
+        worker, summary_format)
     UIManager:show(ConfirmBox:new{
-        text = "開いたことのある全書籍の読書位置を、\n"
+        text = text,
+        ok_text = ok_text,
+        ok_callback = function()
+            self:runPositionTask(title, worker, summary_format)
+        end,
+    })
+end
+
+function ReadestBulkSync:confirmBackupPositions()
+    self:confirmPositionTask(
+        "開いたことのある全書籍の読書位置を、\n"
             .. "題名＋著者をキーに控えとして保存します。\n\n"
             .. "控えは最も進んだ位置を保持し、後退した位置では\n"
             .. "上書きされません。EPUBを更新して位置が初期化\n"
             .. "されても、次に開いたときに復元できます。\n"
             .. "処理中は画面を操作できません。",
-        ok_text = "保存する",
-        ok_callback = function()
-            self:runPositionTask(
-                "位置の控えを保存中…",
-                function(file)
-                    local updated = self:backupAllPositions({ file })
-                    return updated
-                end,
-                "位置の控えを保存しました。\n更新: %d 冊 / 対象: %d 冊")
-        end,
-    })
+        "保存する",
+        "位置の控えを保存中…",
+        function(file) return self:backupAllPositions({ file }) end,
+        "位置の控えを保存しました。\n更新: %d 冊 / 対象: %d 冊")
 end
 
 function ReadestBulkSync:confirmRestorePositions()
-    UIManager:show(ConfirmBox:new{
-        text = "閉じている全書籍について、控えより大幅に\n"
+    self:confirmPositionTask(
+        "閉じている全書籍について、控えより大幅に\n"
             .. "後退している読書位置を控えから復元します。\n\n"
             .. "進んでいる書籍は上書きしません。\n"
             .. "開いている本は対象外です\n"
             .. "（「開いている本の位置を控えから復元」を使ってください）。\n"
             .. "処理中は画面を操作できません。",
-        ok_text = "復元する",
-        ok_callback = function()
-            self:runPositionTask(
-                "位置を控えから復元中…",
-                function(file)
-                    local restored = self:restoreClosedPositions({ file })
-                    return restored
-                end,
-                "位置を復元しました。\n復元: %d 冊 / 対象: %d 冊")
-        end,
-    })
+        "復元する",
+        "位置を控えから復元中…",
+        function(file) return self:restoreClosedPositions({ file }) end,
+        "位置を復元しました。\n復元: %d 冊 / 対象: %d 冊")
 end
 
 
@@ -2201,23 +2162,22 @@ function ReadestBulkSync:syncStats(client, mode, done, progress)
         if own_progress then progress:close() end
         done(result)
     end
-    local function doPush()
-        progress:setPhase("履歴（読書統計）をPush中…", nil, "件")
-        self:pushStats(client, progress, function(r)
+    local function runPhase(title, sync_fn, count_key, next_step)
+        progress:setPhase(title, nil, "件")
+        sync_fn(self, client, progress, function(r)
             if self:_bulkAborted() then return end
-            result.pushed = r.pushed or 0
-            if r.status ~= "ok" then result.status = r.status end
-            finish()
-        end)
-    end
-    local function doPull(next_step)
-        progress:setPhase("履歴（読書統計）をPull中…", nil, "件")
-        self:pullStats(client, progress, function(r)
-            if self:_bulkAborted() then return end
-            result.pulled = r.pulled or 0
+            result[count_key] = r[count_key] or 0
             if r.status ~= "ok" then result.status = r.status end
             if next_step then next_step() else finish() end
         end)
+    end
+    local function doPush()
+        runPhase("履歴（読書統計）をPush中…",
+            self.pushStats, "pushed", nil)
+    end
+    local function doPull(next_step)
+        runPhase("履歴（読書統計）をPull中…",
+            self.pullStats, "pulled", next_step)
     end
     if mode == "push" then
         doPush()
@@ -2641,16 +2601,6 @@ end
 -- ライブラリ一覧に出ないため対象外。
 ----------------------------------------------------------------------
 
-local function parseProgressLib(progress_lib)
-    if type(progress_lib) ~= "string" or progress_lib == "" then return nil end
-    local page, total = progress_lib:match("^%[%s*(%d+)%s*,%s*(%d+)%s*%]$")
-    page, total = tonumber(page), tonumber(total)
-    if page and total and total > 0 then
-        return page / total, page, total
-    end
-    return nil
-end
-
 -- ローカルで開いたことのある書籍の hash -> ファイルパス対応表。
 -- ライブラリ索引に file_path が無い本でも、同じファイルが端末に
 -- あればダウンロードせずに照合できるようにする。
@@ -2663,10 +2613,7 @@ function ReadestBulkSync:localHashMap()
         if ok and ds and ds.data then
             hash = ds.data.partial_md5_checksum
         end
-        if not hash then
-            local ok_md5, md5 = pcall(util.partialMD5, file)
-            if ok_md5 then hash = md5 end
-        end
+        if not hash then hash = partial_md5(file) end
         if hash and not map[hash] then map[hash] = file end
     end
     return map
@@ -2678,16 +2625,8 @@ end
 function ReadestBulkSync:libraryInfo(row, SyncConfig)
     local file = row.file_path
     if not file or not is_file(file) then return nil end
-    local current_file = self.ui.document and self.ui.document.file
-    local is_current = current_file and canonical(file) == canonical(current_file)
-    local doc_settings
-    if is_current then
-        doc_settings = self.ui.doc_settings
-    else
-        local ok, ds = pcall(function() return DocSettings:open(file) end)
-        if not ok or not ds then return nil end
-        doc_settings = ds
-    end
+    local doc_settings, is_current = self:docSettingsFor(file)
+    if not doc_settings then return nil end
     local data = doc_settings.data or {}
     local sync_state = data.readest_sync or {}
     local meta_hash = row.meta_hash or sync_state.meta_hash_v1
@@ -2697,7 +2636,7 @@ function ReadestBulkSync:libraryInfo(row, SyncConfig)
         end)
         if ok and info and info.meta_hash then meta_hash = info.meta_hash end
     end
-    local lib_percent, lib_page = parseProgressLib(row.progress_lib)
+    local lib_percent, lib_page = remotePercent(row.progress_lib)
     local page = is_current and self.ui:getCurrentPage()
         or data.last_page or lib_page
     local percent = data.percent_finished or lib_percent
@@ -2759,7 +2698,7 @@ function ReadestBulkSync:applyLibraryRow(info, readingstatus)
 
     -- configs Pull で反映できなかった分を、ライブラリ行の進捗で補う
     -- (進んでいる場合だけ。開いている本は公式Pullに任せる)。
-    local lib_percent, lib_page = parseProgressLib(row.progress_lib)
+    local lib_percent, lib_page = remotePercent(row.progress_lib)
     -- info.percent はライブラリ進捗で初期化されている場合があるため、
     -- サイドカー側の現在値とだけ比べる
     local current_percent = data.percent_finished or 0
@@ -2804,7 +2743,7 @@ function ReadestBulkSync:applyLibraryHistory(infos)
     local applied = 0
     for _, info in ipairs(infos) do
         local row = info.library_row
-        local lib_percent, lib_page = parseProgressLib(row.progress_lib)
+        local lib_percent, lib_page = remotePercent(row.progress_lib)
         local has_read_signal = (lib_page and lib_page > 1)
             or (lib_percent and lib_percent > 0)
             or row.reading_status == "reading"
@@ -2938,28 +2877,28 @@ function ReadestBulkSync:confirmLibraryImport(want_download)
     })
 end
 
-function ReadestBulkSync:runLibraryImport(want_download, download_dir)
-    if NetworkMgr:willRerunWhenOnline(function()
-            self:runLibraryImport(want_download, download_dir)
-        end) then
-        return
-    end
+-- ライブラリ取り込み・重複整理の共通開始処理。公式モジュールと
+-- 索引ストアと認証クライアントを用意し、入力ロックを掛ける。
+-- 戻り値: lib, store, client, finish, guard / nil (理由は表示済み)
+-- finish(text) はロック・ストアを片付けて結果を表示する。
+-- guard(fn) は例外時に finish へ回すラッパーを作る。
+function ReadestBulkSync:beginLibrarySession(log_tag, error_text)
     local lib, lib_err = self:loadLibraryOfficial()
     if not lib then
         showInfo(lib_err, 6)
-        return
+        return nil
     end
     local store, own_store_or_err = self:openLibraryStore(lib)
     if not store then
         showInfo(own_store_or_err, 6)
-        return
+        return nil
     end
     local own_store = own_store_or_err == true
     local client, client_err = self:getClient()
     if not client then
         if own_store then pcall(function() store:close() end) end
         showInfo(client_err, 6)
-        return
+        return nil
     end
 
     self._running = true
@@ -2978,12 +2917,70 @@ function ReadestBulkSync:runLibraryImport(want_download, download_dir)
         return function(...)
             local ok, err = pcall(fn, ...)
             if not ok then
-                logger.warn("ReadestBulkSync: library import error", err)
-                finish("ライブラリ取り込み中にエラーが発生しました。\n"
-                    .. "もう一度実行してください。")
+                logger.warn(log_tag, err)
+                finish(error_text)
             end
         end
     end
+    return lib, store, client, finish, guard
+end
+
+-- ライブラリ一覧 (pullBooks) を取得し、成功したら after() を呼ぶ。
+-- pullBooks は access_token がある前提で判定するため、先に公式の
+-- 仕組みでトークンを新しくしておく。取得中は消えない進捗を出す。
+function ReadestBulkSync:pullLibrary(lib, store, finish, guard,
+        after, log_tag, dispatch_error_text)
+    local ok_dispatch, dispatch_err = pcall(function()
+        local progress = ProgressReporter:new(
+            "Readestライブラリを取得中…", nil, "冊")
+        local function doPull()
+            lib.syncbooks.pullBooks({
+                sync_auth = lib.auth,
+                sync_path = lib.path,
+                settings = lib.settings,
+                store = store,
+            }, guard(function(success, msg, _status)
+                progress:close()
+                if not success then
+                    finish("Readestライブラリの取得に失敗しました。\n"
+                        .. tostring(msg or "")
+                        .. "\n公式プラグインでログイン状態を確認してください。")
+                    return
+                end
+                after()
+            end))
+        end
+        if type(lib.auth.withFreshToken) == "function" then
+            lib.auth:withFreshToken(lib.settings, lib.path,
+                guard(function(ok)
+                    if not ok then
+                        progress:close()
+                        finish("Readestのログインが切れているようです。\n"
+                            .. "先にツール → Readest からログインしてください。")
+                        return
+                    end
+                    doPull()
+                end))
+        else
+            doPull()
+        end
+    end)
+    if not ok_dispatch then
+        logger.warn(log_tag, dispatch_err)
+        finish(dispatch_error_text)
+    end
+end
+
+function ReadestBulkSync:runLibraryImport(want_download, download_dir)
+    if NetworkMgr:willRerunWhenOnline(function()
+            self:runLibraryImport(want_download, download_dir)
+        end) then
+        return
+    end
+    local lib, store, client, finish, guard =
+        self:beginLibrarySession("ReadestBulkSync: library import error",
+            "ライブラリ取り込み中にエラーが発生しました。\nもう一度実行してください。")
+    if not lib then return end
 
     -- ライブラリ行をローカルファイルと照合して分類する
     local function classify(rows)
@@ -3153,47 +3150,9 @@ function ReadestBulkSync:runLibraryImport(want_download, download_dir)
         end
     end
 
-    local ok_dispatch, dispatch_err = pcall(function()
-        local progress = ProgressReporter:new(
-            "Readestライブラリを取得中…", nil, "冊")
-        local function doPull()
-            lib.syncbooks.pullBooks({
-                sync_auth = lib.auth,
-                sync_path = lib.path,
-                settings = lib.settings,
-                store = store,
-            }, guard(function(success, msg, _status)
-                progress:close()
-                if not success then
-                    finish("Readestライブラリの取得に失敗しました。\n"
-                        .. tostring(msg or "")
-                        .. "\n公式プラグインでログイン状態を確認してください。")
-                    return
-                end
-                afterLibraryPull()
-            end))
-        end
-        -- pullBooks は access_token がある前提で判定するため、
-        -- 先に公式の仕組みでトークンを新しくしておく
-        if type(lib.auth.withFreshToken) == "function" then
-            lib.auth:withFreshToken(lib.settings, lib.path, guard(function(ok)
-                if not ok then
-                    progress:close()
-                    finish("Readestのログインが切れているようです。\n"
-                        .. "先にツール → Readest からログインしてください。")
-                    return
-                end
-                doPull()
-            end))
-        else
-            doPull()
-        end
-    end)
-    if not ok_dispatch then
-        logger.warn("ReadestBulkSync: library import dispatch error", dispatch_err)
-        finish("ライブラリ取り込みを開始できませんでした。\n"
-            .. "もう一度実行してください。")
-    end
+    self:pullLibrary(lib, store, finish, guard,
+        afterLibraryPull, "ReadestBulkSync: library import dispatch error",
+        "ライブラリ取り込みを開始できませんでした。\nもう一度実行してください。")
 end
 
 
@@ -3238,15 +3197,13 @@ local function normalizeText(s)
 end
 
 local function rowPercent(row)
-    local percent = parseProgressLib(row.progress_lib)
+    local percent = remotePercent(row.progress_lib)
     return percent or 0
 end
 
+local STATUS_RANK = { finished = 3, reading = 2, abandoned = 1 }
 local function statusRank(status)
-    if status == "finished" then return 3 end
-    if status == "reading" then return 2 end
-    if status == "abandoned" then return 1 end
-    return 0
+    return STATUS_RANK[status] or 0
 end
 
 -- 残す1冊の選定基準 (優先順):
@@ -3464,46 +3421,10 @@ function ReadestBulkSync:runDedupe(delete_mode)
         end) then
         return
     end
-    local lib, lib_err = self:loadLibraryOfficial()
-    if not lib then
-        showInfo(lib_err, 6)
-        return
-    end
-    local store, own_store_or_err = self:openLibraryStore(lib)
-    if not store then
-        showInfo(own_store_or_err, 6)
-        return
-    end
-    local own_store = own_store_or_err == true
-    local client, client_err = self:getClient()
-    if not client then
-        if own_store then pcall(function() store:close() end) end
-        showInfo(client_err, 6)
-        return
-    end
-
-    self._running = true
-    self:showInputShield()
-
-    local finished = false
-    local function finish(text)
-        if finished then return end
-        finished = true
-        self._running = false
-        self:hideInputShield()
-        if own_store then pcall(function() store:close() end) end
-        if text then showInfo(text) end
-    end
-    local function guard(fn)
-        return function(...)
-            local ok, err = pcall(fn, ...)
-            if not ok then
-                logger.warn("ReadestBulkSync: dedupe error", err)
-                finish("重複整理中にエラーが発生しました。\n"
-                    .. "もう一度実行してください。")
-            end
-        end
-    end
+    local lib, store, client, finish, guard =
+        self:beginLibrarySession("ReadestBulkSync: dedupe error",
+            "重複整理中にエラーが発生しました。\nもう一度実行してください。")
+    if not lib then return end
 
     local opts = {
         sync_auth = lib.auth,
@@ -3601,7 +3522,7 @@ function ReadestBulkSync:runDedupe(delete_mode)
             -- 消す側の正確な位置 (xpointer) を取得して引き継ぐ。
             -- 取得できなくても、ライブラリ行の進捗で引き継ぐ。
             local _pct, lib_page, lib_total =
-                parseProgressLib(best_row.progress_lib)
+                remotePercent(best_row.progress_lib)
             local ok, err = pcall(function()
                 client:pullChanges(
                     { since = 0, type = "configs", book = best_row.hash,
@@ -3787,44 +3708,9 @@ function ReadestBulkSync:runDedupe(delete_mode)
         })
     end
 
-    local ok_dispatch, dispatch_err = pcall(function()
-        local progress = ProgressReporter:new(
-            "Readestライブラリを取得中…", nil, "冊")
-        local function doPull()
-            lib.syncbooks.pullBooks({
-                sync_auth = lib.auth,
-                sync_path = lib.path,
-                settings = lib.settings,
-                store = store,
-            }, guard(function(success, msg, _status)
-                progress:close()
-                if not success then
-                    finish("Readestライブラリの取得に失敗しました。\n"
-                        .. tostring(msg or "")
-                        .. "\n公式プラグインでログイン状態を確認してください。")
-                    return
-                end
-                afterLibraryPull()
-            end))
-        end
-        if type(lib.auth.withFreshToken) == "function" then
-            lib.auth:withFreshToken(lib.settings, lib.path, guard(function(ok)
-                if not ok then
-                    progress:close()
-                    finish("Readestのログインが切れているようです。\n"
-                        .. "先にツール → Readest からログインしてください。")
-                    return
-                end
-                doPull()
-            end))
-        else
-            doPull()
-        end
-    end)
-    if not ok_dispatch then
-        logger.warn("ReadestBulkSync: dedupe dispatch error", dispatch_err)
-        finish("重複整理を開始できませんでした。\nもう一度実行してください。")
-    end
+    self:pullLibrary(lib, store, finish, guard,
+        afterLibraryPull, "ReadestBulkSync: dedupe dispatch error",
+        "重複整理を開始できませんでした。\nもう一度実行してください。")
 end
 
 

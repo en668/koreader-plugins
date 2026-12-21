@@ -42,16 +42,13 @@
 -- すべてpcallで守る (他の自作プラグインと同じ対策)。
 local function stub_module()
     local stub = {}
-    function stub:extend(o)
+    -- extend と new は同じ形 (テーブルに __index を付けて返す)
+    local function extend(self, o)
         o = o or {}
         setmetatable(o, { __index = self })
         return o
     end
-    function stub:new(o)
-        o = o or {}
-        setmetatable(o, { __index = self })
-        return o
-    end
+    stub.extend, stub.new = extend, extend
     setmetatable(stub, {
         __index = function() return function() return 0 end end,
         __call = function(_, o) return stub:new(o) end,
@@ -92,18 +89,23 @@ local WORD_EXPAND_MAX = 12 -- 単語全体で片側に広げる最大文字数
 -- UTF-8 / 文字種判定 (純粋関数)
 ----------------------------------------------------------------------
 
+local UTF8_CHAR = "[%z\1-\127\194-\244][\128-\191]*"
+
 -- UTF-8文字列を1文字ずつの配列に分ける
 local function utf8_chars(s)
     local chars = {}
     if type(s) ~= "string" then return chars end
-    for ch in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    for ch in s:gmatch(UTF8_CHAR) do
         chars[#chars + 1] = ch
     end
     return chars
 end
 
 local function utf8_len(s)
-    return #utf8_chars(s)
+    if type(s) ~= "string" then return 0 end
+    local n = 0
+    for _ in s:gmatch(UTF8_CHAR) do n = n + 1 end
+    return n
 end
 
 -- 1文字 (UTF-8) のコードポイント
@@ -111,85 +113,68 @@ local function codepoint(ch)
     if not ch or ch == "" then return nil end
     local b1 = ch:byte(1)
     if b1 < 0x80 then return b1 end
-    if b1 < 0xE0 then
-        return (b1 - 0xC0) * 0x40 + ((ch:byte(2) or 0x80) - 0x80)
+    local cp, nbytes
+    if b1 < 0xE0 then cp, nbytes = b1 - 0xC0, 2
+    elseif b1 < 0xF0 then cp, nbytes = b1 - 0xE0, 3
+    else cp, nbytes = b1 - 0xF0, 4 end
+    for i = 2, nbytes do
+        cp = cp * 0x40 + ((ch:byte(i) or 0x80) - 0x80)
     end
-    if b1 < 0xF0 then
-        return (b1 - 0xE0) * 0x1000
-            + ((ch:byte(2) or 0x80) - 0x80) * 0x40
-            + ((ch:byte(3) or 0x80) - 0x80)
-    end
-    return (b1 - 0xF0) * 0x40000
-        + ((ch:byte(2) or 0x80) - 0x80) * 0x1000
-        + ((ch:byte(3) or 0x80) - 0x80) * 0x40
-        + ((ch:byte(4) or 0x80) - 0x80)
+    return cp
 end
 
 -- 文字種: "kanji" / "katakana" / "hiragana" / "latin" / "digit"
 --         / nil (句読点・空白等)
 -- 「単語全体」は漢字だけ／カタカナだけの連続で判定するので、
 -- 漢字とカタカナは別クラスにし、ひらがなでは広げない。
+-- 上から順に当てる。ヵヶ (漢字) がカタカナ範囲に含まれるため、
+-- 漢字の範囲をカタカナより先に置くこと。
+local CLASS_RANGES = {
+    { 0x3400, 0x4DBF, "kanji" },    -- 拡張A
+    { 0x4E00, 0x9FFF, "kanji" },    -- CJK統合漢字
+    { 0xF900, 0xFAFF, "kanji" },    -- 互換漢字
+    { 0x3005, 0x3007, "kanji" },    -- 々 〆 〇
+    { 0x30F5, 0x30F6, "kanji" },    -- ヵ ヶ (漢字と使う小書き)
+    { 0x30A0, 0x30FF, "katakana" }, -- カタカナ (ー・ヽヾ含む、・は下で除く)
+    { 0x31F0, 0x31FF, "katakana" }, -- カタカナ拡張
+    { 0xFF66, 0xFF9D, "katakana" }, -- 半角カナ (ｰ含む)
+    { 0x3040, 0x309F, "hiragana" },
+    { 0x41, 0x5A, "latin" }, { 0x61, 0x7A, "latin" },
+    { 0xC0, 0x24F, "latin" },       -- アクセント付きラテン
+    { 0xFF21, 0xFF3A, "latin" },    -- 全角英大文字
+    { 0xFF41, 0xFF5A, "latin" },    -- 全角英小文字
+    { 0x30, 0x39, "digit" }, { 0xFF10, 0xFF19, "digit" },
+}
+
 local function char_class(ch)
     local cp = codepoint(ch)
-    if not cp then return nil end
-    if (cp >= 0x4E00 and cp <= 0x9FFF)      -- CJK統合漢字
-        or (cp >= 0x3400 and cp <= 0x4DBF)  -- 拡張A
-        or (cp >= 0xF900 and cp <= 0xFAFF)  -- 互換漢字
-        or cp == 0x3005                     -- 々 (繰り返し記号)
-        or cp == 0x3006                     -- 〆
-        or cp == 0x3007                     -- 〇
-        or cp == 0x30F5 or cp == 0x30F6     -- ヵ ヶ (漢字と使う小書き)
-    then
-        return "kanji"
-    end
-    if ((cp >= 0x30A0 and cp <= 0x30FF) and cp ~= 0x30FB)
-                                            -- カタカナ (ー・ヽヾ含む、・除く)
-        or (cp >= 0xFF66 and cp <= 0xFF9D)  -- 半角カナ (ｰ含む)
-        or (cp >= 0x31F0 and cp <= 0x31FF)  -- カタカナ拡張
-    then
-        return "katakana"
-    end
-    if cp >= 0x3040 and cp <= 0x309F then   -- ひらがな
-        return "hiragana"
-    end
-    if (cp >= 0x41 and cp <= 0x5A) or (cp >= 0x61 and cp <= 0x7A)
-        or (cp >= 0xC0 and cp <= 0x24F)     -- アクセント付きラテン
-        or (cp >= 0xFF21 and cp <= 0xFF3A)  -- 全角英大文字
-        or (cp >= 0xFF41 and cp <= 0xFF5A)  -- 全角英小文字
-    then
-        return "latin"
-    end
-    if (cp >= 0x30 and cp <= 0x39)
-        or (cp >= 0xFF10 and cp <= 0xFF19)
-    then
-        return "digit"
+    if not cp or cp == 0x30FB then return nil end -- ・ は単語内部の記号扱い
+    for _, range in ipairs(CLASS_RANGES) do
+        if cp >= range[1] and cp <= range[2] then return range[3] end
     end
     return nil
 end
 
--- 英語の単語内部に入り得る記号 (don't / well-known)
-local function is_latin_joiner(ch)
-    return ch == "'" or ch == "’" or ch == "-"
-end
-
--- カタカナ語の内部に入り得る記号 (カタカナ・ワード)
--- 中黒の先もカタカナの場合だけ、まとめて取り込む。
-local function is_katakana_joiner(ch)
-    return ch == "・" or ch == "･"
-end
+-- 単語内部に入り得る記号 (don't / well-known、カタカナ・ワード)。
+-- その先も同じ文字種の場合だけ、まとめて取り込む。
+local JOINERS = {
+    latin = { ["'"] = true, ["’"] = true, ["-"] = true },
+    katakana = { ["・"] = true, ["･"] = true },
+}
 
 -- その文字種で「単語全体」として広げてよいか
 -- (ひらがなでは広げない: 助詞・送り仮名まで広がらないように)
+local EXPANDABLE = {
+    kanji = true, katakana = true, latin = true, digit = true,
+}
 local function is_expandable_class(class)
-    return class == "kanji" or class == "katakana"
-        or class == "latin" or class == "digit"
+    return EXPANDABLE[class] == true
 end
 
 -- class の単語内部に入り得る記号か
 local function is_joiner_for(class, ch)
-    if class == "latin" then return is_latin_joiner(ch) end
-    if class == "katakana" then return is_katakana_joiner(ch) end
-    return false
+    local joiners = JOINERS[class]
+    return joiners ~= nil and joiners[ch] == true
 end
 
 ----------------------------------------------------------------------
@@ -197,16 +182,14 @@ end
 ----------------------------------------------------------------------
 
 function DictSelect:isEnabled()
-    if G_reader_settings then
-        local v = G_reader_settings:readSetting(SETTING_ENABLED)
-        if v ~= nil then return v == true end
-    end
-    return true -- 既定オン
+    local v = G_reader_settings
+        and G_reader_settings:readSetting(SETTING_ENABLED)
+    return v == nil or v == true -- 未設定は既定オン
 end
 
 function DictSelect:setEnabled(enabled)
     if G_reader_settings then
-        G_reader_settings:saveSetting(SETTING_ENABLED, enabled and true or false)
+        G_reader_settings:saveSetting(SETTING_ENABLED, not not enabled)
     end
 end
 
@@ -274,8 +257,9 @@ end
 
 -- 調整可能な状態か (有効・リフロー文書・選択範囲あり)
 function DictSelect:canAdjust()
-    if not self:isEnabled() then return false end
-    if not self.ui or not self.ui.rolling then return false end
+    if not self:isEnabled() or not self.ui or not self.ui.rolling then
+        return false
+    end
     local doc = self.ui.document
     if not doc
         or type(doc.getPrevVisibleChar) ~= "function"
@@ -328,35 +312,27 @@ end
 -- 1文字移動の候補を作る。side: "left"/"right", dir: +1 広げる / -1 縮める
 -- 戻り値: 新しい {pos0, pos1, text, boxes} または nil
 function DictSelect:stepSelection(sel, side, dir)
-    local doc = self.ui.document
-    local pos0, pos1 = sel.pos0, sel.pos1
-    if side == "left" and dir > 0 then
-        local ok, new_pos = pcall(doc.getPrevVisibleChar, doc, pos0)
-        if not ok or new_pos == nil or new_pos == pos0 then return nil end
-        pos0 = new_pos
-    elseif side == "left" and dir < 0 then
-        if utf8_len(sel.text) <= 1 then return nil end
-        local ok, new_pos = pcall(doc.getNextVisibleChar, doc, pos0)
-        if not ok or new_pos == nil or new_pos == pos0 then return nil end
-        pos0 = new_pos
-    elseif side == "right" and dir > 0 then
-        local ok, new_pos = pcall(doc.getNextVisibleChar, doc, pos1)
-        if not ok or new_pos == nil or new_pos == pos1 then return nil end
-        pos1 = new_pos
-    elseif side == "right" and dir < 0 then
-        if utf8_len(sel.text) <= 1 then return nil end
-        local ok, new_pos = pcall(doc.getPrevVisibleChar, doc, pos1)
-        if not ok or new_pos == nil or new_pos == pos1 then return nil end
-        pos1 = new_pos
-    else
+    if (side ~= "left" and side ~= "right")
+            or (dir ~= 1 and dir ~= -1) then
         return nil
     end
+    local before = utf8_len(sel.text)
+    if dir < 0 and before <= 1 then return nil end
+    local doc = self.ui.document
+    -- 左端を広げる/右端を縮める = 前の文字へ、それ以外は次の文字へ
+    local getter = (side == "left") == (dir > 0)
+        and doc.getPrevVisibleChar or doc.getNextVisibleChar
+    local old_pos = side == "left" and sel.pos0 or sel.pos1
+    local ok, new_pos = pcall(getter, doc, old_pos)
+    if not ok or new_pos == nil or new_pos == old_pos then return nil end
+    local pos0 = side == "left" and new_pos or sel.pos0
+    local pos1 = side == "right" and new_pos or sel.pos1
     local text, boxes = self:fetchText(pos0, pos1)
     if not text or text == "" or text == sel.text then
         return nil
     end
     -- 広げる方向で文字数が増えていない/縮める方向で減っていない場合は失敗扱い
-    local before, after = utf8_len(sel.text), utf8_len(text)
+    local after = utf8_len(text)
     if dir > 0 and after <= before then return nil end
     if dir < 0 and after >= before then return nil end
     return { pos0 = pos0, pos1 = pos1, text = text,
@@ -368,11 +344,7 @@ local function added_char(old_text, new_text, side)
     local old_chars = utf8_chars(old_text)
     local new_chars = utf8_chars(new_text)
     if #new_chars <= #old_chars then return nil end
-    if side == "left" then
-        return new_chars[1]
-    else
-        return new_chars[#new_chars]
-    end
+    return side == "left" and new_chars[1] or new_chars[#new_chars]
 end
 
 -- 単語全体まで広げる
@@ -383,23 +355,19 @@ end
 function DictSelect:expandToWord(sel)
     local chars = utf8_chars(sel.text)
     if #chars == 0 then return nil end
-    local left_class = char_class(chars[1])
-    local right_class = char_class(chars[#chars])
-    -- 端が単語内部の記号なら、その文字種の単語として扱う
-    -- (don't の n'、カタカナ・の・等)
-    if not left_class then
-        if is_latin_joiner(chars[1]) then left_class = "latin"
-        elseif is_katakana_joiner(chars[1]) then left_class = "katakana" end
-    end
-    if not right_class then
-        if is_latin_joiner(chars[#chars]) then right_class = "latin"
-        elseif is_katakana_joiner(chars[#chars]) then
-            right_class = "katakana"
+    -- 端の文字種。端が単語内部の記号なら、その文字種の単語として扱う
+    -- (don't の n'、カタカナ・の・等)。ひらがな等の端は広げない。
+    local function edge_class(ch)
+        local class = char_class(ch)
+        if not class then
+            for joiner_class, joiners in pairs(JOINERS) do
+                if joiners[ch] then class = joiner_class break end
+            end
         end
+        return is_expandable_class(class) and class or nil
     end
-    -- ひらがな等の端は広げない
-    if not is_expandable_class(left_class) then left_class = nil end
-    if not is_expandable_class(right_class) then right_class = nil end
+    local left_class = edge_class(chars[1])
+    local right_class = edge_class(chars[#chars])
     if not left_class and not right_class then return nil end
 
     local cur = sel
@@ -474,13 +442,16 @@ function DictSelect:applyAndRelookup(dict_popup, new_sel)
             end
         end
     end
-    if UIManager.nextTick then
-        local ok = pcall(UIManager.nextTick, UIManager, relookup)
-        if not ok then relookup() end
-    else
+    if not (UIManager.nextTick
+            and pcall(UIManager.nextTick, UIManager, relookup)) then
         relookup()
     end
 end
+
+local STEP_ACTIONS = {
+    left_expand = { "left", 1 }, right_expand = { "right", 1 },
+    left_shrink = { "left", -1 }, right_shrink = { "right", -1 },
+}
 
 function DictSelect:onAdjust(dict_popup, action)
     if not self:canAdjust() then
@@ -492,15 +463,10 @@ function DictSelect:onAdjust(dict_popup, action)
         })
         return
     end
+    local step = STEP_ACTIONS[action]
     local new_sel
-    if action == "left_expand" then
-        new_sel = self:stepSelection(self.sel, "left", 1)
-    elseif action == "right_expand" then
-        new_sel = self:stepSelection(self.sel, "right", 1)
-    elseif action == "left_shrink" then
-        new_sel = self:stepSelection(self.sel, "left", -1)
-    elseif action == "right_shrink" then
-        new_sel = self:stepSelection(self.sel, "right", -1)
+    if step then
+        new_sel = self:stepSelection(self.sel, step[1], step[2])
     elseif action == "word" then
         new_sel = self:expandToWord(self.sel)
     end
@@ -562,27 +528,24 @@ function DictSelect:onDictButtonsReady(obj, buttons)
     if obj and obj.is_wiki_fullpage then return end
     if not self:canAdjust() then return end
     local plugin = self
-    local function make_row(actions)
-        local row = {}
-        for _, btn in ipairs(BUTTONS) do
-            for _, action in ipairs(actions) do
-                if btn.action == action then
-                    local act = action
-                    row[#row + 1] = {
-                        text = btn.text,
-                        callback = function()
-                            plugin:onAdjust(obj, act)
-                        end,
-                    }
-                end
-            end
+    -- BUTTONS の並び順のまま row_group ごとに行へ分ける
+    local rows, row_order = {}, {}
+    for _, btn in ipairs(BUTTONS) do
+        if not rows[btn.row_group] then
+            rows[btn.row_group] = {}
+            row_order[#row_order + 1] = btn.row_group
         end
-        return row
+        local action = btn.action
+        local row = rows[btn.row_group]
+        row[#row + 1] = {
+            text = btn.text,
+            callback = function() plugin:onAdjust(obj, action) end,
+        }
     end
-    table.insert(buttons, 1,
-        make_row({ "left_shrink", "right_shrink" }))
-    table.insert(buttons, 1,
-        make_row({ "left_expand", "word", "right_expand" }))
+    -- 先頭へ逆順に差し込んで、行の並びを BUTTONS の順に保つ
+    for i = #row_order, 1, -1 do
+        table.insert(buttons, 1, rows[row_order[i]])
+    end
 end
 
 ----------------------------------------------------------------------

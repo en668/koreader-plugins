@@ -138,7 +138,6 @@ local ok_progressbar, ProgressbarDialog = pcall(require, "ui/widget/progressbard
 if not ok_progressbar then ProgressbarDialog = nil end
 local UIManager = safe_require("ui/uimanager", true)
 local WidgetContainer = safe_require("ui/widget/container/widgetcontainer", true)
-local ffiutil = safe_require("ffi/util", true)
 local lfs = safe_require("libs/libkoreader-lfs", true)
 if #load_errors > 0 then
     logger.warn("PluginUpdater: modules failed to load:",
@@ -163,6 +162,7 @@ local ALLOWLIST = {
     { name = "dictselect", fullname = "辞書の選択範囲調整" },
     { name = "jatranslation", fullname = "未翻訳部分の日本語化" },
     { name = "pluginupdater", fullname = "自作プラグインの更新" },
+    { name = "koofrsync", fullname = "Koofrから書籍を更新" },
 }
 local ALLOW_BY_NAME = {}
 for _, entry in ipairs(ALLOWLIST) do
@@ -202,9 +202,9 @@ local AUTO_CHECK_DELAY_SECONDS = 60
 -- 自動確認に失敗したら、次回起動時にこの秒数だけ空けて再試行する
 -- (オフラインのたびに確認を繰り返して起動を重くしないため)。
 local AUTO_CHECK_RETRY_SECONDS = 3600
--- 通信は同期処理で画面が止まるため、リダイレクトを通算した
--- 全体デッドラインを必ず設ける。自動確認は進捗表示も出さない
--- ので特に短くする。手動側も通算で打ち切る。
+-- 通信にはリダイレクトを通算した全体デッドラインと、無進捗
+-- タイムアウトを必ず設ける。自動確認は進捗表示も出さないので
+-- 特に短くする。手動側も通算で打ち切る。
 local AUTO_CHECK_DEADLINE_SECONDS = 15
 local AUTO_CHECK_BLOCK_TIMEOUT_SECONDS = 5
 local MANUAL_MANIFEST_DEADLINE_SECONDS = 20
@@ -363,12 +363,17 @@ end
 -- enabled: オン/オフ、interval: "startup"/"daily"/"weekly"、
 -- last_check: 前回確認した時刻 (epoch秒、未確認なら nil)、
 -- now: 現在時刻 (epoch秒)。
-local function should_auto_check(enabled, interval, last_check, now)
-    if not enabled then return false end
+local function interval_seconds(interval)
     local seconds = AUTO_CHECK_INTERVALS[interval]
     if seconds == nil then
         seconds = AUTO_CHECK_INTERVALS[DEFAULT_AUTO_CHECK_INTERVAL]
     end
+    return seconds
+end
+
+local function should_auto_check(enabled, interval, last_check, now)
+    if not enabled then return false end
+    local seconds = interval_seconds(interval)
     if seconds == 0 then return true end
     if type(last_check) ~= "number" or type(now) ~= "number" then
         return true
@@ -381,10 +386,7 @@ end
 -- 自動確認に失敗したときに記録する「前回確認時刻」。
 -- 次回起動時、AUTO_CHECK_RETRY_SECONDS 後から再試行できるようにする。
 local function auto_check_retry_timestamp(interval, now)
-    local seconds = AUTO_CHECK_INTERVALS[interval]
-    if seconds == nil then
-        seconds = AUTO_CHECK_INTERVALS[DEFAULT_AUTO_CHECK_INTERVAL]
-    end
+    local seconds = interval_seconds(interval)
     if seconds <= AUTO_CHECK_RETRY_SECONDS then return now end
     return now - seconds + AUTO_CHECK_RETRY_SECONDS
 end
@@ -416,6 +418,12 @@ local function validate_manifest(data)
             if not entries[item.name] then
                 order[#order + 1] = item.name
             end
+            local sha256 = type(item.sha256) == "string"
+                and item.sha256:lower() or nil
+            if sha256 and not (sha256:match("^[0-9a-f]+$")
+                    and #sha256 == 64) then
+                sha256 = nil
+            end
             entries[item.name] = {
                 name = item.name,
                 fullname = type(item.fullname) == "string"
@@ -425,9 +433,7 @@ local function validate_manifest(data)
                     or item.name,
                 version = item.version,
                 zip_url = item.zip_url,
-                sha256 = type(item.sha256) == "string"
-                    and item.sha256:lower():match("^[0-9a-f]+$")
-                    and #item.sha256 == 64 and item.sha256:lower() or nil,
+                sha256 = sha256,
                 notes = type(item.notes) == "string" and item.notes or nil,
             }
         end
@@ -442,20 +448,16 @@ end
 -- 既知プラグインを先に、残りを名前順に並べる。
 local function ordered_entries(entries, order)
     local list, seen = {}, {}
+    local function add(name)
+        if entries[name] and not seen[name] then
+            seen[name] = true
+            list[#list + 1] = entries[name]
+        end
+    end
     if type(order) == "table" then
-        for _, name in ipairs(order) do
-            if entries[name] and not seen[name] then
-                seen[name] = true
-                list[#list + 1] = entries[name]
-            end
-        end
+        for _, name in ipairs(order) do add(name) end
     end
-    for _, allow in ipairs(ALLOWLIST) do
-        if entries[allow.name] and not seen[allow.name] then
-            seen[allow.name] = true
-            list[#list + 1] = entries[allow.name]
-        end
-    end
+    for _, allow in ipairs(ALLOWLIST) do add(allow.name) end
     local rest = {}
     for name in pairs(entries) do
         if not seen[name] then rest[#rest + 1] = name end
@@ -830,185 +832,6 @@ function PluginUpdater:pruneBackups(name, keep)
 end
 
 ----------------------------------------------------------------------
--- ネットワーク (LuaSocket)。同期処理なのでUIは止まる。
--- 呼び出し側でモーダル表示＋deferしてから実行する。
-----------------------------------------------------------------------
-
-local function http_modules()
-    local ok_http, http = pcall(require, "socket.http")
-    local ok_https, https = pcall(require, "ssl.https")
-    local ok_ltn12, ltn12 = pcall(require, "ltn12")
-    local ok_socketutil, socketutil = pcall(require, "socketutil")
-    local ok_socket, socket = pcall(require, "socket")
-    if not ok_ltn12 then return nil end
-    return {
-        http = ok_http and http or nil,
-        https = ok_https and https or nil,
-        ltn12 = ltn12,
-        socketutil = ok_socketutil and socketutil or nil,
-        -- デッドライン計測用の壁時計 (秒、小数可)。無ければ os.time。
-        now = (ok_socket and type(socket) == "table"
-            and type(socket.gettime) == "function")
-            and socket.gettime or os.time,
-    }
-end
-
--- URLを取得する。dest_path があればファイルへ、無ければ文字列で返す。
--- リダイレクト (GitHub Releases等) は最大5回まで手動で追う。
--- opts:
---   block_timeout     1回の送受信で待つ上限 (秒)
---   deadline_seconds  リダイレクトを通算した全体の上限 (秒)。
---                     受信中もシンクで確認して打ち切るため、
---                     遅い応答やリダイレクトの積み重ねで画面が
---                     長く止まらない (旧 total_timeout も同義)。
---   max_bytes         応答本文の上限。超えたら打ち切る。
--- 戻り値: data_or_true, error_message
-local function fetch_url(url, dest_path, opts)
-    opts = opts or {}
-    local mods = http_modules()
-    if not mods then
-        return nil, "通信用モジュール (ltn12) が読み込めません。"
-    end
-    local deadline_seconds = opts.deadline_seconds
-        or opts.total_timeout or 60
-    local max_bytes = opts.max_bytes or MAX_ZIP_BYTES
-    local started_at = mods.now()
-    local function remaining_seconds()
-        return deadline_seconds - (mods.now() - started_at)
-    end
-    local function reset_timeout()
-        if mods.socketutil and mods.socketutil.reset_timeout then
-            pcall(mods.socketutil.reset_timeout, mods.socketutil)
-        end
-    end
-    local current = url
-    for _ = 1, 6 do
-        if type(current) ~= "string" then
-            return nil, "URLの形式が正しくありません: " .. tostring(url)
-        end
-        if remaining_seconds() <= 0 then
-            if dest_path then os.remove(dest_path) end
-            return nil, "通信が時間内に終わりませんでした ("
-                .. tostring(deadline_seconds) .. "秒): " .. url
-        end
-        local scheme = current:match("^(https?)://")
-        if not scheme then
-            return nil, "URLの形式が正しくありません: " .. current
-        end
-        local client = scheme == "https" and mods.https or mods.http
-        if not client then
-            return nil, scheme .. " 通信用モジュールが読み込めません。"
-        end
-        -- 保存先はタイムアウト設定より先に開く。開けない場合に
-        -- set_timeout だけ残る状態を作らない。
-        local chunks = {}
-        local file, file_closed
-        if dest_path then
-            file = io.open(dest_path, "wb")
-            if not file then
-                return nil, "保存先ファイルを開けません: " .. dest_path
-            end
-        end
-        local function close_file()
-            if file and not file_closed then
-                file_closed = true
-                pcall(function() file:close() end)
-            end
-        end
-        -- 本文の受信シンク。サイズ上限と全体デッドラインを
-        -- チャンクごとに確認し、超えたら受信を打ち切る。
-        local received = 0
-        local sink_err
-        local function sink(chunk)
-            if chunk then
-                received = received + #chunk
-                if received > max_bytes then
-                    sink_err = "取得したデータが大きすぎます (上限 "
-                        .. tostring(max_bytes) .. " バイト): " .. current
-                    return nil, sink_err
-                end
-                if remaining_seconds() <= 0 then
-                    sink_err = "通信が時間内に終わりませんでした ("
-                        .. tostring(deadline_seconds) .. "秒): " .. url
-                    return nil, sink_err
-                end
-                if file then
-                    local written, write_err = file:write(chunk)
-                    if not written then
-                        sink_err = "保存先へ書き込めません: "
-                            .. tostring(write_err)
-                        return nil, sink_err
-                    end
-                else
-                    chunks[#chunks + 1] = chunk
-                end
-                return 1
-            end
-            close_file()
-            return 1
-        end
-        if mods.socketutil and mods.socketutil.set_timeout then
-            local block_timeout = opts.block_timeout
-                or mods.socketutil.FILE_BLOCK_TIMEOUT or 15
-            -- 残り時間より長く待たないよう、通算デッドラインで絞る。
-            local remaining = math.max(1,
-                math.ceil(remaining_seconds()))
-            block_timeout = math.min(block_timeout, remaining)
-            pcall(mods.socketutil.set_timeout, mods.socketutil,
-                block_timeout, remaining)
-        end
-        local ok, result, code, headers = pcall(client.request, {
-            url = current,
-            method = "GET",
-            headers = { ["User-Agent"] = "KOReader-PluginUpdater/1.2" },
-            sink = sink,
-            redirect = false,
-        })
-        -- どの経路でも必ずタイムアウト設定を戻し、ファイルを閉じる。
-        reset_timeout()
-        close_file()
-        if sink_err then
-            if dest_path then os.remove(dest_path) end
-            return nil, sink_err
-        end
-        if not ok then
-            if dest_path then os.remove(dest_path) end
-            return nil, "通信に失敗しました: " .. tostring(result)
-        end
-        if result == nil then
-            -- LuaSocket側のエラー (timeout / closed 等) は code に入る。
-            if dest_path then os.remove(dest_path) end
-            return nil, "通信に失敗しました: " .. tostring(code)
-        end
-        code = tonumber(code)
-        if code and code >= 300 and code < 400
-                and type(headers) == "table" and headers.location then
-            current = resolve_url(current, headers.location)
-        elseif code == 200 then
-            if dest_path then return true end
-            return table.concat(chunks)
-        else
-            local body
-            if dest_path then
-                body = read_file(dest_path, 4096)
-                os.remove(dest_path)
-            else
-                body = table.concat(chunks)
-            end
-            local detail
-            if body and body ~= "" and not looks_like_html(body) then
-                detail = body:sub(1, 300)
-            end
-            return nil, "取得に失敗しました (HTTP "
-                .. tostring(code) .. "): " .. current
-                .. (detail and ("\n" .. detail) or "")
-        end
-    end
-    if dest_path then os.remove(dest_path) end
-    return nil, "リダイレクトが多すぎます: " .. url
-end
-
-----------------------------------------------------------------------
 -- 非同期HTTP取得 (段階実行)
 -- 同期ssl.https.requestはDNS/TLS/受信待ちでUIを塞ぎ、進捗表示の
 -- まま止まって見える。接続・TLS・送信・受信をsettimeout(0)で
@@ -1037,7 +860,7 @@ local function parse_url_async(url)
     if not scheme then return nil end
     return { scheme=scheme, host=host, port=tonumber(port) or (scheme=="https" and 443 or 80), path=path }
 end
-local function trim_async(v) return (v:gsub("^%s+",""):gsub("%s+$","")) end
+local function trim_text(v) return (v:gsub("^%s+",""):gsub("%s+$","")) end
 
 -- opts: dest_path, max_bytes, deadline_seconds, inactivity_seconds,
 --       retries, on_stage(stage, received), on_retry(n, err)
@@ -1049,6 +872,7 @@ local function async_http_get(url, opts, on_done)
     local deadline = opts.deadline_seconds or 20
     local inactivity = opts.inactivity_seconds or opts.block_timeout or 8
     local max_retries = opts.retries or 1
+    local max_bytes = opts.max_bytes or MAX_ZIP_BYTES
     local attempt = 0
     local current_abort = nil
     local finished = false
@@ -1106,7 +930,7 @@ local function async_http_get(url, opts, on_done)
             else
                 if opts.dest_path then os.remove(opts.dest_path) end
                 local body = table.concat(chunks)
-                local detail = trim_async(body:gsub("<[^>]+>"," ")):sub(1,200)
+                local detail = trim_text(body:gsub("<[^>]+>"," ")):sub(1,200)
                 finish(nil, "取得に失敗しました (HTTP "..tostring(code).."): "..url..(detail~="" and ("\n"..detail) or ""))
             end
         end
@@ -1144,8 +968,8 @@ local function async_http_get(url, opts, on_done)
         deliver = function(data)
             if #data==0 then return true end
             received = received + #data
-            if received > (opts.max_bytes or MAX_ZIP_BYTES) then
-                fail("取得したデータが大きすぎます (上限 "..tostring(opts.max_bytes or MAX_ZIP_BYTES).." バイト): "..url)
+            if received > max_bytes then
+                fail("取得したデータが大きすぎます (上限 "..tostring(max_bytes).." バイト): "..url)
                 return false
             end
             last_progress = now_sec()
@@ -1176,7 +1000,7 @@ local function async_http_get(url, opts, on_done)
                 headers = {}
                 for line in head:gmatch("[^\r\n]+") do
                     local k,v = line:match("^([^:]+):%s*(.*)$")
-                    if k then headers[k:lower()]=trim_async(v) end
+                    if k then headers[k:lower()]=trim_text(v) end
                 end
                 if not code then fail("応答を解釈できません: "..head:sub(1,120)) return true end
                 head_done=true; last_progress=now_sec()
@@ -1196,8 +1020,8 @@ local function async_http_get(url, opts, on_done)
                 local te = (headers["transfer-encoding"] or ""):lower()
                 if te:find("chunked",1,true) then chunked_state="size"
                 elseif headers["content-length"] then content_remaining=tonumber(headers["content-length"]) end
-                if content_remaining and content_remaining>(opts.max_bytes or MAX_ZIP_BYTES) then
-                    fail("取得したデータが大きすぎます (上限 "..tostring(opts.max_bytes or MAX_ZIP_BYTES).." バイト): "..url) return true
+                if content_remaining and content_remaining>max_bytes then
+                    fail("取得したデータが大きすぎます (上限 "..tostring(max_bytes).." バイト): "..url) return true
                 end
                 if rest~="" then return feed(rest) end
                 if content_remaining==0 then succeed() return true end
@@ -1214,7 +1038,13 @@ local function async_http_get(url, opts, on_done)
                 return not deliver(data)
             end
         end
-        local function build_request()
+        local build_request
+        local function after_connect()
+            stage = parsed.scheme=="https" and "handshake" or "send"
+            if stage=="send" then send_data=build_request() end
+            last_progress=now_sec()
+        end
+        build_request = function()
             local lines={ "GET "..parsed.path.." HTTP/1.1",
                 "Host: "..parsed.host..(parsed.port~=(parsed.scheme=="https" and 443 or 80) and (":"..parsed.port) or ""),
                 "User-Agent: KOReader-PluginUpdater/1.9", "Connection: close" }
@@ -1240,9 +1070,7 @@ local function async_http_get(url, opts, on_done)
                             conn=tcp; pcall(conn.settimeout, conn, 0)
                             local okc, err = conn:connect(parsed.host, parsed.port)
                             if okc or err=="already connected" then
-                                stage = parsed.scheme=="https" and "handshake" or "send"
-                                if stage=="send" then send_data=build_request() end
-                                last_progress=now_sec()
+                                after_connect()
                             elseif err=="timeout" or err=="Operation already in progress" then break
                             else fail("接続に失敗しました: "..tostring(err), true) return end
                         else
@@ -1253,9 +1081,7 @@ local function async_http_get(url, opts, on_done)
                             end
                             local ok_peer, peer = pcall(conn.getpeername, conn)
                             if ok_peer and peer then
-                                stage = parsed.scheme=="https" and "handshake" or "send"
-                                if stage=="send" then send_data=build_request() end
-                                last_progress=now_sec()
+                                after_connect()
                             elseif writable then fail("接続に失敗しました (相手に届きません)", true) return
                             else break end
                         end
@@ -1517,9 +1343,6 @@ end
 -- 各段階の合間にUIへ制御を戻し、進捗に段階を表示する。
 -- on_done(ok, err)。戻り値は中止用ハンドル。
 function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
-    if type(source) == "string" then
-        source = { kind = "url", manifest_url = source }
-    end
     local handle = { aborted = false }
     local function done(ok, err)
         local ok_cb, e = pcall(on_done, ok, err)
@@ -1621,11 +1444,8 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
                 stage(function()
                     local backup_path
                     if is_dir(target_dir) then
-                        backup_path = backup_dir .. "/" .. entry.name
-                            .. ".koplugin.bak-" .. os.date("%Y%m%d%H%M%S")
-                        if is_dir(backup_path) then
-                            backup_path = backup_path .. "-" .. tostring(os.time() % 1000)
-                        end
+                        backup_path = new_backup_path(backup_dir,
+                            entry.name)
                         if not move_tree(target_dir, backup_path) then
                             remove_tree(staging_dir)
                             done(nil, "現在のプラグインをバックアップへ退避できません。") return
@@ -1656,6 +1476,17 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
     return handle
 end
 
+-- 新しいバックアップフォルダのパス。同じ秒の既存分と衝突したら
+-- 末尾に数字を付けて分ける。
+local function new_backup_path(backup_dir, name)
+    local path = backup_dir .. "/" .. name
+        .. ".koplugin.bak-" .. os.date("%Y%m%d%H%M%S")
+    if is_dir(path) then
+        path = path .. "-" .. tostring(os.time() % 1000)
+    end
+    return path
+end
+
 -- バックアップから戻す。現在のフォルダは新しいバックアップとして残す。
 function PluginUpdater:restoreBackup(name)
     local plugins_dir = self:pluginsDir()
@@ -1671,8 +1502,7 @@ function PluginUpdater:restoreBackup(name)
     local backup_path = backup_dir .. "/" .. backups[1]
     local stash_path
     if is_dir(target_dir) then
-        stash_path = backup_dir .. "/" .. name
-            .. ".koplugin.bak-" .. os.date("%Y%m%d%H%M%S")
+        stash_path = new_backup_path(backup_dir, name)
         if not move_tree(target_dir, stash_path) then
             return nil, "現在のプラグインを退避できません。"
         end
@@ -1723,7 +1553,7 @@ local function read_serial_lock(path)
         if type(content) == "string" then
             local owner, start = content:match("^([^\r\n]+)\r?\n(%d+)")
             if owner then
-                info.owner = (owner:gsub("^%s+", ""):gsub("%s+$", ""))
+                info.owner = trim_text(owner)
                 info.start = tonumber(start)
             end
         end
@@ -2043,12 +1873,13 @@ function PluginUpdater:beginStaged(title)
             .. "）が実行中でしたが、手動のため開始します。"
             .. "終わるまで次の自動処理は順番待ちします。"
     end
+    local function on_cancel()
+        ctx.cancelled = true
+        if ctx.cancel_fn then pcall(ctx.cancel_fn) end
+    end
     local ok_setup, setup_err = pcall(function()
         self:showInputShield()
-        self:showProgress(first_label, function()
-            ctx.cancelled = true
-            if ctx.cancel_fn then pcall(ctx.cancel_fn) end
-        end)
+        self:showProgress(first_label, on_cancel)
         ctx.label = first_label
     end)
     if not ok_setup then
@@ -2067,10 +1898,7 @@ function PluginUpdater:beginStaged(title)
         end
         ctx.label = label
         pcall(function()
-            self:showProgress(label, function()
-                ctx.cancelled = true
-                if ctx.cancel_fn then pcall(ctx.cancel_fn) end
-            end)
+            self:showProgress(label, on_cancel)
         end)
     end
     function ctx.finish()
@@ -2083,6 +1911,16 @@ function PluginUpdater:beginStaged(title)
         release_serial(ctx._lock_start)
     end
     return ctx
+end
+
+-- 必須モジュールが読めていれば true。駄目なら理由を表示して false。
+function PluginUpdater:checkEssential()
+    local essential = self:essentialErrorText()
+    if essential then
+        showInfo(essential, 6)
+        return false
+    end
+    return true
 end
 
 function PluginUpdater:essentialErrorText()
@@ -2300,85 +2138,68 @@ function PluginUpdater:init()
 end
 
 function PluginUpdater:addToMainMenu(menu_items)
+    local function item(text, callback)
+        return { text = text, callback = callback }
+    end
+    local function choice_item(text, checked, callback)
+        return {
+            text = text,
+            checked_func = checked,
+            callback = callback,
+        }
+    end
+    local interval_items = {}
+    for _, choice in ipairs({
+        { value = "startup", text = "起動のたび" },
+        { value = "daily", text = "1日1回（おすすめ）",
+            label = "1日1回" },
+        { value = "weekly", text = "1週間1回" },
+    }) do
+        interval_items[#interval_items + 1] = choice_item(
+            choice.text,
+            function()
+                return self:autoCheckInterval() == choice.value
+            end,
+            function()
+                self:setAutoCheckInterval(choice.value)
+                showInfo("確認間隔を「" .. (choice.label or choice.text)
+                    .. "」にしました。", 3)
+            end)
+    end
     menu_items.plugin_updater = {
         text = "自作プラグインの更新",
         sorting_hint = "tools",
         sub_item_table = {
-            {
-                text = "更新を確認する",
-                callback = function() self:checkForUpdates() end,
-            },
+            item("更新を確認する",
+                function() self:checkForUpdates() end),
             {
                 text_func = function()
                     return "起動時に更新を確認: "
                         .. (self:autoCheckEnabled() and "オン" or "オフ")
                 end,
                 sub_item_table = {
-                    {
-                        text = "オン（更新があれば知らせる）",
-                        checked_func = function()
-                            return self:autoCheckEnabled()
-                        end,
-                        callback = function()
+                    choice_item("オン（更新があれば知らせる）",
+                        function() return self:autoCheckEnabled() end,
+                        function()
                             self:setAutoCheckEnabled(true)
                             showInfo("起動時の自動確認をオンにしました。\n"
                                 .. "次回起動時から、更新がある場合だけ"
                                 .. "知らせます。", 4)
-                        end,
-                    },
-                    {
-                        text = "オフ",
-                        checked_func = function()
+                        end),
+                    choice_item("オフ",
+                        function()
                             return not self:autoCheckEnabled()
                         end,
-                        callback = function()
+                        function()
                             self:setAutoCheckEnabled(false)
                             showInfo("起動時の自動確認をオフにしました。", 3)
-                        end,
-                    },
+                        end),
                     {
                         text_func = function()
                             return "確認間隔: "
                                 .. self:autoCheckIntervalLabel()
                         end,
-                        sub_item_table = {
-                            {
-                                text = "起動のたび",
-                                checked_func = function()
-                                    return self:autoCheckInterval()
-                                        == "startup"
-                                end,
-                                callback = function()
-                                    self:setAutoCheckInterval("startup")
-                                    showInfo("確認間隔を「起動のたび」"
-                                        .. "にしました。", 3)
-                                end,
-                            },
-                            {
-                                text = "1日1回（おすすめ）",
-                                checked_func = function()
-                                    return self:autoCheckInterval()
-                                        == "daily"
-                                end,
-                                callback = function()
-                                    self:setAutoCheckInterval("daily")
-                                    showInfo("確認間隔を「1日1回」"
-                                        .. "にしました。", 3)
-                                end,
-                            },
-                            {
-                                text = "1週間1回",
-                                checked_func = function()
-                                    return self:autoCheckInterval()
-                                        == "weekly"
-                                end,
-                                callback = function()
-                                    self:setAutoCheckInterval("weekly")
-                                    showInfo("確認間隔を「1週間1回」"
-                                        .. "にしました。", 3)
-                                end,
-                            },
-                        },
+                        sub_item_table = interval_items,
                     },
                 },
             },
@@ -2392,28 +2213,20 @@ function PluginUpdater:addToMainMenu(menu_items)
                 end,
                 callback = function() self:promptManifestUrl() end,
             },
-            {
-                text = "更新元を既定に戻す",
-                callback = function()
-                    self:resetSourceToDefault()
-                    showInfo("更新元を既定のGitHub URLに戻しました。", 3)
-                end,
-            },
-            {
-                text = "現在のバージョン一覧",
-                callback = function() self:showInstalledVersions() end,
-            },
-            {
-                text = "バックアップから戻す",
-                callback = function() self:promptRestore() end,
-            },
+            item("更新元を既定に戻す", function()
+                self:resetSourceToDefault()
+                showInfo("更新元を既定のGitHub URLに戻しました。", 3)
+            end),
+            item("現在のバージョン一覧",
+                function() self:showInstalledVersions() end),
+            item("バックアップから戻す",
+                function() self:promptRestore() end),
         },
     }
 end
 
 function PluginUpdater:promptManifestUrl()
-    local essential = self:essentialErrorText()
-    if essential then showInfo(essential, 6) return end
+    if not self:checkEssential() then return end
     local dialog
     dialog = InputDialog:new{
         title = "更新元マニフェストURL",
@@ -2477,10 +2290,8 @@ function PluginUpdater:showInstalledVersions()
 end
 
 function PluginUpdater:checkForUpdates()
-    local essential = self:essentialErrorText()
-    if essential then showInfo(essential, 6) return end
-    local source, source_err = self:currentSource()
-    if not source then showInfo(source_err, 6) return end
+    if not self:checkEssential() then return end
+    local source = self:currentSource()
     local ctx = self:beginStaged("更新情報を取得中…")
     if not ctx then return end
     local handle
@@ -2673,11 +2484,7 @@ function PluginUpdater:runAutoCheck()
             os.time()) then
         return
     end
-    local source, source_err = self:currentSource()
-    if not source then
-        logger.warn("PluginUpdater: auto check skipped:", source_err)
-        return
-    end
+    local source = self:currentSource()
     auto_check_state.done = true
     auto_check_state.active = true
     local started_at = now_sec()
@@ -2879,6 +2686,27 @@ function PluginUpdater:runAutoCheck()
     phase_backup()
 end
 
+-- 全画面メニューを表示する (更新一覧・バックアップ一覧共通)。
+function PluginUpdater:showMenu(title, items)
+    local menu
+    menu = Menu:new{
+        title = title,
+        item_table = items,
+        ui = self.ui,
+        covers_fullscreen = true,
+        is_borderless = true,
+        is_popout = false,
+        width = Screen:getWidth(),
+        height = Screen:getHeight(),
+        single_line = true,
+        align_baselines = true,
+        close_callback = function()
+            UIManager:close(menu)
+        end,
+    }
+    UIManager:show(menu)
+end
+
 -- 更新一覧を表示する。更新できる項目をタップすると確認のうえ更新。
 -- 未導入のものは「新しく入れる」として分け、「すべて更新する」には
 -- 含めない (勝手に入れない)。
@@ -2929,38 +2757,16 @@ function PluginUpdater:showUpdateList(entries, source, order)
         showInfo("対象プラグインの情報がありませんでした。", 5)
         return
     end
-    local width = Screen:getWidth()
-    local height = Screen:getHeight()
-    local menu
-    menu = Menu:new{
-        title = "自作プラグインの更新",
-        item_table = items,
-        ui = self.ui,
-        covers_fullscreen = true,
-        is_borderless = true,
-        is_popout = false,
-        width = width,
-        height = height,
-        single_line = true,
-        align_baselines = true,
-        close_callback = function()
-            UIManager:close(menu)
-        end,
-    }
-    UIManager:show(menu)
+    self:showMenu("自作プラグインの更新", items)
 end
 
 function PluginUpdater:confirmInstall(entries, source)
     local all_new = #entries > 0
-    for _, entry in ipairs(entries) do
-        local _, installed = self:installedVersion(entry.name)
-        if installed then all_new = false end
-    end
-    local lines = { all_new and "次のプラグインを新しく入れますか？"
-        or "次のプラグインを更新しますか？" }
+    local lines = {}
     for _, entry in ipairs(entries) do
         local installed_version, installed =
             self:installedVersion(entry.name)
+        if installed then all_new = false end
         lines[#lines + 1] = string.format("・%s: %s → %s",
             entry.fullname,
             installed and (installed_version or "不明") or "未導入",
@@ -2969,6 +2775,9 @@ function PluginUpdater:confirmInstall(entries, source)
             lines[#lines + 1] = "　" .. entry.notes
         end
     end
+    table.insert(lines, 1, all_new
+        and "次のプラグインを新しく入れますか？"
+        or "次のプラグインを更新しますか？")
     lines[#lines + 1] = ""
     if not all_new then
         lines[#lines + 1] = "更新前にバックアップを取ります。"
@@ -2992,10 +2801,14 @@ function PluginUpdater:runInstall(entries, source)
         if started_install then return end
         started_install = true
         if ctx.cancelled then ctx.finish() return end
-        if not schedule_in(0.05, function() end) then end
         -- 本体は下の next_plugin 開始へ進む
-        ctx._backup_wait_done = true
-        if ctx._start_install then ctx._start_install() end
+        if ctx._start_install then
+            ctx._start_install()
+        else
+            -- wait_for_backup が同期的に戻った場合 (予約失敗時)。
+            -- _start_install の定義後に開始する。
+            ctx._backup_wait_done = true
+        end
     end)
     ctx.cancel_fn = function()
         if wait_handle then wait_handle.abort() end
@@ -3086,8 +2899,7 @@ function PluginUpdater:runInstall(entries, source)
 end
 
 function PluginUpdater:promptRestore()
-    local essential = self:essentialErrorText()
-    if essential then showInfo(essential, 6) return end
+    if not self:checkEssential() then return end
     local items = {}
     -- 既知プラグインに加え、バックアップフォルダにある
     -- それ以外のプラグインも戻せるようにする。
@@ -3150,25 +2962,7 @@ function PluginUpdater:promptRestore()
             .. "更新を実行すると自動で作られます。", 5)
         return
     end
-    local width = Screen:getWidth()
-    local height = Screen:getHeight()
-    local menu
-    menu = Menu:new{
-        title = "バックアップから戻す",
-        item_table = items,
-        ui = self.ui,
-        covers_fullscreen = true,
-        is_borderless = true,
-        is_popout = false,
-        width = width,
-        height = height,
-        single_line = true,
-        align_baselines = true,
-        close_callback = function()
-            UIManager:close(menu)
-        end,
-    }
-    UIManager:show(menu)
+    self:showMenu("バックアップから戻す", items)
 end
 
 -- モックテスト用に純粋関数を公開する。
@@ -3201,7 +2995,6 @@ PluginUpdater._test = {
     max_zip_bytes = MAX_ZIP_BYTES,
     max_extract_entries = MAX_EXTRACT_ENTRIES,
     max_extract_bytes = MAX_EXTRACT_BYTES,
-    fetch_url = fetch_url,
     async_http_get = async_http_get,
     backup_state = backup_state,
     backup_is_active = backup_is_active,

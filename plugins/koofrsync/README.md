@@ -1,4 +1,4 @@
-# Koofrから書籍を更新 (koofrsync) v0.6.10
+# Koofrから書籍を更新 (koofrsync) v0.6.11
 
 DriveSyncの代わりとして、KoofrのWebDAV経由で指定フォルダ内のEPUBのうち、
 更新があったものだけをKOReader端末へダウンロードするプラグインです。
