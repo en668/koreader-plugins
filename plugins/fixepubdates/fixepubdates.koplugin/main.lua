@@ -46,6 +46,10 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 
 あわせて、本を開いた時に最後に読んだ日時を記録しておき、本の更新や
 日時の付け直しでアクセス日時が変わっても、走査時に記録へ戻せる。
+さらに、ファイルブラウザの並び順に「読書履歴順」を追加する。
+シャットダウン等でアクセス日時が都度リセットされる端末でも、
+記録ファイル (と読書履歴) を元に最後に読んだ日の新しい順に
+並べられるため、都度日時修正を走らせる必要がない。
 他のプラグインへの依存はない。対象フォルダはホームフォルダ、
 追加で指定したフォルダ、開いている本のフォルダ。
 
@@ -76,6 +80,7 @@ local util = optional_require("util")
 local DocSettings = optional_require("docsettings")
 local Archiver = optional_require("ffi/archiver")
 local BookList = optional_require("ui/widget/booklist")
+local datetime = optional_require("datetime")
 local socket = optional_require("socket")
 
 local FixEpubDates = WidgetContainer:extend{
@@ -140,17 +145,27 @@ end
 -- 読書画面側) に重ねて張らない
 local display_patch_retry_scheduled = false
 
+-- 並び順「読書履歴順」の適用状況と、一覧生成用の短いキャッシュ。
+-- 記録が変わった時はキャッシュを捨てて次の一覧で読み直す。
+local lastread_collate_diag = "未適用"
+local lastread_sort_cache = nil
+local lastread_sort_cache_at = 0
+
 function FixEpubDates:init()
     self.ui.menu:registerToMainMenu(self)
+    -- ファイルブラウザの並び順に「読書履歴順」を追加する。
+    self:installLastReadCollate()
     -- ファイルブラウザの進捗表示 (話数表示) の差し替え。
     -- CoverBrowser 等が後から読み込まれる場合に備えて少し遅らせても試す。
     self:installProgressDisplayPatch()
     if not display_patch_retry_scheduled then
         display_patch_retry_scheduled = true
         UIManager:scheduleIn(0.5, function()
+            self:installLastReadCollate()
             self:installProgressDisplayPatch()
         end)
         UIManager:scheduleIn(3, function()
+            self:installLastReadCollate()
             self:installProgressDisplayPatch()
         end)
     end
@@ -186,6 +201,7 @@ end
 local now_seconds
 local recount_check_throttled_at = 0
 function FixEpubDates:onPathChanged()
+    self:installLastReadCollate()
     self:installProgressDisplayPatch()
     -- 読書を終えてファイルブラウザへ戻った時等に、延期していた
     -- 話数の数え直しを走らせる (古いキャッシュがある時だけ)。
@@ -1628,6 +1644,7 @@ function FixEpubDates:confirmResetDateRecords()
             self:loadLastReadRecords(true)
             self._lastread_records = {}
             self._lastread_dirty = true
+            lastread_sort_cache = nil
             if not self:saveLastReadRecords() then
                 saved = false
             end
@@ -1864,6 +1881,7 @@ function FixEpubDates:recordLastReadNow(flush)
         size = attr and attr.size or (existing and existing.size),
     }
     self._lastread_dirty = true
+    lastread_sort_cache = nil
     if flush then
         return self:saveLastReadRecords()
     end
@@ -1988,6 +2006,208 @@ function FixEpubDates:restoreLastRead(item, now)
     logger.warn("FixEpubDates: lastread restore failed",
         item.path, item.last_read, atime)
     return false
+end
+
+----------------------------------------------------------------------
+-- 並び順「読書履歴順」
+--
+-- 本体の「最後に読んだ日付」順はファイルのアクセス日時 (atime)
+-- そのものなので、シャットダウン等で atime が都度リセットされる
+-- 端末 (Bigme B6 の SD カード等) では順番が崩れてしまう。
+-- そこで、本を開いた時・閉じた時に記録している最後に読んだ日時
+-- (settings/fixepubdates_lastread.lua) を元に並べる並び順を、
+-- 本体の並び順の一覧 (BookList.collates) へ「読書履歴順」として
+-- 追加する。atime には頼らない。記録が無い本は読書履歴の日時を
+-- 代わりに使い (記録と履歴の新しい方)、どちらも無い本は後ろへ
+-- 名前順で並ぶ。移動・改名した本は、ファイル名+サイズが一意で
+-- 旧パスがもう無い場合だけ記録を引き継いで判定する (走査時の
+-- 引き継ぎと同じ条件)。右端には記録した日時を表示する。
+-- フォルダは本体の他の並び順と同様、名前順で先に並ぶ。
+-- 「逆順に並び替え」を付けると古い順になる (本体の仕様)。
+----------------------------------------------------------------------
+
+local LASTREAD_COLLATE_ID = "fixepubdates_lastread"
+
+-- 一覧生成1回分の判定材料 (記録・履歴) をまとめて用意する。
+-- item_func は本ごとに呼ばれるため、短時間はキャッシュを使い
+-- 記録ファイルや履歴を本ごとに読み直さない。
+function FixEpubDates:lastReadSortData()
+    local now = now_seconds()
+    if lastread_sort_cache
+            and now - lastread_sort_cache_at < 5 then
+        return lastread_sort_cache
+    end
+    -- 未保存の記録がある場合は読み直して捨てない
+    local records = self._lastread_dirty
+        and self:loadLastReadRecords()
+        or self:loadLastReadRecords(true)
+    local by_name_size = {}
+    for key, rec in pairs(records) do
+        if rec.name and rec.size then
+            local name_key = rec.name .. "\0" .. rec.size
+            local list = by_name_size[name_key]
+            if not list then
+                list = {}
+                by_name_size[name_key] = list
+            end
+            list[#list + 1] = { key = key, time = rec.last_read }
+        end
+    end
+    local history = {}
+    local hist = read_history_hist()
+    if hist then
+        local now_time = os.time()
+        for _, v in ipairs(hist) do
+            if type(v) == "table" and type(v.file) == "string"
+                    and type(v.time) == "number"
+                    and not self:abnormalMtime(v.time, now_time) then
+                if not history[v.file]
+                        or v.time > history[v.file] then
+                    history[v.file] = v.time
+                end
+                local key = canonical(v.file)
+                if key and key ~= v.file
+                        and (not history[key]
+                            or v.time > history[key]) then
+                    history[key] = v.time
+                end
+            end
+        end
+    end
+    lastread_sort_cache = {
+        records = records,
+        by_name_size = by_name_size,
+        history = history,
+    }
+    lastread_sort_cache_at = now
+    return lastread_sort_cache
+end
+
+-- 1冊分の「最後に読んだ日時」を記録と履歴から引く (無ければ nil)。
+function FixEpubDates:lastReadSortTime(path, size)
+    if type(path) ~= "string" or path == "" then return nil end
+    local data = self:lastReadSortData()
+    local key = canonical(path) or path
+    local best = nil
+    local record = data.records[key] or data.records[path]
+    if record then best = record.last_read end
+    local hist_time = data.history[key] or data.history[path]
+    if hist_time and (not best or hist_time > best) then
+        best = hist_time
+    end
+    if not best and size then
+        -- 移動・改名した本: ファイル名+サイズが一意で、旧パスの
+        -- ファイルがもう無い場合だけ記録を引き継ぐ
+        local list = data.by_name_size[
+            (basename(path) or "") .. "\0" .. size]
+        if list then
+            local found, ambiguous = nil, false
+            for _, candidate in ipairs(list) do
+                if candidate.key ~= key and candidate.key ~= path
+                        and not is_file(candidate.key) then
+                    if found then
+                        ambiguous = true
+                        break
+                    end
+                    found = candidate.time
+                end
+            end
+            if found and not ambiguous then best = found end
+        end
+    end
+    return best
+end
+
+-- 本体の並び順の一覧へ「読書履歴順」を登録する (冪等)。
+-- 並び順メニューは一覧を開く時に collates から組み立てられるため、
+-- ここへ足すだけで「並び順」の欄に出る。古い本体では collates が
+-- FileChooser 側にあるため、そちらも見る。
+function FixEpubDates:installLastReadCollate()
+    local collates = BookList and type(BookList.collates) == "table"
+        and BookList.collates or nil
+    if not collates then
+        local FileChooser = optional_require("ui/widget/filechooser")
+        if FileChooser and type(FileChooser.collates) == "table" then
+            collates = FileChooser.collates
+        end
+    end
+    if not collates then
+        lastread_collate_diag =
+            "未適用: 並び順の一覧 (collates) が無い"
+        return false
+    end
+    local existing = collates[LASTREAD_COLLATE_ID]
+    if existing and existing._fixepubdates_owner == self then
+        lastread_collate_diag = "適用済み"
+        return true
+    end
+    local plugin = self
+    local ok, err = pcall(function()
+        collates[LASTREAD_COLLATE_ID] = {
+            text = "読書履歴順",
+            -- 本体の「最後に読んだ日付」(30) の次に置く
+            menu_order = 35,
+            compares_names = false,
+            _fixepubdates_owner = plugin,
+            init_sort_func = function()
+                return function(a, b)
+                    local a_time = a.last_read_time or 0
+                    local b_time = b.last_read_time or 0
+                    if a_time ~= b_time then
+                        return a_time > b_time
+                    end
+                    if BookList
+                            and BookList.compareSortTitles then
+                        return BookList.compareSortTitles(
+                            a.sort_text, b.sort_text,
+                            a.text or "", b.text or "")
+                    end
+                    return (a.text or "") < (b.text or "")
+                end
+            end,
+            item_func = function(item)
+                local path = item.path or item.file
+                local size = item.attr and item.attr.size or nil
+                local ok_time, time = pcall(function()
+                    return plugin:lastReadSortTime(path, size)
+                end)
+                if ok_time then
+                    item.last_read_time = time
+                else
+                    item.last_read_time = nil
+                    logger.warn(
+                        "FixEpubDates: lastread sort lookup"
+                        .. " failed", path, time)
+                end
+                if BookList and BookList.getSortText then
+                    local ok_text, sort_text = pcall(
+                        BookList.getSortText, item.text)
+                    if ok_text then item.sort_text = sort_text end
+                end
+            end,
+            mandatory_func = function(item)
+                if not item.last_read_time then return "–" end
+                if datetime
+                        and datetime.secondsToDateTime then
+                    local ok_date, text = pcall(
+                        datetime.secondsToDateTime,
+                        item.last_read_time, nil, true)
+                    if ok_date and type(text) == "string" then
+                        return text
+                    end
+                end
+                return os.date("%Y-%m-%d", item.last_read_time)
+            end,
+        }
+    end)
+    if ok then
+        lastread_collate_diag = "適用済み"
+    else
+        lastread_collate_diag = "未適用: " .. tostring(err)
+        logger.warn("FixEpubDates: install lastread collate"
+            .. " failed", err)
+    end
+    return ok
 end
 
 ----------------------------------------------------------------------
@@ -4301,6 +4521,7 @@ function FixEpubDates:installProgressDisplayPatch()
 end
 
 function FixEpubDates:showEpisodeDisplayDiagnostics()
+    self:installLastReadCollate()
     self:installProgressDisplayPatch()
     local lines = {
         "話数表示の診断",
@@ -4311,6 +4532,7 @@ function FixEpubDates:showEpisodeDisplayDiagnostics()
         "詳細リストのパッチ: " .. tostring(display_diag.list),
         "クラシック表示のパッチ: "
             .. tostring(display_diag.classic),
+        "読書履歴順の並び順: " .. tostring(lastread_collate_diag),
         string.format("話数キャッシュ: %d 冊",
             episode_cache_count()),
         string.format("差し替え試行: %d 回／成功: %d 回",
