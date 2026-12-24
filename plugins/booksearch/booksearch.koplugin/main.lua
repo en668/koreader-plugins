@@ -375,6 +375,7 @@ pcall(hook_start_with_menu)
 local safe_call
 
 function BookSearch:init()
+    pcall(function() self:installEndOfBookDialogPatch() end)
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
     pcall(hook_start_with_menu)
@@ -2168,7 +2169,10 @@ end
 -- 読了後に自由順の次の作品を開く設定 (v1.13.0)。
 -- 著書一覧を「自由」(手動順) で表示して本を開いた場合だけ、
 -- その並びを覚えておき、読了 (EndOfBook) 時に次の作品を
--- 確認して開く / 自動で開く。名前順・更新順・読書履歴順・検索結果から
+-- 確認して開く / 自動で開く。確認は独自ポップアップではなく
+-- 本体の読了ダイアログの「次のファイルを開く」ボタン
+-- (題名入り・大きな表示) で行い、同ダイアログのファイル削除
+-- 項目は消す。名前順・更新順・読書履歴順・検索結果から
 -- 開いた場合は対象外。既定はオフ。
 BookSearch.OPEN_NEXT_MODES = { "off", "confirm", "auto" }
 
@@ -3851,11 +3855,12 @@ function BookSearch:doSearch(query, field)
     end, "検索結果の表示")
 end
 
--- 現在の本を読了状態にする (本体の読了ダイアログの代わりに
--- 次の作品を開く場合に使う)。失敗しても開く処理は続ける。
-function BookSearch:markCurrentFinished()
+-- 現在の本を読了状態にする (次の作品を開く場合に使う)。
+-- ui は読書画面 (ReaderUI)。失敗しても開く処理は続ける。
+function BookSearch:markCurrentFinished(ui)
     pcall(function()
-        local doc_settings = self.ui and self.ui.doc_settings
+        local doc_settings = (ui and ui.doc_settings)
+            or (self.ui and self.ui.doc_settings)
         if not doc_settings
                 or type(doc_settings.readSetting) ~= "function"
                 or type(doc_settings.saveSetting) ~= "function" then
@@ -3874,8 +3879,8 @@ end
 
 -- 次の作品を開く。chain の現在位置も次へ進めて保存するので、
 -- 次の作品を読み終わったらさらにその次へつながる。
-function BookSearch:openNextInChain(chain, next_entry)
-    self:markCurrentFinished()
+function BookSearch:openNextInChain(chain, next_entry, ui)
+    self:markCurrentFinished(ui)
     local ok, err = pcall(function()
         self:reloadOrders()
         local saved = self._open_next_chain
@@ -3891,53 +3896,271 @@ function BookSearch:openNextInChain(chain, next_entry)
     self:openBook({ path = next_entry.path, title = next_entry.title })
 end
 
+-- 読了時の文脈 (自由順の次の作品) を用意する。対象外・設定
+-- オフ・最後の作品・次のファイルが無い場合は nil (最後の作品と
+-- ファイル無しの知らせはここで出す)。
+function BookSearch:endOfBookContext(current_path)
+    if type(current_path) ~= "string" then return nil end
+    self:reloadOrders()
+    local mode = self:openNextMode()
+    if mode == "off" then return nil end
+    local chain = self._open_next_chain
+    local next_entry, position, total =
+        BookSearch.nextInChain(chain, current_path)
+    if not position then return nil end -- 対象外の本
+    if not next_entry then
+        -- 自由順の最後の作品。本体の読了ダイアログに任せつつ
+        -- その旨だけ知らせる (同じ本で繰り返し出さない)。
+        if self._open_next_last_notified ~= current_path then
+            self._open_next_last_notified = current_path
+            defer(function()
+                showInfo("自由順の最後の作品です。", 4)
+            end)
+        end
+        return nil
+    end
+    -- 次の作品のファイルが無ければ、その先の存在する作品を探す
+    local skipped = 0
+    while next_entry and not is_file(next_entry.path) do
+        skipped = skipped + 1
+        local following, following_position =
+            BookSearch.nextInChain(chain, next_entry.path)
+        if not following then
+            defer(function()
+                showInfo("次の作品のファイルが見つかりませんでした。", 5)
+            end)
+            return nil
+        end
+        next_entry = following
+        position = following_position
+    end
+    return {
+        mode = mode,
+        chain = chain,
+        next_entry = next_entry,
+        position = position,
+        total = total,
+        skipped = skipped,
+        title = BookSearch.displayTitle(next_entry),
+    }
+end
+
+-- 本体の読了ダイアログ (「文書の最後に到達しました」) の
+-- ボタン行を整える:
+--   * 「ファイル削除」項目を取り除く
+--   * 次の作品がある場合は「次のファイルを開く」を題名入りの
+--     大きなボタン (1行まるごと・2行表示) にして先頭へ置き、
+--     自由順の次の作品を開く動作に差し替える
+-- next_label が nil の場合は削除項目の除去だけを行う。
+function BookSearch.transformEndOfBookButtons(buttons, next_label,
+        on_open_next)
+    if type(buttons) ~= "table" then return buttons end
+    local function button_text(button)
+        if type(button) ~= "table" then return nil end
+        if type(button.text) == "string" then return button.text end
+        if type(button.text_func) == "function" then
+            local ok, text = pcall(button.text_func)
+            if ok and type(text) == "string" then return text end
+        end
+        return nil
+    end
+    local function is_delete_button(text)
+        return text ~= nil
+            and ((text:find("ファイル", 1, true)
+                    and text:find("削除", 1, true))
+                or text:find("Delete file", 1, true) ~= nil)
+    end
+    local function is_next_button(text)
+        return text ~= nil
+            and (text:find("次のファイル", 1, true) ~= nil
+                or text:find("Open next file", 1, true) ~= nil)
+    end
+    local rows = {}
+    local next_button = nil
+    for _, row in ipairs(buttons) do
+        if type(row) == "table" then
+            local kept = {}
+            for _, button in ipairs(row) do
+                local text = button_text(button)
+                if is_delete_button(text) then
+                    -- ファイル削除は項目から消す
+                elseif next_label and is_next_button(text)
+                        and not next_button then
+                    next_button = {}
+                    for key, value in pairs(button) do
+                        next_button[key] = value
+                    end
+                else
+                    kept[#kept + 1] = button
+                end
+            end
+            if #kept > 0 then rows[#rows + 1] = kept end
+        end
+    end
+    if next_label then
+        if not next_button then next_button = {} end
+        next_button.text = next_label
+        next_button.text_func = nil
+        next_button.enabled = true
+        -- 大きく見せる: 1行まるごと + 題名の2行目 + 大きめ文字
+        -- (文字サイズ指定が本体側で上書きされる環境でも、
+        -- 行の広さと2行表示で大きくなる)。
+        next_button.text_font_size = 24
+        next_button.callback = on_open_next
+        table.insert(rows, 1, { next_button })
+    end
+    return rows
+end
+
+-- 本体の読了ダイアログへの割り込み。ReaderStatus:onEndOfBook が
+-- ButtonDialog を作る間だけ、その参照 (upvalue) を包んで
+-- ボタン行を整える。独自の「次の作品を開きますか」ポップアップ
+-- は出さず、本体のダイアログに一本化する。
+local end_dialog_plugin = nil
+local end_dialog_patch_installed = false
+
+local function get_upvalue(func, wanted)
+    if type(func) ~= "function" or not debug
+            or not debug.getupvalue then
+        return nil
+    end
+    local index = 1
+    while true do
+        local name, value = debug.getupvalue(func, index)
+        if not name then return nil end
+        if name == wanted then return value, index end
+        index = index + 1
+    end
+end
+
+function BookSearch:installEndOfBookDialogPatch()
+    if not end_dialog_plugin
+            or (self.ui and (self.ui.document
+                or self.ui.doc_settings)) then
+        end_dialog_plugin = self
+    end
+    if end_dialog_patch_installed then return true end
+    local ok, ReaderStatus = pcall(require,
+        "apps/reader/modules/readerstatus")
+    if not ok or type(ReaderStatus) ~= "table"
+            or type(ReaderStatus.onEndOfBook) ~= "function" then
+        logger.warn("BookSearch: ReaderStatus unavailable",
+            tostring(ReaderStatus))
+        return false
+    end
+    if ReaderStatus._booksearch_end_dialog_patched then
+        end_dialog_patch_installed = true
+        return true
+    end
+    local orig_on_end = ReaderStatus.onEndOfBook
+    local dialog_class, dialog_index =
+        get_upvalue(orig_on_end, "ButtonDialog")
+    if not dialog_class then
+        dialog_class, dialog_index =
+            get_upvalue(orig_on_end, "ButtonDialogTitle")
+    end
+    if type(dialog_class) ~= "table" or not dialog_index
+            or not debug or not debug.setupvalue then
+        logger.warn("BookSearch: end-of-book dialog class"
+            .. " upvalue not found")
+        return false
+    end
+    ReaderStatus.onEndOfBook = function(status_self, ...)
+        local plugin = end_dialog_plugin
+        local context = nil
+        if plugin then
+            local ok_context, result = pcall(function()
+                local current_path = status_self.ui
+                    and status_self.ui.document
+                    and status_self.ui.document.file
+                return plugin:endOfBookContext(current_path)
+            end)
+            if ok_context then
+                context = result
+            else
+                logger.warn("BookSearch: end-of-book context"
+                    .. " failed", result)
+            end
+        end
+        if context and context.mode == "auto" then
+            -- 自動で開く設定ではダイアログ自体を出さない
+            defer(function()
+                safe_call(function()
+                    plugin:openNextInChain(context.chain,
+                        context.next_entry, status_self.ui)
+                end, "次の作品を開く")
+            end)
+            return true
+        end
+        local dialog_ref = {}
+        local next_label, on_open_next = nil, nil
+        if context then
+            next_label = string.format(
+                "次のファイルを開く（%d / %d）\n『%s』%s",
+                context.position + 1, context.total,
+                truncate_middle(context.title, 40),
+                context.skipped > 0 and string.format(
+                    "\n（ファイルが無い %d 冊を飛ばしました）",
+                    context.skipped) or "")
+            on_open_next = function()
+                if dialog_ref.dialog then
+                    UIManager:close(dialog_ref.dialog)
+                end
+                defer(function()
+                    safe_call(function()
+                        plugin:openNextInChain(context.chain,
+                            context.next_entry, status_self.ui)
+                    end, "次の作品を開く")
+                end)
+            end
+        end
+        local wrapper = {
+            new = function(_, args)
+                if type(args) == "table"
+                        and type(args.buttons) == "table" then
+                    local ok_transform, rows = pcall(
+                        BookSearch.transformEndOfBookButtons,
+                        args.buttons, next_label, on_open_next)
+                    if ok_transform and type(rows) == "table" then
+                        args.buttons = rows
+                    else
+                        logger.warn("BookSearch: end-of-book"
+                            .. " buttons transform failed", rows)
+                    end
+                end
+                local dialog = dialog_class:new(args)
+                dialog_ref.dialog = dialog
+                return dialog
+            end,
+        }
+        setmetatable(wrapper, { __index = dialog_class })
+        debug.setupvalue(orig_on_end, dialog_index, wrapper)
+        local ok_call, result = pcall(orig_on_end, status_self, ...)
+        debug.setupvalue(orig_on_end, dialog_index, dialog_class)
+        if not ok_call then error(result) end
+        return result
+    end
+    ReaderStatus._booksearch_end_dialog_patched = true
+    end_dialog_patch_installed = true
+    return true
+end
+
 -- 読了検知。KOReader本体は最終ページの先へ進もうとしたときに
 -- EndOfBook イベントを送る (ReaderPaging/ReaderRolling →
 -- ReaderStatus が読了ダイアログを出す)。
--- 自由順の著書一覧から開いた本で、設定が確認/自動の場合だけ
--- 次の作品を提示し、true を返して本体の読了ダイアログと
--- 重ならないようにする (読了状態は openNextInChain で付ける)。
--- それ以外 (設定オフ・名前順/更新順/検索結果から開いた・
--- 最後の作品) は何もせず、本体の通常動作に任せる。
+-- 本体のダイアログへの割り込みが入っていれば、そちらで
+-- 次の作品ボタンとファイル削除の除去を行うため、ここでは
+-- 何もしない (独自の確認ポップアップは出さない)。
+-- 割り込みが入っていない環境では、自動で開く設定だけここで
+-- 処理し、確認設定では本体のダイアログに任せる。
 function BookSearch:onEndOfBook()
+    if end_dialog_patch_installed then return nil end
     local handled = false
     local ok, err = pcall(function()
         local current_path = self.ui and self.ui.document
             and self.ui.document.file
-        if type(current_path) ~= "string" then return end
-        self:reloadOrders()
-        local mode = self:openNextMode()
-        if mode == "off" then return end
-        local chain = self._open_next_chain
-        local next_entry, position, total =
-            BookSearch.nextInChain(chain, current_path)
-        if not position then return end -- 対象外の本
-        if not next_entry then
-            -- 自由順の最後の作品。本体の読了ダイアログに任せつつ
-            -- その旨だけ知らせる (同じ本で繰り返し出さない)。
-            if self._open_next_last_notified ~= current_path then
-                self._open_next_last_notified = current_path
-                defer(function()
-                    showInfo("自由順の最後の作品です。", 4)
-                end)
-            end
-            return
-        end
-        -- 次の作品のファイルが無ければ、その先の存在する作品を探す
-        local skipped = 0
-        while next_entry and not is_file(next_entry.path) do
-            skipped = skipped + 1
-            local following, following_position =
-                BookSearch.nextInChain(chain, next_entry.path)
-            if not following then
-                defer(function()
-                    showInfo("次の作品のファイルが見つかりませんでした。", 5)
-                end)
-                return
-            end
-            next_entry = following
-            position = following_position
-        end
+        local context = self:endOfBookContext(current_path)
+        if not context or context.mode ~= "auto" then return end
         -- 短時間の二重発火 (ページ送り連打等) では繰り返さない
         local now = os.time()
         if self._open_next_prompted_path == current_path
@@ -3949,39 +4172,11 @@ function BookSearch:onEndOfBook()
         self._open_next_prompted_path = current_path
         self._open_next_prompted_at = now
         handled = true
-        local next_title = BookSearch.displayTitle(next_entry)
-        if mode == "auto" then
-            defer(function()
-                safe_call(function()
-                    self:openNextInChain(chain, next_entry)
-                end, "次の作品を開く")
-            end)
-            return
-        end
-        -- 確認モード
         defer(function()
             safe_call(function()
-                local dialog
-                dialog = ConfirmBox:new{
-                    text = string.format(
-                        "読み終わりました。\n自由順の次の作品を開きますか？\n\n"
-                        .. "%d / %d: %s%s",
-                        position + 1, total, next_title,
-                        skipped > 0 and string.format(
-                            "\n（ファイルが無い %d 冊を飛ばしました）",
-                            skipped) or ""),
-                    ok_text = "開く",
-                    cancel_text = "開かない",
-                    ok_callback = function()
-                        defer(function()
-                            safe_call(function()
-                                self:openNextInChain(chain, next_entry)
-                            end, "次の作品を開く")
-                        end)
-                    end,
-                }
-                UIManager:show(dialog)
-            end, "次の作品の確認")
+                self:openNextInChain(context.chain,
+                    context.next_entry, self.ui)
+            end, "次の作品を開く")
         end)
     end)
     if not ok then
