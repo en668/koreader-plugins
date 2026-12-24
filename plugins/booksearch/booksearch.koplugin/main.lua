@@ -1863,8 +1863,10 @@ local LIST_CHUNK = 50 -- 一度にMenuへ渡す上限 (描画・進捗取得の�
 -- 進捗は読むたびに変わるため)。未読 (sidecarが無い) は
 -- ファイルブラウザの進捗表示と同じく「-」。読了状態
 -- (summary.status == "complete") は100%として出す。
--- 更新日はファイルの更新日時 (mtime) を、ファイルブラウザの
--- 詳細表示と同じ "%Y-%m-%d %H:%M" 書式で出す。
+-- 日時はファイルブラウザの詳細表示と同じ "%Y-%m-%d %H:%M"
+-- 書式 (例: 2026-12-18 19:00) で、進捗の後ろ (一番後ろ) に
+-- 出す。通常はファイルの更新日時 (mtime)、読書履歴順の表示
+-- では最後に読んだ日時を出す (bookItem の opts 参照)。
 function BookSearch.formatProgress(percent)
     if type(percent) ~= "number" or percent ~= percent then
         return "-"
@@ -2833,20 +2835,32 @@ end
 -- opts: { position=番号, total=総数, reorder=並び替えモードか,
 --         on_move=function() 移動ダイアログを開く end,
 --         chain_author=著者名, chain_books=自由順の全作品
---         (自由順表示の著書一覧からのみ渡す) }
+--         (自由順表示の著書一覧からのみ渡す),
+--         mandatory_time_set=true のときは右端 (一番後ろ) の
+--         日時に mandatory_time (epoch秒、不明なら nil) を使う
+--         (読書履歴順では最後に読んだ日時) }
 function BookSearch:bookItem(book, opts)
     opts = opts or {}
-    -- 更新日は表示時にファイルから取る。取れなければ索引の値を使う。
-    local mtime = nil
-    if type(book.path) == "string" then
-        local ok, value = pcall(lfs.attributes, book.path, "modification")
-        if ok and type(value) == "number" then mtime = value end
-    end
-    if not mtime and type(book.mtime) == "number" then
-        mtime = book.mtime
+    local date_time
+    if opts.mandatory_time_set then
+        date_time = opts.mandatory_time
+    else
+        -- 更新日は表示時にファイルから取る。取れなければ索引の
+        -- 値を使う。
+        if type(book.path) == "string" then
+            local ok, value = pcall(lfs.attributes, book.path,
+                "modification")
+            if ok and type(value) == "number" then
+                date_time = value
+            end
+        end
+        if not date_time and type(book.mtime) == "number" then
+            date_time = book.mtime
+        end
     end
     local text = BookSearch.displayTitle(book)
-    local mandatory = BookSearch.formatMandatory(self:progressOf(book), mtime)
+    local mandatory = BookSearch.formatMandatory(
+        self:progressOf(book), date_time)
     if opts.position then
         -- 手動順・並び替えモードでは番号を付けて作品順を見えるようにする
         text = string.format("%d. %s", opts.position, text)
@@ -3307,6 +3321,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
         sort_mode = self:searchSortMode()
     end
     local ordered
+    local lastread_lookup = nil
     if sort_mode == "manual" then
         ordered = get_manual_order()
     elseif sort_mode == "updated" then
@@ -3316,8 +3331,11 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
             return nil
         end)
     elseif sort_mode == "lastread" then
+        -- 並び替えと右端 (一番後ろ) の最後に読んだ日時の表示で
+        -- 同じ判定を使うため、lookup は1回だけ作る。
+        lastread_lookup = BookSearch.makeLastReadLookup()
         ordered = BookSearch.sortBooksByLastRead(books,
-            BookSearch.makeLastReadLookup())
+            lastread_lookup)
     else
         ordered = BookSearch.sortBooksByName(books)
     end
@@ -3426,6 +3444,9 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
                 and not reorder) and author_name or nil,
             chain_books = (author_name and sort_mode == "manual"
                 and not reorder) and get_manual_order() or nil,
+            mandatory_time_set = sort_mode == "lastread",
+            mandatory_time = lastread_lookup
+                and lastread_lookup(book) or nil,
         })
     end
     if last < total then

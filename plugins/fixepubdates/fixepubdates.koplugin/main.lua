@@ -84,7 +84,6 @@ local util = optional_require("util")
 local DocSettings = optional_require("docsettings")
 local Archiver = optional_require("ffi/archiver")
 local BookList = optional_require("ui/widget/booklist")
-local datetime = optional_require("datetime")
 local socket = optional_require("socket")
 
 local FixEpubDates = WidgetContainer:extend{
@@ -2056,7 +2055,9 @@ end
 -- 代わりに使い (記録と履歴の新しい方)、どちらも無い本は後ろへ
 -- 名前順で並ぶ。移動・改名した本は、ファイル名+サイズが一意で
 -- 旧パスがもう無い場合だけ記録を引き継いで判定する (走査時の
--- 引き継ぎと同じ条件)。右端には記録した日時を表示する。
+-- 引き継ぎと同じ条件)。右端 (一番後ろ) には最後に読んだ日時を
+-- "2026-12-18 19:00" 形式で表示する (本体のロケール形式に
+-- 依存せず、曜日などは出さない)。
 -- フォルダは本体の他の並び順と同様、名前順で先に並ぶ。
 -- 「逆順に並び替え」を付けると古い順になる (本体の仕様)。
 ----------------------------------------------------------------------
@@ -2221,17 +2222,18 @@ function FixEpubDates:installLastReadCollate()
                 end
             end,
             mandatory_func = function(item)
+                -- 右端 (一番後ろ) に、最後に読んだ日時を
+                -- "2026-12-18 19:00" 形式で出す。記録が無い本は
+                -- "–"。本体のロケール形式 (曜日入り等) には
+                -- 依存しない。
                 if not item.last_read_time then return "–" end
-                if datetime
-                        and datetime.secondsToDateTime then
-                    local ok_date, text = pcall(
-                        datetime.secondsToDateTime,
-                        item.last_read_time, nil, true)
-                    if ok_date and type(text) == "string" then
-                        return text
-                    end
+                local ok_date, text = pcall(os.date,
+                    "%Y-%m-%d %H:%M", item.last_read_time)
+                if ok_date and type(text) == "string"
+                        and text ~= "" then
+                    return text
                 end
-                return os.date("%Y-%m-%d", item.last_read_time)
+                return "–"
             end,
         }
     end)
