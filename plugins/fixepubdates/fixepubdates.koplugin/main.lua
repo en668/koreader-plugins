@@ -4235,7 +4235,7 @@ end
 
 -- 差し替え文字列。nil なら本体表示のまま。
 -- 戻り値: 文字列 or nil, 理由コード (診断用)
-local function compute_episode_display_string(path, mode)
+local function compute_episode_display_string(path, mode, force_finished)
     if type(path) ~= "string"
             or path:sub(-5):lower() ~= ".epub" then
         return nil, "EPUB以外"
@@ -4244,14 +4244,19 @@ local function compute_episode_display_string(path, mode)
     -- 読了した本は位置・進捗が残っていない場合でも「読了」と
     -- して扱う (本体表示が「○○ページ」等に変わって話数表示が
     -- 消えるのを防ぐ)。
-    local finished = info ~= nil
-        and (info.status == "complete"
-            or (info.percent ~= nil and info.percent >= 0.999999))
-    if not info or (not info.xpointer and not info.percent
-            and not finished) then
+    -- 本体表示が「完了 – 1623ページ」等なら、それ自体を読了の
+    -- 根拠にする (sidecar 側で読了と判定できず差し替え文字列が
+    -- 作れない場合でも、本体表示が残らないようにする)。
+    local finished = force_finished == true
+        or (info ~= nil
+            and (info.status == "complete"
+                or (info.percent ~= nil
+                    and info.percent >= 0.999999)))
+    if not finished and (not info
+            or (not info.xpointer and not info.percent)) then
         return nil, "未読・位置情報なし"
     end
-    local percent_str = info.percent
+    local percent_str = (info and info.percent)
         and string.format("%d%%", math.floor(info.percent * 100))
         or (finished and "100%" or nil)
     if mode == "percent" then
@@ -4267,9 +4272,9 @@ local function compute_episode_display_string(path, mode)
             episode_reason = "差し替え(読了・話数キャッシュなし)"
         end
     elseif finished then
-        -- 読了した本は現在位置によらず「10話/10話　読了」
+        -- 読了した本は現在位置によらず「読了　10話/10話」
         local approx = rec.method == "spine" and "約" or ""
-        episode_str = string.format("%s%d話/%d話　読了",
+        episode_str = string.format("読了　%s%d話/%d話",
             approx, rec.total, rec.total)
         episode_reason = "差し替え(話数・読了)"
     else
@@ -4350,16 +4355,18 @@ end
 -- 覚えて sidecar オープン・キャッシュ照合を繰り返さない。
 -- 本体通り設定では何もしない。話数キャッシュ更新時と
 -- 表示形式変更時は捨てるので、古い文字列は残らない。
-local function episode_display_string(path)
+local function episode_display_string(path, force_finished)
     local mode = progress_display_mode()
     if mode == "original" then return nil, "本体通り設定" end
     if type(path) ~= "string" then return nil, "EPUB以外" end
     local cached = display_string_cache[path]
     if cached and cached.mode == mode
+            and cached.force_finished == (force_finished == true)
             and now_seconds() - cached.at < 8 then
         return cached.text, cached.reason
     end
-    local text, reason = compute_episode_display_string(path, mode)
+    local text, reason = compute_episode_display_string(
+        path, mode, force_finished)
     if display_string_cache_count >= 2000
             and not display_string_cache[path] then
         display_string_cache = {}
@@ -4370,6 +4377,7 @@ local function episode_display_string(path)
     end
     display_string_cache[path] = {
         text = text, reason = reason, mode = mode,
+        force_finished = force_finished == true,
         at = now_seconds(),
     }
     return text, reason
@@ -4398,13 +4406,19 @@ local function is_finished_text(text)
     if type(text) ~= "string" then return false end
     local t = text:gsub("％", "%%"):gsub("　", " ")
         :gsub("\u{00a0}", " "):gsub("\u{202f}", " ")
+        :gsub("\u{2066}", ""):gsub("\u{2067}", "")
+        :gsub("\u{2068}", ""):gsub("\u{2069}", "")
+        :gsub("\u{200e}", ""):gsub("\u{200f}", "")
     t = t:gsub("^%s+", ""):gsub("%s+$", "")
     for _, status in ipairs({ "完了", "読了", "Finished" }) do
         if t == status then return true end
         local rest = t:match("^" .. status .. "%s*(.*)$")
         if rest and (rest:match("^%-")
                 or rest:match("^–") or rest:match("^—")
+                or rest:match("^－") or rest:match("^―")
+                or rest:match("^−") or rest:match("^‐")
                 or rest:match("^・") or rest:match("^[:：]")
+                or rest:match("^%(") or rest:match("^（")
                 or rest:match("^%d")) then
             return true
         end
@@ -4490,9 +4504,9 @@ function FixEpubDates:installProgressDisplayPatch()
                     note_display_attempt(item.filepath,
                         replacement, reason)
                 end
-                if not replacement then
-                    return orig_update(item, ...)
-                end
+                -- 差し替え文字列がまだ無くても、本体表示が読了表示
+                -- (「完了 – 1623ページ」等) の場合はその場で読了と
+                -- して作り直すため、包む処理自体は常に行う。
                 -- 進捗文字列の TextWidget だけを差し替えるため、
                 -- update の間だけ TextWidget の参照を包む
                 local replaced = false
@@ -4501,7 +4515,27 @@ function FixEpubDates:installProgressDisplayPatch()
                     new = function(_, args)
                         if type(args) == "table"
                                 and type(args.text) == "string" then
-                            if not replaced
+                            if is_finished_text(args.text) then
+                                -- 本体表示自体が読了表示なら、通常の
+                                -- 差し替え文字列が作れていなくても
+                                -- 読了として作り直して必ず差し替える
+                                -- (先の文字列で差し替え済みでも同様)。
+                                local ok_f, forced, forced_reason =
+                                    pcall(episode_display_string,
+                                        item.filepath, true)
+                                if ok_f and forced then
+                                    replacement = forced
+                                    reason = forced_reason
+                                    display_diag.last_reason = reason
+                                    display_diag.last_result = forced
+                                end
+                                if replacement then
+                                    args.text = replacement
+                                    replaced = true
+                                elseif #seen_texts < 4 then
+                                    table.insert(seen_texts, args.text)
+                                end
+                            elseif not replaced and replacement
                                     and is_progress_text(args.text) then
                                 args.text = replacement
                                 replaced = true
@@ -4519,7 +4553,7 @@ function FixEpubDates:installProgressDisplayPatch()
                 if replaced then
                     display_diag.replaced =
                         display_diag.replaced + 1
-                else
+                elseif replacement then
                     -- 差し替え文字列はあるのに進捗文字列に
                     -- 当たらなかった: 実際の文字列を診断に残す
                     display_diag.unmatched = seen_texts
@@ -4584,7 +4618,8 @@ function FixEpubDates:installProgressDisplayPatch()
                     end
                 end
                 local ok_rep, replacement, reason = pcall(
-                    episode_display_string, item.path)
+                    episode_display_string, item.path,
+                    is_finished_text(text))
                 note_display_attempt(item.path,
                     ok_rep and replacement or nil,
                     ok_rep and reason
