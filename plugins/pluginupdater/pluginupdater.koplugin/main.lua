@@ -67,12 +67,17 @@ zip展開はKOReader本体の ffi/archiver (libarchive、2025.08以降。
         "version": "1.8.0",
         "zip_url": "booksearch.koplugin.zip",
         "sha256": "<zipのsha256 (任意だが推奨)>",
-        "notes": "変更点 (任意)"
+        "notes": "そのバージョンの変更点だけ (任意)",
+        "readme_url": "plugins/booksearch/README.md (任意)"
       }
     ]
   }
 zip_url は相対指定でもよい (manifest.json とzipを同じ
-フォルダに置く運用を想定)。
+フォルダに置く運用を想定)。notes は確認ダイアログにその
+バージョンの変更点だけを表示する (複数版分が入っていても
+該当版の分だけに絞る)。バージョンごとの変更履歴全体は
+各プラグインのREADMEに載せ、readme_url (相対指定可) が
+あれば確認ダイアログにそのURLも表示する。
 
 注意: 更新元URLは信頼の起点になる。そこに置かれたzipは
 KOReaderの中でコードとして実行されるため、自分で管理する
@@ -426,6 +431,50 @@ local function auto_check_retry_timestamp(interval, now)
     return now - seconds + AUTO_CHECK_RETRY_SECONDS
 end
 
+-- 変更点メモから、そのバージョンの分だけを取り出す。
+-- notes.txt に複数版分が溜まっていても、更新確認では
+-- その版の変更点だけを見せる (全部は載せない)。
+-- 形式は行頭の "vX.Y.Z:" で版ごとに区切る。該当版が
+-- 無ければ先頭 (最新) の分だけ、版の区切りが無ければ
+-- そのまま返す。履歴全体は各プラグインのREADME側。
+local function notes_for_version(notes, version)
+    if type(notes) ~= "string" then return nil end
+    local text = notes:gsub("^%s+", ""):gsub("%s+$", "")
+    if text == "" then return nil end
+    local starts = {}
+    local pos = 1
+    while pos <= #text do
+        local s, e, ver = text:find("v(%d+%.%d+%.%d+)%s*:", pos)
+        if not s then break end
+        if s == 1 or text:sub(s - 1, s - 1) == "\n" then
+            starts[#starts + 1] = { at = s, version = ver }
+            pos = e + 1
+        else
+            pos = s + 1
+        end
+    end
+    if #starts == 0 then return text end
+    local want = type(version) == "string"
+        and version:gsub("^%s*[vV]", ""):gsub("%s+$", "") or nil
+    local chosen = starts[1]
+    for _, item in ipairs(starts) do
+        if item.version == want then
+            chosen = item
+            break
+        end
+    end
+    local finish = #text
+    for _, item in ipairs(starts) do
+        if item.at > chosen.at then
+            finish = item.at - 1
+            break
+        end
+    end
+    local block = text:sub(chosen.at, finish)
+        :gsub("^%s+", ""):gsub("%s+$", "")
+    return block ~= "" and block or nil
+end
+
 -- マニフェスト (デコード済みテーブル) を検証し、対象プラグインの
 -- 一覧を返す。マニフェストに載っているものがすべて対象で、
 -- 形式不正の項目だけ読み飛ばす。名前はフォルダ名として使うため、
@@ -469,7 +518,10 @@ local function validate_manifest(data)
                 version = item.version,
                 zip_url = item.zip_url,
                 sha256 = sha256,
-                notes = type(item.notes) == "string" and item.notes or nil,
+                notes = notes_for_version(item.notes, item.version),
+                readme_url = type(item.readme_url) == "string"
+                    and item.readme_url ~= "" and item.readme_url
+                    or nil,
             }
         end
     end
@@ -2816,6 +2868,11 @@ function PluginUpdater:confirmInstall(entries, source)
         if entry.notes and entry.notes ~= "" then
             lines[#lines + 1] = "　" .. entry.notes
         end
+        if entry.readme_url then
+            lines[#lines + 1] = "　詳しい変更履歴（README）: "
+                .. (resolve_url(source and source.manifest_url,
+                    entry.readme_url) or entry.readme_url)
+        end
     end
     table.insert(lines, 1, all_new
         and "次のプラグインを新しく入れますか？"
@@ -3012,6 +3069,7 @@ PluginUpdater._test = {
     parse_version = parse_version,
     compare_versions = compare_versions,
     decide_update = decide_update,
+    notes_for_version = notes_for_version,
     validate_manifest = validate_manifest,
     resolve_url = resolve_url,
     sha256_hex = sha256_hex,

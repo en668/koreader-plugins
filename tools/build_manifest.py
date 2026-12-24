@@ -5,6 +5,9 @@
 
 - plugins/<名前>/<名前>.koplugin/ の中身から <名前>.koplugin.zip を作り直す
 - _meta.lua の version を読み取り、manifest.json の version と sha256 を合わせる
+- notes はそのバージョンの変更点だけを manifest に載せる
+  (notes.txt に複数版分あっても該当版だけ。履歴全体は各README)
+- README があれば readme_url (manifest からの相対パス) も載せる
 - バージョンが前回と同じなのにzipの中身（main.lua/_meta.lua）が
   変わっている場合は、バージョン上げ忘れとして警告して終了する
 """
@@ -75,13 +78,36 @@ def build_zip(name, src_dir, zip_path):
             z.writestr(info, (src_dir / fname).read_bytes())
 
 
-def read_notes(name, old_entry):
+def notes_for_version(text, version):
+    """変更点メモから、そのバージョンの分だけを取り出す。
+
+    notes.txt は行頭の "vX.Y.Z:" で版ごとに区切る。該当版が
+    無ければ先頭 (最新) の分だけ、区切りが無ければそのまま。
+    バージョンごとの履歴全体は各プラグインのREADMEに載せる。
+    """
+    text = (text or "").strip()
+    if not text:
+        return ""
+    starts = [(m.start(), m.group(1))
+              for m in re.finditer(r"(?m)^v(\d+\.\d+\.\d+)\s*:", text)]
+    if not starts:
+        return text
+    chosen = next((s for s in starts if s[1] == version), starts[0])
+    later = [s[0] for s in starts if s[0] > chosen[0]]
+    end = min(later) if later else len(text)
+    return text[chosen[0]:end].strip()
+
+
+def read_notes(name, old_entry, version):
     # 更新メモは plugins/<名前>/notes.txt (テキスト) に書く。
-    # 無ければ旧manifestのnotesを引き継ぐ。
+    # manifest にはそのバージョンの変更点だけを載せる。
+    # 無ければ旧manifestのnotesを引き継ぐ (その場合も絞る)。
     notes_path = ROOT / "plugins" / name / "notes.txt"
     if notes_path.exists():
-        return notes_path.read_text(encoding="utf-8").strip()
-    return (old_entry or {}).get("notes", "")
+        text = notes_path.read_text(encoding="utf-8")
+    else:
+        text = (old_entry or {}).get("notes", "")
+    return notes_for_version(text, version)
 
 
 def zip_source_hashes(zip_path):
@@ -126,14 +152,19 @@ def main():
 
         build_zip(name, src_dir, zip_path)
         sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-        entries.append({
+        entry = {
             "name": name,
             "fullname": fullname,
             "version": version,
             "zip_url": f"{name}.koplugin.zip",
             "sha256": sha,
-            "notes": read_notes(name, old_entry),
-        })
+            "notes": read_notes(name, old_entry, version),
+        }
+        # バージョンごとの変更履歴はREADME側。ダウンロードできる
+        # よう、manifest (リポジトリのルート) からの相対パスを載せる。
+        if (ROOT / "plugins" / name / "README.md").exists():
+            entry["readme_url"] = f"plugins/{name}/README.md"
+        entries.append(entry)
         print(f"{name} v{version} sha256={sha[:12]}...")
 
     manifest = {
