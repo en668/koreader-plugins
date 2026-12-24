@@ -370,6 +370,10 @@ pcall(ensure_default_orders)
 pcall(hook_menu_sorter)
 pcall(hook_start_with_menu)
 
+-- safe_call の実体は後方で定義する。init 内の長押しコールバックが
+-- 参照するため、ここで前方宣言しておく (無いと未定義グローバルになる)。
+local safe_call
+
 function BookSearch:init()
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
@@ -712,7 +716,7 @@ end
 
 -- エラーを握り潰さず、どの段階で何が起きたかを表示する。
 -- (以前は「表示中にエラー」だけ出て原因が分からなかった)
-local function safe_call(fn, stage)
+safe_call = function(fn, stage)
     local ok, err = pcall(fn)
     if not ok then
         logger.warn("BookSearch: error at", stage, err)

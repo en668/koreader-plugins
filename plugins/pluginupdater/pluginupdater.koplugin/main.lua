@@ -1375,6 +1375,17 @@ local function validate_staged(staging_dir, entry)
     return true
 end
 
+-- 新しいバックアップフォルダのパス。同じ秒の既存分と衝突したら
+-- 末尾に数字を付けて分ける。
+local function new_backup_path(backup_dir, name)
+    local path = backup_dir .. "/" .. name
+        .. ".koplugin.bak-" .. os.date("%Y%m%d%H%M%S")
+    if is_dir(path) then
+        path = path .. "-" .. tostring(os.time() % 1000)
+    end
+    return path
+end
+
 -- 1件のプラグインを段階実行で更新する。
 -- 段階: ダウンロード(非同期) → 照合 → 展開・検証 → 入れ替え。
 -- 各段階の合間にUIへ制御を戻し、進捗に段階を表示する。
@@ -1511,17 +1522,6 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
         if dl then dl.abort() end
     end
     return handle
-end
-
--- 新しいバックアップフォルダのパス。同じ秒の既存分と衝突したら
--- 末尾に数字を付けて分ける。
-local function new_backup_path(backup_dir, name)
-    local path = backup_dir .. "/" .. name
-        .. ".koplugin.bak-" .. os.date("%Y%m%d%H%M%S")
-    if is_dir(path) then
-        path = path .. "-" .. tostring(os.time() % 1000)
-    end
-    return path
 end
 
 -- バックアップから戻す。現在のフォルダは新しいバックアップとして残す。
