@@ -4389,10 +4389,33 @@ local function get_upvalue(func, wanted)
     end
 end
 
+-- 読了状態の表示らしいか。実機の詳細リストでは読了した本が
+-- 「完了 - 1623ページ」の形で出る (状態名「完了」＋総ページ数)。
+-- 「読了」「Finished」だけを想定すると当たらず差し替わらない。
+-- 題名の先頭が「完了」なだけの本を誤って差し替えないよう、
+-- 状態名の直後は区切り・数字・末尾のいずれかに限る。
+local function is_finished_text(text)
+    if type(text) ~= "string" then return false end
+    local t = text:gsub("％", "%%"):gsub("　", " ")
+        :gsub("\u{00a0}", " "):gsub("\u{202f}", " ")
+    t = t:gsub("^%s+", ""):gsub("%s+$", "")
+    for _, status in ipairs({ "完了", "読了", "Finished" }) do
+        if t == status then return true end
+        local rest = t:match("^" .. status .. "%s*(.*)$")
+        if rest and (rest:match("^%-")
+                or rest:match("^–") or rest:match("^—")
+                or rest:match("^・") or rest:match("^[:：]")
+                or rest:match("^%d")) then
+            return true
+        end
+    end
+    return false
+end
+
 -- 詳細リストの進捗文字列らしいか (題名等を誤って差し替えない)
 -- 本体の組み立ては "%1 % of 1 page" 等で、日本語訳では
 -- 「1ページの 71 %」「71 %」のように空白が入る形になるため、
--- 空白の有無・全角%・読了/保留中・残りページ数付きも許容する。
+-- 空白の有無・全角%・完了/読了/保留中・残りページ数付きも許容する。
 local function is_progress_text(text)
     if type(text) ~= "string" then return false end
     local t = text:gsub("％", "%%"):gsub("　", " ")
@@ -4405,8 +4428,8 @@ local function is_progress_text(text)
     if t:match("^%d+%s*ページ%s*$") then return true end
     if t:match("^%d+%s*%%%s*of%s+%d+%s+pages?") then return true end
     if t:match("^Page%s+%d+%s+of%s+%d+") then return true end
-    if t:match("^読了") or t:match("^保留中") then return true end
-    if t:match("^Finished") or t:match("^On hold") then return true end
+    if is_finished_text(t) then return true end
+    if t:match("^保留中") or t:match("^On hold") then return true end
     return false
 end
 
@@ -4551,11 +4574,10 @@ function FixEpubDates:installProgressDisplayPatch()
                 local _, suffix = text:match(
                     "^(%s*%d+%s*%%)(.*)$")
                 if not suffix then
-                    -- 読了した本は進捗%ではなく「読了」等に
-                    -- なるため、それも差し替え対象にする
+                    -- 読了した本は進捗%ではなく「完了 - 1623ページ」
+                    -- 「読了」等になるため、それも差し替え対象にする
                     -- (ページ数等の並び順の表示は触らない)。
-                    if text:match("^読了")
-                            or text:match("^Finished") then
+                    if is_finished_text(text) then
                         suffix = ""
                     else
                         return text
