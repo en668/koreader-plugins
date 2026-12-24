@@ -4019,6 +4019,31 @@ end
 local end_dialog_plugin = nil
 local end_dialog_patch_installed = false
 
+-- 書籍を開いた直後の誤表示防止。次の作品へ移動した後に
+-- ファイルブラウザ経由で別の書籍を開くと、開いた直後に
+-- 「文書の最後に到達しました」が出てしまうことがある
+-- (位置復元や遅れて届く EndOfBook イベントが原因とみられる)。
+-- 開いてから3秒以内の EndOfBook は出さない。最後のページで
+-- ページ送りすれば、その後は通常通り出る。
+local reader_ready_path = nil
+local reader_ready_at = nil
+
+local function end_of_book_too_soon(current_path)
+    return type(current_path) == "string"
+        and reader_ready_path == current_path
+        and reader_ready_at ~= nil
+        and now_seconds() - reader_ready_at < 3
+end
+
+function BookSearch:onReaderReady()
+    local path = self.ui and self.ui.document
+        and self.ui.document.file
+    if type(path) == "string" then
+        reader_ready_path = path
+        reader_ready_at = now_seconds()
+    end
+end
+
 local function get_upvalue(func, wanted)
     if type(func) ~= "function" or not debug
             or not debug.getupvalue then
@@ -4066,6 +4091,14 @@ function BookSearch:installEndOfBookDialogPatch()
         return false
     end
     ReaderStatus.onEndOfBook = function(status_self, ...)
+        local opened_path = status_self.ui
+            and status_self.ui.document
+            and status_self.ui.document.file
+        if end_of_book_too_soon(opened_path) then
+            logger.warn("BookSearch: suppressed end-of-book"
+                .. " dialog right after opening", opened_path)
+            return true
+        end
         local plugin = end_dialog_plugin
         local context = nil
         if plugin then
@@ -4154,6 +4187,13 @@ end
 -- 割り込みが入っていない環境では、自動で開く設定だけここで
 -- 処理し、確認設定では本体のダイアログに任せる。
 function BookSearch:onEndOfBook()
+    local opened_path = self.ui and self.ui.document
+        and self.ui.document.file
+    if end_of_book_too_soon(opened_path) then
+        logger.warn("BookSearch: suppressed end-of-book"
+            .. " right after opening", opened_path)
+        return true
+    end
     if end_dialog_patch_installed then return nil end
     local handled = false
     local ok, err = pcall(function()
