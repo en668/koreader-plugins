@@ -8,6 +8,9 @@ KOReaderの設定・ユーザープラグイン・フォント・読書履歴/�
 読書統計と、検索プラグインの著者一覧・著書一覧設定を双方向同期する
 Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
 文字の大きさ・余白などの表示設定と書籍ファイル自体は同期しない。
+最後に読んだ日の共有記録 (settings/fixepubdates_lastread.lua) は
+「読書履歴・統計」カテゴリでバックアップするが、端末ごとの記録の
+ためWi-Fi同期には含めない。
 
 バックアップ:
   - 対象はカテゴリごとに選べる。電子書籍ファイル自体は既定では
@@ -21,6 +24,8 @@ Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
     まだバックアップ (手動含む) が無ければ自動で取る。失敗時は
     画面に出さず記録だけ残し、その日は再試行しない。
   - 対象収集とzip作成は段階的に進め、合間にUIへ制御を戻す。
+    自動バックアップ時は手動時よりスライスを短く・間隔を広くして
+    起動直後の占有率を下げる (手動時の速さは変えない)。
     進捗表示をタップすると中止でき、中止・失敗時は作成中の
     一時ファイルを消す。途中で落ちて残った一時ファイルは、
     次回起動時や次回バックアップ時に掃除する。
@@ -262,23 +267,33 @@ local function now_seconds()
     return os.clock()
 end
 
-local SLICE_SECONDS = 0.04
+-- 段階実行のペース。手動は従来どおり 40ms 実行 / 20ms 休止
+-- (占有率 約67%)。自動バックアップだけ 20ms 実行 / 50ms 休止
+-- (占有率 約29%) にして、起動直後の読書操作へ譲る。
+-- 1ファイルごとの強制休止はやめ、スライス内ではまとめて処理する
+-- ため、ファイル数が多くても休止回数で所要時間が膨らまない。
+local PACING_MANUAL = { slice = 0.04, gap = 0.02, progress = 0.5 }
+local PACING_AUTO = { slice = 0.02, gap = 0.05, progress = 1.0 }
+local pacing = PACING_MANUAL
 local slice_deadline = nil
 local slice_counter = 0
 
 -- スライスの上限を超えたらUIへ制御を戻す。
+-- force は回数間引きだけを省き、スライス上限は守る。
+-- immediate のときだけ上限前でも必ず戻す (置き換え直前の中止確認)。
 -- 戻り値: 中止が要求されていたら true。
-local function maybe_yield(force)
-    if not coroutine.running() then return false end
+local function maybe_yield(force, immediate)
+    local co, is_main = coroutine.running()
+    if not co or is_main then return false end
     slice_counter = slice_counter + 1
     if not force and slice_counter < 50 then return false end
     slice_counter = 0
     local now = now_seconds()
-    if not force and slice_deadline and now < slice_deadline then
+    if not immediate and slice_deadline and now < slice_deadline then
         return false
     end
     local cancelled = coroutine.yield()
-    slice_deadline = now_seconds() + SLICE_SECONDS
+    slice_deadline = now_seconds() + pacing.slice
     return cancelled == true
 end
 
@@ -655,11 +670,13 @@ function LocalBackup:collectCategory(cat_id, progress)
         -- settings配下 (統計DBは「読書履歴・統計」側で扱う)
         prefix_walk("settings", {
             skip_file = function(name)
-                -- booksearch_order.lua は「検索プラグイン設定」
-                -- カテゴリで扱い、booksearch_index.lua (索引) は
-                -- 再作成できるため含めない
+                -- booksearch_order.lua は「検索プラグイン設定」、
+                -- fixepubdates_lastread.lua (最後に読んだ日の共有記録)
+                -- は「読書履歴・統計」カテゴリで扱い二重保存しない。
+                -- booksearch_index.lua (索引) は再作成できるため含めない
                 return name:match("^statistics%.sqlite3") ~= nil
                     or name == "booksearch_order.lua"
+                    or name == "fixepubdates_lastread.lua"
                     or name == "booksearch_index.lua"
                     or name:match("%.tmp$") ~= nil
                     or name:match("%.part$") ~= nil
@@ -680,11 +697,16 @@ function LocalBackup:collectCategory(cat_id, progress)
     elseif cat_id == "fonts" then
         prefix_walk("fonts")
     elseif cat_id == "history" then
+        -- 最後に読んだ日の共有記録もここで保存する。書き手は
+        -- EPUBの異常な日時を修正プラグインで、無ければ何もしない
+        -- (add_file が不在を飛ばす)。復元先は通常経路で
+        -- settings/fixepubdates_lastread.lua へ戻る。
         for _, rel in ipairs({
             "history.lua", "settings/history.lua",
             "settings/statistics.sqlite3",
             "settings/statistics.sqlite3-wal",
             "settings/statistics.sqlite3-shm",
+            "settings/fixepubdates_lastread.lua",
         }) do
             add_file(files, data_dir .. "/" .. rel, rel)
         end
@@ -1296,7 +1318,7 @@ function LocalBackup:showProgress(label, force)
     local now = now_seconds()
     if not force and self._progress_dialog
             and self._progress_shown_at
-            and now - self._progress_shown_at < 0.5 then
+            and now - self._progress_shown_at < pacing.progress then
         return
     end
     self._progress_shown_at = now
@@ -1324,14 +1346,16 @@ end
 -- maybe_yield() の区切りでUIへ制御を戻す。画面タップで中止を
 -- 要求でき、work 側は区切りで中止を受け取って後片付けする。
 -- done(result, err, cancelled)。err == "cancelled" の場合は
--- cancelled が true になる。
-function LocalBackup:runWithProgress(title, work, done)
+-- cancelled が true になる。opts.auto のときだけ自動用ペース
+-- (短いスライス・広い間隔・進捗再描画も控えめ) で進める。
+function LocalBackup:runWithProgress(title, work, done, opts)
     if self._running or backup_job_state.running then
         showInfo("すでに実行中です。", 3)
         return
     end
     self._running = true
     backup_job_state.running = true
+    pacing = (opts and opts.auto) and PACING_AUTO or PACING_MANUAL
     local cancelled = false
     local finished = false
     local function request_cancel()
@@ -1354,6 +1378,7 @@ function LocalBackup:runWithProgress(title, work, done)
         self._running = false
         backup_job_state.running = false
         slice_deadline = nil
+        pacing = PACING_MANUAL
         -- 中止・エラー・再予約失敗で残った一時ファイルを掃除する
         pcall(function() self:cleanupStaleTmp() end)
         local was_cancelled = cancelled or err == "cancelled"
@@ -1365,7 +1390,7 @@ function LocalBackup:runWithProgress(title, work, done)
     end
     local function step()
         if finished then return end
-        slice_deadline = now_seconds() + SLICE_SECONDS
+        slice_deadline = now_seconds() + pacing.slice
         local ok, result, err = coroutine.resume(co, cancelled)
         if not ok then
             finish(nil, tostring(result))
@@ -1381,7 +1406,7 @@ function LocalBackup:runWithProgress(title, work, done)
         local scheduled = false
         if UIManager.scheduleIn then
             scheduled = pcall(UIManager.scheduleIn, UIManager,
-                0.02, step)
+                pacing.gap, step)
         end
         if not scheduled and UIManager.nextTick then
             scheduled = pcall(UIManager.nextTick, UIManager, step)
@@ -1450,7 +1475,7 @@ function LocalBackup:createBackup(selected, kind, progress)
         return nil, err
     end
     progress("保存しています…")
-    if maybe_yield(true) then
+    if maybe_yield(true, true) then
         os.remove(tmp_path)
         return nil, "cancelled"
     end
@@ -4883,7 +4908,7 @@ function LocalBackup:runAutoBackup()
                     result.deleted)
             end
             showInfo(text, 4)
-        end)
+        end, { auto = true })
 end
 
 ----------------------------------------------------------------------
@@ -5115,6 +5140,9 @@ LocalBackup._test = {
             or name:match("^snapshot%-.*%.zip%.tmp$") ~= nil
     end,
     default_auto_daily = DEFAULT_AUTO_DAILY,
+    pacing_manual = PACING_MANUAL,
+    pacing_auto = PACING_AUTO,
+    lastread_rel = "settings/fixepubdates_lastread.lua",
     safe_relpath = safe_relpath,
     format_size = format_size,
     categories = CATEGORIES,

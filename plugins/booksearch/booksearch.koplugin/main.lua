@@ -21,6 +21,13 @@ KOReader標準のファイル検索はファイル名検索が中心で、メタ
 検索の正規化: 大文字小文字、全角英数→半角、カタカナ→ひらがな、
 空白除去。これで「カタカナで打ってもひらがな題名に当たる」等ができる。
 
+著書一覧の並び順には「読書履歴順」もある。最後に読んだ日は
+EPUBの異常な日時を修正プラグインが記録する共有記録
+(settings/fixepubdates_lastread.lua、読み取り専用) と読書履歴の
+新しい方を使い、どちらも無い本は後ろへ名前順で並ぶ。共有記録が
+無い・壊れている・相手プラグイン未導入でもエラーにはならず、
+読書履歴だけで (それも無ければ名前順で) 並ぶ。
+
 他のプラグインへの依存はない (CoverBrowserがあればキャッシュを
 借りるだけ)。
 
@@ -542,10 +549,23 @@ local function is_dir(path)
     return path and lfs.attributes(path, "mode") == "directory"
 end
 
+-- realpath は一覧表示・並び順判定のたびに同じパスへ繰り返し
+-- 呼ばれるため覚える。上限を超えたら丸ごと捨てる (単純で十分)。
+local canonical_cache = {}
+local canonical_cache_count = 0
 local function canonical(path)
-    if not path then return nil end
+    if type(path) ~= "string" then return path end
+    local cached = canonical_cache[path]
+    if cached then return cached end
     local real = ffiutil.realpath and ffiutil.realpath(path)
-    return real or path
+    local result = real or path
+    if canonical_cache_count >= 4000 then
+        canonical_cache = {}
+        canonical_cache_count = 0
+    end
+    canonical_cache[path] = result
+    canonical_cache_count = canonical_cache_count + 1
+    return result
 end
 
 -- フォルダパスの末尾スラッシュを落とす (ルートは "/" のまま)。
@@ -1984,16 +2004,18 @@ end
 --
 -- 作品名にナンバリングが無い著者では名前順が作品順にならないため、
 -- 著者ごとに手動の順序 (自由順) を保存できるようにする。
--- 表示順は「名前順 / 自由 / 更新順 (新しい順)」を切り替えボタンで
--- 選べ、切り替えても手動順は消えない。切り替え状態も著者ごとに
--- 記憶する。検索結果一覧は「名前順 / 更新順」の切り替えのみ。
+-- 表示順は「名前順 / 自由 / 更新順 (新しい順) / 読書履歴順」を
+-- 切り替えボタンで選べ、切り替えても手動順は消えない。切り替え
+-- 状態も著者ごとに記憶する。読書履歴順は最後に読んだ日の新しい順
+-- (共有記録と読書履歴の新しい方、不明な本は後ろへ名前順)。
+-- 検索結果一覧は「名前順 / 更新順」の切り替えのみ。
 -- 著者一覧は「名前順 / 履歴順 / 冊数順」を切り替えボタンで選べ、
 -- 切り替え状態を記憶する。履歴順は、最後に著書一覧を開いた著者が
 -- 先頭に来る順序で、開いたことのない著者は後ろに名前順で並ぶ。
 -- 保存先: settings/booksearch_order.lua
 --   orders = { [著者キー] = { name=著者名,
 --       entries={ {path=, title=, authors=}, ... } } }
---   sort_modes = { [著者キー] = "name"|"manual"|"updated",
+--   sort_modes = { [著者キー] = "name"|"manual"|"updated"|"lastread",
 --       ["\0search"] = "name"|"updated" }
 --   author_history = { [著者キー] = { name=著者名,
 --       last_opened=著書一覧を最後に開いた日時, seq=通し番号 } }
@@ -2004,11 +2026,12 @@ end
 -- 名前順で追加し、消えた本は順序から外れる。
 ----------------------------------------------------------------------
 
-BookSearch.SORT_MODES = { "name", "manual", "updated" }
+BookSearch.SORT_MODES = { "name", "manual", "updated", "lastread" }
 BookSearch.SORT_LABELS = {
     name = "名前順",
     manual = "自由",
     updated = "更新順（新しい順）",
+    lastread = "読書履歴順",
 }
 -- 検索結果一覧の切り替え状態を入れるキー (著者キーと衝突しない形)
 BookSearch.SEARCH_SORT_KEY = "\0search"
@@ -2020,15 +2043,22 @@ local function is_mode(modes, mode)
     return false
 end
 
--- modes の中で mode の次を返す (最後の次は先頭)。skip は飛ばす。
+-- modes の中で mode の次を返す (最後の次は先頭)。
+-- skip は飛ばす値、または飛ばす値の集合テーブル。
 local function next_mode(modes, mode, skip)
+    local function skipped(candidate)
+        if type(skip) == "table" then return skip[candidate] end
+        return candidate == skip
+    end
     for i, candidate in ipairs(modes) do
         if mode == candidate then
-            local next_candidate = modes[i % #modes + 1]
-            if next_candidate == skip then
-                next_candidate = modes[(i + 1) % #modes + 1]
+            for step = 1, #modes do
+                local next_candidate = modes[(i + step - 1) % #modes + 1]
+                if not skipped(next_candidate) then
+                    return next_candidate
+                end
             end
-            return next_candidate
+            return modes[1]
         end
     end
     return modes[1]
@@ -2038,10 +2068,12 @@ function BookSearch.isSortMode(mode)
     return is_mode(BookSearch.SORT_MODES, mode)
 end
 
--- 次の並び順を返す。allow_manual=false (検索結果) では自由を飛ばす。
+-- 次の並び順を返す。allow_manual=false (検索結果) では
+-- 自由と読書履歴順を飛ばし、名前順 / 更新順だけを循環する。
 function BookSearch.nextSortMode(mode, allow_manual)
     return next_mode(BookSearch.SORT_MODES, mode,
-        not allow_manual and "manual" or nil)
+        not allow_manual
+            and { manual = true, lastread = true } or nil)
 end
 
 -- 著者一覧の並び順 (v1.11.0)。履歴順は最後に著書一覧を開いた
@@ -2130,7 +2162,7 @@ end
 -- 読了後に自由順の次の作品を開く設定 (v1.13.0)。
 -- 著書一覧を「自由」(手動順) で表示して本を開いた場合だけ、
 -- その並びを覚えておき、読了 (EndOfBook) 時に次の作品を
--- 確認して開く / 自動で開く。名前順・更新順・検索結果から
+-- 確認して開く / 自動で開く。名前順・更新順・読書履歴順・検索結果から
 -- 開いた場合は対象外。既定はオフ。
 BookSearch.OPEN_NEXT_MODES = { "off", "confirm", "auto" }
 
@@ -2211,6 +2243,197 @@ function BookSearch.sortBooksByUpdated(books, mtime_of)
         if a._mtime ~= b._mtime then return a._mtime > b._mtime end
         return by_name_then_path(a, b)
     end)
+end
+
+-- 最後に読んだ日の新しい順に並べた本の配列を返す (読書履歴順)。
+-- time_of(book) が epoch秒を返した本を新しい順に並べ、返さない
+-- (不明な) 本は後ろへ名前順で並ぶ。同じ日時の本同士も名前順。
+function BookSearch.sortBooksByLastRead(books, time_of)
+    return sort_books(books, function(book)
+        local time
+        if type(time_of) == "function" then
+            local ok, value = pcall(time_of, book)
+            if ok and type(value) == "number" and value > 0 then
+                time = value
+            end
+        end
+        return { _last_read = time }
+    end, function(a, b)
+        if (a._last_read ~= nil) ~= (b._last_read ~= nil) then
+            return a._last_read ~= nil
+        end
+        if a._last_read and b._last_read
+                and a._last_read ~= b._last_read then
+            return a._last_read > b._last_read
+        end
+        return by_name_then_path(a, b)
+    end)
+end
+
+----------------------------------------------------------------------
+-- 最後に読んだ日の共有記録の読み取り (読書履歴順用)
+--
+-- 正本は EPUBの異常な日時を修正プラグインが書く
+-- settings/fixepubdates_lastread.lua (LuaSettings風ファイル、
+-- records = { [正規化パス] = { last_read = epoch秒,
+-- name = ファイル名, size = バイト数 } })。こちらは読み取り
+-- 専用で、決して書き換えない。ファイルが無い・壊れている・
+-- 相手プラグイン未導入でもエラーにせず、空の記録として扱って
+-- 読書履歴 (それも無ければ名前順) へフォールバックする。
+-- 読み取りはファイルの更新日時 (mtime) が変わった時だけ
+-- 再読込するキャッシュにし、一覧表示のたびに読み直さない
+-- (壊れたファイルも、mtime が変わるまでは読み直さない)。
+----------------------------------------------------------------------
+
+local LASTREAD_MIN_TIME = 946684800 -- 2000-01-01T00:00:00Z
+local LASTREAD_FUTURE_GRACE = 86400 -- 未来判定の猶予 (書き手と同じ)
+local lastread_cache = nil -- { path, mtime, records, by_name_size }
+
+local function valid_last_read_time(value, now)
+    return type(value) == "number" and value == value
+        and value >= LASTREAD_MIN_TIME
+        and value <= (now or os.time()) + LASTREAD_FUTURE_GRACE
+end
+
+-- 共有記録を読む。戻り値: records, by_name_size (どちらも空でもよい)
+local function load_shared_lastread()
+    local ok, records, by_name_size = pcall(function()
+        local path = settings_path("fixepubdates_lastread.lua")
+        local mtime = lfs.attributes(path, "modification")
+        if lastread_cache and lastread_cache.path == path
+                and lastread_cache.mtime == mtime then
+            return lastread_cache.records,
+                lastread_cache.by_name_size
+        end
+        local loaded, index = {}, {}
+        if type(mtime) == "number" then
+            local ok_open, settings = pcall(
+                LuaSettings.open, LuaSettings, path)
+            local raw
+            if ok_open and settings then
+                local ok_read, value = pcall(function()
+                    return settings:readSetting("records")
+                end)
+                if ok_read and type(value) == "table" then
+                    raw = value
+                end
+            end
+            if raw then
+                local now = os.time()
+                for key, rec in pairs(raw) do
+                    if type(key) == "string" and key ~= ""
+                            and type(rec) == "table"
+                            and valid_last_read_time(
+                                rec.last_read, now) then
+                        local record = {
+                            last_read = rec.last_read,
+                            name = type(rec.name) == "string"
+                                and rec.name or nil,
+                            size = type(rec.size) == "number"
+                                and rec.size or nil,
+                        }
+                        loaded[key] = record
+                        if record.name and record.size then
+                            local name_key = record.name .. "\0"
+                                .. record.size
+                            local list = index[name_key]
+                            if not list then
+                                list = {}
+                                index[name_key] = list
+                            end
+                            list[#list + 1] = {
+                                key = key, time = record.last_read,
+                            }
+                        end
+                    end
+                end
+            else
+                -- 壊れている場合は空として扱い、mtime が変わる
+                -- までは読み直さない (表示のたびに失敗を繰り返さない)
+                logger.warn("BookSearch: shared lastread records"
+                    .. " unreadable, falling back to history")
+            end
+        end
+        lastread_cache = {
+            path = path, mtime = mtime,
+            records = loaded, by_name_size = index,
+        }
+        return loaded, index
+    end)
+    if ok and type(records) == "table" then
+        return records, by_name_size or {}
+    end
+    logger.warn("BookSearch: shared lastread load failed", records)
+    return {}, {}
+end
+
+-- 1冊分の「最後に読んだ日時」を引く関数を作る。共有記録と
+-- 読書履歴を1回だけ用意し、本ごとの判定は表引きだけにする。
+-- 判定はファイルブラウザの「読書履歴順」と揃える:
+-- 共有記録と読書履歴の新しい方、どちらも無ければ移動・改名の
+-- 引き継ぎ (ファイル名+サイズが一意で旧パスが無い場合のみ)、
+-- それも無ければ nil (後ろへ名前順)。
+function BookSearch.makeLastReadLookup()
+    local records, by_name_size = load_shared_lastread()
+    local history = {}
+    local ok_hist, ReadHistory = pcall(require, "readhistory")
+    if ok_hist and type(ReadHistory) == "table"
+            and type(ReadHistory.hist) == "table" then
+        local now = os.time()
+        for _, entry in ipairs(ReadHistory.hist) do
+            if type(entry) == "table"
+                    and type(entry.file) == "string"
+                    and valid_last_read_time(entry.time, now) then
+                if not history[entry.file]
+                        or entry.time > history[entry.file] then
+                    history[entry.file] = entry.time
+                end
+                local key = canonical(entry.file)
+                if key and key ~= entry.file
+                        and (not history[key]
+                            or entry.time > history[key]) then
+                    history[key] = entry.time
+                end
+            end
+        end
+    end
+    return function(book)
+        if type(book) ~= "table" or type(book.path) ~= "string" then
+            return nil
+        end
+        local ok, time = pcall(function()
+            local key = canonical(book.path) or book.path
+            local best
+            local record = records[key] or records[book.path]
+            if record then best = record.last_read end
+            local hist_time = history[key] or history[book.path]
+            if hist_time and (not best or hist_time > best) then
+                best = hist_time
+            end
+            if not best and type(book.size) == "number" then
+                local list = by_name_size[
+                    filename_of(book.path) .. "\0" .. book.size]
+                if list then
+                    local found, ambiguous = nil, false
+                    for _, candidate in ipairs(list) do
+                        if candidate.key ~= key
+                                and candidate.key ~= book.path
+                                and not is_file(candidate.key) then
+                            if found then
+                                ambiguous = true
+                                break
+                            end
+                            found = candidate.time
+                        end
+                    end
+                    if found and not ambiguous then best = found end
+                end
+            end
+            return best
+        end)
+        if ok then return time end
+        return nil
+    end
 end
 
 -- 保存済み順序 (entries) を現在の本一覧へ適用する。
@@ -2478,9 +2701,10 @@ function BookSearch:showStartupAuthorsIfSelected()
     startup_authors_done = true
     if not self:startWithAuthorsSelected() then return end
     -- 索引の読み込み・著者集計は起動直後の init の中で同期実行
-    -- せず、次の描画タイミングへ回す。予約に失敗したら表示
-    -- しない (同期実行へは戻さない)。
-    defer(function()
+    -- せず、ファイルブラウザの初回描画と他の起動時処理が一段落
+    -- するまで少し遅らせる (表示自体は従来通り)。予約に失敗
+    -- したら表示しない (同期実行へは戻さない)。
+    defer_after(0.5, function()
         safe_call(function()
             if not essential_ok() then return end
             local ok, index = pcall(function()
@@ -2536,7 +2760,7 @@ function BookSearch:rememberOpenNextChain(book, author_name, ordered_books)
     end
 end
 
--- 自由順以外 (名前順・更新順・検索結果) から開いた場合は対象外にする
+-- 自由順以外 (名前順・更新順・読書履歴順・検索結果) から開いた場合は対象外にする
 function BookSearch:clearOpenNextChain()
     local ok, err = pcall(function()
         self:reloadOrders()
@@ -2996,7 +3220,9 @@ end
 
 -- 本一覧を出す。多い場合は LIST_CHUNK 冊ごとに切り替える。
 -- opts.author_name がある場合 (著書一覧) は、並び順を
--- 「名前順 / 自由 (手動順) / 更新順 (新しい順)」で切り替えられる。
+-- 「名前順 / 自由 (手動順) / 更新順 (新しい順) / 読書履歴順」で
+-- 切り替えられる。読書履歴順は最後に読んだ日の新しい順で、
+-- 共有記録が無ければ読書履歴、それも無い本は後ろへ名前順。
 --   - 先頭の「並び順: ○○ ▸」をタップすると次の並び順に切り替わり、
 --     状態は著者ごとに記憶される。切り替えても手動順は消えない
 --   - 「⇅ 並び替える」で並び替えモード (自由順の編集) に入り、
@@ -3015,7 +3241,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
     local reorder = opts.reorder and author_name ~= nil or false
     -- 自由順 (手動順) は必要なときだけ構築する。自由順表示・
     -- 並び替え・長押し移動のときだけ applySavedOrder を走らせ、
-    -- 名前順・更新順の表示では作らない。
+    -- 名前順・更新順・読書履歴順の表示では作らない。
     local saved_entries = author_name
         and self:savedOrderEntries(author_name) or nil
     local manual_ordered, manual_built = nil, false
@@ -3085,6 +3311,9 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
             if ok and type(value) == "number" then return value end
             return nil
         end)
+    elseif sort_mode == "lastread" then
+        ordered = BookSearch.sortBooksByLastRead(books,
+            BookSearch.makeLastReadLookup())
     else
         ordered = BookSearch.sortBooksByName(books)
     end
@@ -3120,7 +3349,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
             { author_name = author_name, reorder = reorder })
     end
     -- book の自由順での位置で移動ダイアログを開く。
-    -- 名前順・更新順で表示中でも、編集対象は自由順。
+    -- 名前順・更新順・読書履歴順で表示中でも、編集対象は自由順。
     local function open_move_dialog(book)
         for i, candidate in ipairs(get_manual_order()) do
             if candidate == book then
@@ -3213,7 +3442,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
             offset, last, total)
     end
     -- 通常表示でも長押しで移動ダイアログを出せるようにする
-    -- (名前順・更新順で表示中でも自由順を編集できる)
+    -- (名前順・更新順・読書履歴順で表示中でも自由順を編集できる)
     local on_hold = nil
     if author_name and total > 1 and not reorder then
         on_hold = function(item)

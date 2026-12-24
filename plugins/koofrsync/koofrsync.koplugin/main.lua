@@ -49,11 +49,18 @@ Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
   - 更新記録 (サイズ・更新日時・ETag) は変わった時だけ保存し、
     ダウンロード中は15秒に1回まで・終了時にまとめる。走査が
     全フォルダ成功した時だけ古い記録を掃除する。
-  - 本の置き換えでは、最後に読んだ日 (atime) を置き換え前の値
-    (読書履歴にあればその日時) に保ち、mtimeだけをクラウド側
+  - 本の置き換えでは、最後に読んだ日 (atime) を、EPUB修正が
+    記録する共有記録 (settings/fixepubdates_lastread.lua) の
+    last_read を最優先に、次に読書履歴、次に置き換え前のatime
+    の順で保ち (読書履歴順の表示と揃える。共有記録が無い/壊れて
+    いる/相手未導入なら従来どおり)、mtimeだけをクラウド側
     更新日時へする。日時は一時ファイルへ付けてからrenameし、
     置き換え後に確かめてずれていれば付け直す。直らない場合は
     失敗件数として表示する。開いている本は後回しにする。
+  - 起動時自動更新の通信・走査スライスは手動より軽くする
+    (自動: 予算10ms・間隔120ms・受信48KB/スライス、一覧8KB。
+    手動は従来の20ms・50ms・128KB、一覧16KB)。停滞検知・
+    再試行・チェックポイント等の約束は自動でも変えない。
   - 更新マークのタブには「Koofr更新の状況」「今すぐ更新する」に
     加え、更新系プラグイン (自作プラグインの更新・Readest一括
     同期) のメニューをメニュー順序の入れ替えだけでまとめる
@@ -147,10 +154,35 @@ local MAX_FILES = 5000
 -- 非同期通信の刻み: 1スライスでUIを止める上限と、スライス間の
 -- ディレイ。Androidの「応答していません」は数秒UIが止まると出る
 -- ため、スライスは30ms程度に抑え、合間に必ず制御を戻す。
-local SLICE_BUDGET = 0.02 -- 秒
-local POLL_DELAY = 0.05 -- 秒
+local SLICE_BUDGET = 0.02 -- 秒 (手動)
+local POLL_DELAY = 0.05 -- 秒 (手動)
 local RECV_SIZE = 8192
-local SLICE_MAX_BYTES = 128 * 1024
+local SLICE_MAX_BYTES = 128 * 1024 -- 手動
+local LIST_SLICE_MAX_BYTES = 16 * 1024 -- 手動 (フォルダ一覧)
+-- 起動時自動更新は読書の邪魔をしないよう占有率を下げる。
+-- 占有率の目安は予算/(予算+間隔): 手動 約29% → 自動 約8%。
+-- 受信量の上限も下げ、自動時の転送速度の山を抑える。手動実行と
+-- 対象フォルダ選択・接続診断は従来の刻みのまま。
+local AUTO_SLICE_BUDGET = 0.01 -- 秒
+local AUTO_POLL_DELAY = 0.12 -- 秒
+local AUTO_SLICE_MAX_BYTES = 48 * 1024
+local AUTO_LIST_SLICE_MAX_BYTES = 8 * 1024
+local function slice_profile(auto)
+    if auto then
+        return {
+            budget = AUTO_SLICE_BUDGET,
+            poll_delay = AUTO_POLL_DELAY,
+            max_bytes = AUTO_SLICE_MAX_BYTES,
+            list_max_bytes = AUTO_LIST_SLICE_MAX_BYTES,
+        }
+    end
+    return {
+        budget = SLICE_BUDGET,
+        poll_delay = POLL_DELAY,
+        max_bytes = SLICE_MAX_BYTES,
+        list_max_bytes = LIST_SLICE_MAX_BYTES,
+    }
+end
 local INACTIVITY_TIMEOUT = 45 -- 秒 (通信が全く進まない場合)
 -- 進まなくなったら接続を張り直して再試行する回数と待ち時間。
 -- サーバー側 (連携先の取得等) の待ちで45秒止まることがあるため、
@@ -971,7 +1003,9 @@ local function async_http_request_once(req)
         end
         local slice_start = now_seconds()
         local slice_bytes = 0
-        -- 1スライス: 最大SLICE_BUDGET秒 / SLICE_MAX_BYTESまで進める
+        -- 1スライス: 予算秒 / 受信量上限まで進める (自動時は
+        -- req 側で小さい値が渡る。未指定は手動の従来値)
+        local slice_budget = req.slice_budget or SLICE_BUDGET
         while stage ~= "done" and not handle.aborted do
             if stage == "connect" then
                 if not conn then
@@ -1157,14 +1191,14 @@ local function async_http_request_once(req)
                     return
                 end
             end
-            if now_seconds() - slice_start > SLICE_BUDGET
+            if now_seconds() - slice_start > slice_budget
                     or slice_bytes > (req.slice_max_bytes
                         or SLICE_MAX_BYTES) then
                 break
             end
         end
         if stage ~= "done" and not handle.aborted then
-            if not schedule(POLL_DELAY, step) then
+            if not schedule(req.poll_delay or POLL_DELAY, step) then
                 fail("処理の再予約に失敗したため中断しました"
                     .. " (scheduleIn)", code)
             end
@@ -1601,7 +1635,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.11",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.12",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -1618,7 +1652,7 @@ end
 -- 解析状態を捨てる (on_entry 側は重複を避けること)。
 -- 戻り値: 中断用ハンドル
 function KoofrSync:listFolderAsync(rel, callback, on_stage, on_retry,
-        on_entry)
+        on_entry, auto)
     rel = (rel or ""):gsub("^/+", "")
     if rel ~= "" and rel:sub(-1) ~= "/" then rel = rel .. "/" end
     local url = self:baseUrl() .. encode_path(rel)
@@ -1645,8 +1679,12 @@ function KoofrSync:listFolderAsync(rel, callback, on_stage, on_retry,
         body = PROPFIND_BODY,
         max_bytes = MAX_PROPFIND_BODY,
         -- 解析も受信スライス内で行うため、1スライスの受信量を
-        -- ダウンロードより小さく刻む。
-        slice_max_bytes = 16 * 1024,
+        -- ダウンロードより小さく刻む。自動時はさらに小さく、
+        -- 予算・間隔も自動用に落とす (手動・フォルダ選択・
+        -- 接続診断は auto 未指定で従来どおり)。
+        slice_max_bytes = slice_profile(auto).list_max_bytes,
+        slice_budget = slice_profile(auto).budget,
+        poll_delay = slice_profile(auto).poll_delay,
         on_stage = on_stage,
         on_retry = on_retry,
         on_retry_reset = function()
@@ -2459,13 +2497,14 @@ function KoofrSync:_deferStep(state, fn)
         end
     end
     state.backup_wait_since = nil
-    local ok = schedule(POLL_DELAY, function()
-        if state.finished then return end
-        local ok_step, err = pcall(fn)
-        if not ok_step then
-            self:_abortSync(state, err)
-        end
-    end)
+    local ok = schedule(slice_profile(state.auto).poll_delay,
+        function()
+            if state.finished then return end
+            local ok_step, err = pcall(fn)
+            if not ok_step then
+                self:_abortSync(state, err)
+            end
+        end)
     if not ok then
         self:_abortSync(state,
             "処理の再予約に失敗しました (scheduleIn)")
@@ -2645,7 +2684,7 @@ function KoofrSync:_scanStep(state)
                 attempt, tostring(err))
             self:_checkpoint(state, true)
             self:_setStatus(state)
-        end, on_entry)
+        end, on_entry, state.auto)
 end
 
 -- 更新対象の絞り込み。冊数が多くても止まらないよう刻む。
@@ -2655,6 +2694,7 @@ function KoofrSync:_filterStep(state, index)
     state.queue = state.queue or {}
     state.seen_local = state.seen_local or {}
     local slice_start = now_seconds()
+    local slice_budget = slice_profile(state.auto).budget
     while index <= #state.files do
         local f = state.files[index]
         index = index + 1
@@ -2669,7 +2709,7 @@ function KoofrSync:_filterStep(state, index)
         if state.seen_local[seen_key] then
             state.checked = state.checked + 1
             state.duplicates = (state.duplicates or 0) + 1
-            if now_seconds() - slice_start > SLICE_BUDGET then
+            if now_seconds() - slice_start > slice_budget then
                 break
             end
         else
@@ -2693,7 +2733,7 @@ function KoofrSync:_filterStep(state, index)
             end
         end
         end -- seen_local
-        if now_seconds() - slice_start > SLICE_BUDGET then
+        if now_seconds() - slice_start > slice_budget then
             break
         end
     end
@@ -2773,6 +2813,9 @@ function KoofrSync:_downloadStep(state)
         headers = self:authHeaders(),
         dest_path = part,
         expected_size = f.size,
+        slice_max_bytes = slice_profile(state.auto).max_bytes,
+        slice_budget = slice_profile(state.auto).budget,
+        poll_delay = slice_profile(state.auto).poll_delay,
         on_stage = function(stage_name)
             local labels = {
                 connect = "接続中", handshake = "TLS接続中",
@@ -2858,6 +2901,119 @@ function KoofrSync:_downloadStep(state)
     }
 end
 
+-- 最後に読んだ日の共有記録 (EPUBの異常な日時を修正が書く
+-- settings/fixepubdates_lastread.lua) を読む。形式は LuaSettings
+-- 形式で、records テーブルのキー=正規化パス、値={last_read=
+-- epoch秒, name=ファイル名, size=バイト}。書き手は相手だけで、
+-- こちらは読むだけ。ファイルが無い/壊れている/相手未導入なら
+-- 空として従来動作 (読書履歴 → 置き換え前atime) に倒す。
+-- 再読込はファイルの更新日時 (mtime) が変わった時だけ行い、
+-- 本ごとに全記録を読み直さない。
+local shared_lastread_cache = { loaded = false }
+local function shared_lastread_records()
+    local path = settings_path("fixepubdates_lastread.lua")
+    if not path then return {} end
+    local attr = lfs.attributes and lfs.attributes(path) or nil
+    local mtime = attr and attr.modification or nil
+    if shared_lastread_cache.loaded
+            and shared_lastread_cache.path == path
+            and shared_lastread_cache.mtime == mtime then
+        return shared_lastread_cache.records
+    end
+    local records = {}
+    if attr then
+        local fn = loadfile(path)
+        if fn then
+            local ok, data = pcall(fn)
+            if ok and type(data) == "table" then
+                local raw = type(data.records) == "table"
+                    and data.records or data
+                for key, rec in pairs(raw) do
+                    if type(key) == "string" and key ~= ""
+                            and type(rec) == "table"
+                            and type(rec.last_read) == "number" then
+                        records[key] = {
+                            last_read = rec.last_read,
+                            name = type(rec.name) == "string"
+                                and rec.name or nil,
+                            size = type(rec.size) == "number"
+                                and rec.size or nil,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    shared_lastread_cache = {
+        loaded = true, path = path, mtime = mtime,
+        records = records,
+    }
+    return records
+end
+
+-- 共有記録の日時として使えるか (書き手側の異常判定と揃える:
+-- 2000年より前・未来1日超・NaNは使わない)。
+local function valid_shared_last_read(t, now)
+    return type(t) == "number" and t == t
+        and t >= 946684800 -- 2000-01-01T00:00:00Z
+        and t <= (now or os.time()) + 86400
+end
+
+-- 共有記録から1冊分の最後に読んだ日時を引く (無ければ nil)。
+-- キーは正規化パス。移動・改名した本は、読書履歴順の表示と
+-- 同じくファイル名+サイズが一意で旧パスがもう無い場合だけ
+-- 引き継ぐ (size は置き換え前のサイズを渡す)。
+local function shared_last_read_time(path, size)
+    if type(path) ~= "string" or path == "" then return nil end
+    local records = shared_lastread_records()
+    local real = ffi_realpath(path)
+    local rec = records[path]
+        or (real and records[real])
+        or records[normalized_path(path)]
+    if rec then
+        if valid_shared_last_read(rec.last_read) then
+            return rec.last_read
+        end
+        return nil -- 記録はあるが異常値: 従来動作へ倒す
+    end
+    if type(size) ~= "number" then return nil end
+    local name = path:match("([^/]+)$")
+    if not name then return nil end
+    local found = nil
+    for key, candidate in pairs(records) do
+        if candidate.name == name and candidate.size == size
+                and not (lfs.attributes
+                    and lfs.attributes(key, "mode") == "file") then
+            if found then return nil end -- 一意でなければ推測しない
+            found = candidate
+        end
+    end
+    if found and valid_shared_last_read(found.last_read) then
+        return found.last_read
+    end
+    return nil
+end
+
+-- 置き換え後に付ける atime を決める。優先順位は共有記録 →
+-- 読書履歴 → 置き換え前の atime → fallback (新規の本は
+-- クラウド側更新日時)。読書履歴・旧atime の妥当性判定は
+-- 従来どおり (履歴は未来1日超を除く、旧atimeは正の値のみ)。
+local function choose_restore_atime(shared_time, history_time,
+        old_atime, fallback, now)
+    now = now or os.time()
+    if valid_shared_last_read(shared_time, now) then
+        return shared_time
+    end
+    if type(history_time) == "number" and history_time > 0
+            and history_time <= now + 86400 then
+        return history_time
+    end
+    if type(old_atime) == "number" and old_atime > 0 then
+        return old_atime
+    end
+    return fallback
+end
+
 -- 読書履歴 (history.lua) に記録された「最後に読んだ日時」を返す。
 -- 本体の履歴表示はこの日時を使うが、ファイルブラウザの
 -- 「最後に読んだ日付」並び替え・表示はファイルのアクセス日時
@@ -2926,18 +3082,16 @@ function KoofrSync:_completeDownload(state, f, part)
     end
     -- 置き換え前の日時を控える。アクセス日時 (atime) は本体の
     -- 「最後に読んだ日付」なので、更新で書き換えてはいけない。
+    -- 共有記録 (読書履歴順の表示と同じ正本) を最優先し、次に
+    -- 読書履歴、次に置き換え前の atime。新規の本は従来どおり
+    -- クラウド側の更新日時を付ける。
     local old_attr = lfs.attributes(f.local_path)
-    local atime = history_last_read_time(f.local_path, state)
-    if type(atime) ~= "number" or atime <= 0
-            or atime > os.time() + 86400 then
-        atime = nil
-    end
-    if not atime and old_attr and old_attr.access
-            and old_attr.access > 0 then
-        atime = old_attr.access
-    end
-    -- 新規の本は従来どおりクラウド側の更新日時を付ける
-    atime = atime or f.mtime or os.time()
+    local atime = choose_restore_atime(
+        shared_last_read_time(f.local_path,
+            old_attr and old_attr.size),
+        history_last_read_time(f.local_path, state),
+        old_attr and old_attr.access,
+        f.mtime or os.time())
     -- 更新日時 (mtime) はクラウド側の更新日時にする。
     -- ファイルブラウザや著書一覧の「更新日」表示と、
     -- 次回の更新判定はこの日時を使うため。
@@ -3870,6 +4024,10 @@ KoofrSync._internals = {
     release_serial_lock = release_serial_lock,
     heartbeat_serial_lock = heartbeat_serial_lock,
     history_last_read_time = history_last_read_time,
+    shared_last_read_time = shared_last_read_time,
+    shared_lastread_records = shared_lastread_records,
+    choose_restore_atime = choose_restore_atime,
+    slice_profile = slice_profile,
     backup_auto_state = backup_auto_state,
     backup_tmp_active = backup_tmp_active,
     shared = shared,

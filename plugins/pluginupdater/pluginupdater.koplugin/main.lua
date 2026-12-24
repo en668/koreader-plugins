@@ -27,7 +27,7 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
      旧コードが動き続けるため)。
 
 起動時の自動確認 (既定オン、1日1回):
-  KOReader起動の少し後 (60秒後) に、画面表示なしで更新を確認し、
+  KOReader起動の少し後 (120秒後) に、画面表示なしで更新を確認し、
   導入済みプラグインに更新がある場合だけ「N件の更新があります。
   まとめて更新しますか？」と尋ねる。更新が無い場合と、オフライン
   等で確認に失敗した場合は何も表示しない (失敗時は1時間後に再試行
@@ -40,7 +40,7 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
   自動確認は、自動バックアップの完了待ちに加え、共通ロック
   (settings/kai_startup_serial.lock) を取ってから実行する。
   Koofr自動更新やEPUB修正の自動処理が先にロックを持っていれば
-  10秒ごとに再確認して順番待ちし、30分待っても取れなければ
+  15秒ごとに再確認して順番待ちし、30分待っても取れなければ
   その起動では見送る (1時間後に再試行できるよう記録する)。
   10分以上更新されていないロックは、落ちた処理の残骸として奪う。
   手動の更新確認・更新実行は順番待ちせず即開始するが、実行中は
@@ -195,10 +195,45 @@ local AUTO_CHECK_INTERVALS = {
     weekly = 604800,    -- 1週間1回
 }
 -- 他プラグインの起動処理と重ならないよう、起動直後ではなく
--- 少し空けてから確認する。自動バックアップ (起動20秒後) や
--- EPUB修正の起動時走査より後ろに回し、更新確認は急がない分
--- 最後に回す。順番待ち自体は下の直列ロックが保証する。
-local AUTO_CHECK_DELAY_SECONDS = 60
+-- 空けてから確認する。自動バックアップ (起動20秒後) や
+-- Koofr自動更新・EPUB修正の起動時走査より後ろに回し、更新
+-- 確認は急がない分最後に回す (v1.9.4で60秒→120秒)。
+-- 順番待ち自体は下の直列ロックが保証する。
+local AUTO_CHECK_DELAY_SECONDS = 120
+-- 通信スライスの刻み。手動は従来どおり、自動確認だけ予算を
+-- 半分・間隔を3倍・受信量上限を1/4にして占有率を下げる
+-- (目安は予算/(予算+間隔): 手動 約29% → 自動 約6%)。
+-- マニフェストは小さいため、主に接続・TLS・受信待ちの
+-- 起き直し回数が減る。デッドライン・無進捗判定は変えない。
+local MANUAL_SLICE_BUDGET_SECONDS = 0.02
+local MANUAL_POLL_DELAY_SECONDS = 0.05
+local MANUAL_SLICE_MAX_BYTES = 128 * 1024
+local AUTO_SLICE_BUDGET_SECONDS = 0.01
+local AUTO_POLL_DELAY_SECONDS = 0.15
+local AUTO_SLICE_MAX_BYTES = 32 * 1024
+local function slice_profile(auto)
+    if auto then
+        return {
+            budget = AUTO_SLICE_BUDGET_SECONDS,
+            poll_delay = AUTO_POLL_DELAY_SECONDS,
+            max_bytes = AUTO_SLICE_MAX_BYTES,
+        }
+    end
+    return {
+        budget = MANUAL_SLICE_BUDGET_SECONDS,
+        poll_delay = MANUAL_POLL_DELAY_SECONDS,
+        max_bytes = MANUAL_SLICE_MAX_BYTES,
+    }
+end
+-- 自動バックアップが「まだ始まっていない (pending)」とみなして
+-- 待つ起動後ウィンドウ。自動確認の開始を120秒へ遅らせた分、
+-- 従来の90秒では開始時点でウィンドウを過ぎてしまうため
+-- 180秒へ広げる (作成中一時ファイルの判定は従来どおり)。
+local BACKUP_PENDING_WINDOW_SECONDS = 180
+-- バックアップ完了待ちの再確認間隔。自動確認は表示も無いため
+-- 長くし、手動は従来どおり短くして待たせない。
+local AUTO_BACKUP_POLL_SECONDS = 5
+local MANUAL_BACKUP_POLL_SECONDS = 2
 -- 自動確認に失敗したら、次回起動時にこの秒数だけ空けて再試行する
 -- (オフラインのたびに確認を繰り返して起動を重くしないため)。
 local AUTO_CHECK_RETRY_SECONDS = 3600
@@ -225,14 +260,14 @@ local MAX_MANIFEST_PLUGINS = 512
 --   場所: DataStorage:getSettingsDir() .. "/kai_startup_serial.lock"
 --   中身: 1行目=所有者名、2行目=開始時刻 (epoch秒)
 --   取得: 無ければ作る。あれば更新時刻が10分以内なら他者が実行中
---         として10秒ごとに再確認して待つ。10分以上古ければ残骸
+--         として15秒ごとに再確認して待つ。10分以上古ければ残骸
 --         として奪ってよい。
 --   保持: 段階の区切りで更新時刻を新しくする (heartbeat)。
 --   解放: 終了・中止・例外時に、自分のロックの場合だけ消す。
 local SERIAL_LOCK_FILENAME = "kai_startup_serial.lock"
 local SERIAL_LOCK_OWNER = "pluginupdater"
 local SERIAL_LOCK_STALE_SECONDS = 600     -- 10分
-local SERIAL_LOCK_POLL_SECONDS = 10
+local SERIAL_LOCK_POLL_SECONDS = 15 -- 自動確認の順番待ち再確認 (v1.9.4で10→15秒)
 local SERIAL_LOCK_WAIT_MAX_SECONDS = 1800 -- 30分
 local SERIAL_HEARTBEAT_TIMER_SECONDS = 60
 local SERIAL_HEARTBEAT_THROTTLE_SECONDS = 30
@@ -863,7 +898,9 @@ end
 local function trim_text(v) return (v:gsub("^%s+",""):gsub("%s+$","")) end
 
 -- opts: dest_path, max_bytes, deadline_seconds, inactivity_seconds,
---       retries, on_stage(stage, received), on_retry(n, err)
+--       retries, on_stage(stage, received), on_retry(n, err),
+--       slice_budget_seconds, poll_delay_seconds, slice_max_bytes
+--       (未指定は手動の従来値。自動確認だけ小さい値を渡す)
 -- on_done(data_or_true, err)  handle.abort()
 local function async_http_get(url, opts, on_done)
     opts = opts or {}
@@ -1131,12 +1168,12 @@ local function async_http_get(url, opts, on_done)
                             return
                         else fail("受信に失敗しました: "..tostring(rerr), true) return end
                     end
-                    if now_sec()-slice_start>0.02 or slice_bytes>131072 then break end
+                    if now_sec()-slice_start>(opts.slice_budget_seconds or MANUAL_SLICE_BUDGET_SECONDS) or slice_bytes>(opts.slice_max_bytes or MANUAL_SLICE_MAX_BYTES) then break end
                 end
             end)
             if not ok_step then fail("内部エラーで中断しました: "..tostring(step_err)) return end
             if stage~="done" and not handle.aborted and not finished then
-                if not schedule_in(0.05, step) then fail("処理の再予約に失敗したため中断しました (scheduleIn)") end
+                if not schedule_in(opts.poll_delay_seconds or MANUAL_POLL_DELAY_SECONDS, step) then fail("処理の再予約に失敗したため中断しました (scheduleIn)") end
             end
         end
         if not schedule_in(0.01, step) then fail("処理の予約に失敗したため中断しました (scheduleIn)") end
@@ -1735,7 +1772,7 @@ local function release_serial(expected_start)
     end
 end
 
--- ロックが取れるまで10秒ごとに再確認して待つ (自動処理用)。
+-- ロックが取れるまで15秒ごとに再確認して待つ (自動処理用)。
 -- max_wait 秒待っても取れなければ on_timeout(holder_info)。
 -- progress があれば順番待ちの段階と保持者を表示する。
 -- 戻り値: 中止用ハンドル (abortで待機をやめる。ロックは持たない)
@@ -2035,12 +2072,12 @@ local function backup_is_active()
     local tmp = backup_tmp_info()
     if tmp and os.time() - tmp.mtime < 30 then return true end
     return backup_state() == "pending"
-        and os.time() - plugin_init_at < 90
+        and os.time() - plugin_init_at < BACKUP_PENDING_WINDOW_SECONDS
 end
 -- バックアップが終わるまで段階的に待ってから next_fn を呼ぶ。
 -- progress があれば待機段階を表示する。最大 max_wait 秒。
 -- 戻り値: 中止用ハンドル
-local function wait_for_backup(progress, max_wait, next_fn)
+local function wait_for_backup(progress, max_wait, next_fn, poll_seconds)
     local handle = { aborted = false }
     local started = now_sec()
     local last_sig, last_change = nil, now_sec()
@@ -2055,7 +2092,7 @@ local function wait_for_backup(progress, max_wait, next_fn)
             and os.time() - tmp.mtime < 1800
             and now - last_change < 30
         local pending_soon = state == "pending"
-            and os.time() - plugin_init_at < 90
+            and os.time() - plugin_init_at < BACKUP_PENDING_WINDOW_SECONDS
         if not tmp_active and not pending_soon then
             next_fn() return
         end
@@ -2067,7 +2104,7 @@ local function wait_for_backup(progress, max_wait, next_fn)
                 "バックアップ完了待ち…\n段階: 自動バックアップと重ならないよう待機中 / %d秒経過",
                 math.floor(now - started)))
         end
-        if not schedule_in(2, poll) then next_fn() end
+        if not schedule_in(poll_seconds or MANUAL_BACKUP_POLL_SECONDS, poll) then next_fn() end
     end
     if not schedule_in(0.01, poll) then next_fn() end
     handle.abort = function() handle.aborted = true end
@@ -2527,11 +2564,15 @@ function PluginUpdater:runAutoCheck()
     phase_fetch = function()
         if cancelled then return end
         serial_heartbeat()
+        local auto_slice = slice_profile(true)
         fetch_handle = self:fetchManifestAsync(source, nil, {
             inactivity_seconds = AUTO_CHECK_BLOCK_TIMEOUT_SECONDS,
             deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
             max_bytes = MAX_MANIFEST_BYTES,
             retries = 0,
+            slice_budget_seconds = auto_slice.budget,
+            poll_delay_seconds = auto_slice.poll_delay,
+            slice_max_bytes = auto_slice.max_bytes,
         }, function(text, fetch_err)
             if cancelled then return end
             local ok_cb, cb_err = pcall(function()
@@ -2681,7 +2722,8 @@ function PluginUpdater:runAutoCheck()
         -- 待ってから直列ロックの順番待ちへ進む。ロックを
         -- 持ったままバックアップを待つと、他の自動処理まで
         -- 止めてしまうため、この順序にする。
-        wait_handle = wait_for_backup(nil, remaining(), phase_serial)
+        wait_handle = wait_for_backup(nil, remaining(), phase_serial,
+            AUTO_BACKUP_POLL_SECONDS)
     end
     phase_backup()
 end
@@ -2987,6 +3029,10 @@ PluginUpdater._test = {
     default_auto_check_enabled = DEFAULT_AUTO_CHECK_ENABLED,
     default_auto_check_interval = DEFAULT_AUTO_CHECK_INTERVAL,
     auto_check_delay_seconds = AUTO_CHECK_DELAY_SECONDS,
+    slice_profile = slice_profile,
+    backup_pending_window_seconds = BACKUP_PENDING_WINDOW_SECONDS,
+    auto_backup_poll_seconds = AUTO_BACKUP_POLL_SECONDS,
+    manual_backup_poll_seconds = MANUAL_BACKUP_POLL_SECONDS,
     auto_check_deadline_seconds = AUTO_CHECK_DEADLINE_SECONDS,
     manual_manifest_deadline_seconds =
         MANUAL_MANIFEST_DEADLINE_SECONDS,

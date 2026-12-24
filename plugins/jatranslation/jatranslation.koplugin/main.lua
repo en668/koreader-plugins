@@ -10,7 +10,12 @@ gettextの翻訳テーブル (gettext.translation / gettext.context) へ
   - 表示言語が日本語 (ja) のときだけ適用する。
   - 本体に既に訳がある文言は上書きしない (不足分だけ補う)。
   - プラグイン読み込み時に適用し、言語切り替え (changeLang) 後だけ
-    再適用する (init のたびの全量再適用はしない)。
+    全量再適用する (init のたびの全量再適用はしない)。確定済み
+    ラベルの差し替えは、既に読み込まれているモジュールだけを対象に
+    し、未読み込みのモジュール (表示設定データ等) を起動時に強制
+    読み込みしない。後から読み込まれた分は次の init で追いつく
+    (そのモジュールが翻訳適用後に読み込まれれば、ラベル自体が
+    最初から日本語で確定するため差し替えは残りの英語分だけ)。
   - ツールメニューからオン/オフできる (切り替え後は再起動で反映)。
 
   - 並び順の選択肢や本の状態名のようにモジュール読み込み時に
@@ -2506,6 +2511,12 @@ local cached_is_japanese = false
 local applied_lang = nil
 -- 翻訳を実際に追加したら、構築済みメニューを1回だけ作り直す
 local menu_rebuild_pending = false
+-- 確定済みラベルの差し替え済みモジュール。未読み込みのモジュールは
+-- ここに入れず、読み込まれた後の init で差し替える。
+local patched_modules = {}
+-- lookup_ja の結果キャッシュ (false = 訳なし)。表示のたびの
+-- テーブル引きを省く。言語切り替えで本体訳が変わるため消す。
+local lookup_cache = {}
 
 local function refresh_state_cache()
     local v = G_reader_settings
@@ -2560,10 +2571,13 @@ local COLLATE_LABELS = {
 
 local function patch_collate_labels()
     if not is_enabled() or not is_japanese() then return 0 end
-    local ok, BookList = pcall(require, "ui/widget/booklist")
-    if not ok or type(BookList) ~= "table" or type(BookList.collates) ~= "table" then
+    if patched_modules.collate then return 0 end
+    -- 未読み込みなら強制読み込みせず、読み込まれた後の init に回す
+    local BookList = package.loaded["ui/widget/booklist"]
+    if type(BookList) ~= "table" or type(BookList.collates) ~= "table" then
         return 0
     end
+    patched_modules.collate = true
     local patched = 0
     for id, label in pairs(COLLATE_LABELS) do
         local collate = BookList.collates[id]
@@ -2601,12 +2615,14 @@ local STATUS_ENGLISH = {
 
 local function patch_book_status_string()
     if not is_enabled() or not is_japanese() then return 0 end
-    local ok, BookList = pcall(require, "ui/widget/booklist")
-    if not ok or type(BookList) ~= "table"
-            or type(BookList.getBookStatusString) ~= "function"
-            or BookList._jatranslation_status_wrapped then
+    if patched_modules.status then return 0 end
+    local BookList = package.loaded["ui/widget/booklist"]
+    if type(BookList) ~= "table"
+            or type(BookList.getBookStatusString) ~= "function" then
         return 0
     end
+    patched_modules.status = true
+    if BookList._jatranslation_status_wrapped then return 0 end
     local orig = BookList.getBookStatusString
     BookList.getBookStatusString = function(status, with_prefix, singular)
         -- orig は1回だけ呼ぶ (以前は判定用と表示用で2回呼んでいた)
@@ -2665,16 +2681,21 @@ local ALIASES = {
 
 local function lookup_ja(text)
     if type(text) ~= "string" then return nil end
+    local cached = lookup_cache[text]
+    if cached ~= nil then return cached or nil end
+    local result = nil
     -- 本体に訳があればそちらを優先する
     local body = type(gettext.translation) == "table"
         and gettext.translation[text] or nil
     if type(body) == "table" then body = body[0] end
     if type(body) == "string" and body ~= "" and body ~= text then
-        return body
+        result = body
+    else
+        local ja = TRANSLATIONS[text] or ALIASES[text]
+        if type(ja) == "string" and ja ~= text then result = ja end
     end
-    local ja = TRANSLATIONS[text] or ALIASES[text]
-    if type(ja) == "string" and ja ~= text then return ja end
-    return nil
+    lookup_cache[text] = result or false
+    return result
 end
 
 -- 表示設定データ (creoptions / koptoptions / css_tweaks) のラベルは
@@ -2716,8 +2737,13 @@ local function patch_option_labels()
     for _, modname in ipairs({
         "ui/data/creoptions", "ui/data/koptoptions", "ui/data/css_tweaks",
     }) do
-        local ok, mod = pcall(require, modname)
-        if ok and type(mod) == "table" then
+        -- 表示設定データは読書画面で初めて要るものが多いため、
+        -- ファイルブラウザ起動時に強制読み込みしない。翻訳適用後に
+        -- 読み込まれればラベルは最初から日本語で確定し、残った
+        -- 英語分 (off/on 等) だけ次の init でここが差し替える。
+        local mod = package.loaded[modname]
+        if not patched_modules[modname] and type(mod) == "table" then
+            patched_modules[modname] = true
             local ok2, n = pcall(patch_label_table, mod, {}, 0)
             if ok2 and type(n) == "number" then patched = patched + n end
         end
@@ -2729,12 +2755,14 @@ end
 -- 文字列化される。表示名を返す関数を包み、英語のままの場合だけ差し替える。
 local function patch_dispatcher_names()
     if not is_enabled() or not is_japanese() then return 0 end
-    local ok, Dispatcher = pcall(require, "dispatcher")
-    if not ok or type(Dispatcher) ~= "table"
-            or type(Dispatcher.getNameFromItem) ~= "function"
-            or Dispatcher._jatranslation_wrapped then
+    if patched_modules.dispatcher then return 0 end
+    local Dispatcher = package.loaded["dispatcher"]
+    if type(Dispatcher) ~= "table"
+            or type(Dispatcher.getNameFromItem) ~= "function" then
         return 0
     end
+    patched_modules.dispatcher = true
+    if Dispatcher._jatranslation_wrapped then return 0 end
     local orig = Dispatcher.getNameFromItem
     Dispatcher.getNameFromItem = function(...)
         local result = orig(...)
@@ -2755,37 +2783,42 @@ end
 -- 翻訳テーブルへ不足分を追加する。既存の訳は上書きしない。
 local function apply_translations()
     if not is_enabled() or not is_japanese() then return 0 end
-    if applied_lang == cached_lang then return 0 end
     if type(gettext.translation) ~= "table" then return 0 end
-    -- 不足分だけ追加する (既存の訳は上書きしない)。
-    -- plural のときは複数形テーブル { [0] = 訳 } の形で入れる。
-    local function add_missing(dst, src, plural)
-        local n = 0
-        for msgid, ja in pairs(src) do
-            if dst[msgid] == nil then
-                dst[msgid] = plural and { [0] = ja } or ja
-                n = n + 1
+    local added = 0
+    if applied_lang ~= cached_lang then
+        -- 不足分だけ追加する (既存の訳は上書きしない)。
+        -- plural のときは複数形テーブル { [0] = 訳 } の形で入れる。
+        local function add_missing(dst, src, plural)
+            local n = 0
+            for msgid, ja in pairs(src) do
+                if dst[msgid] == nil then
+                    dst[msgid] = plural and { [0] = ja } or ja
+                    n = n + 1
+                end
             end
+            return n
         end
-        return n
-    end
-    local function add_context(src, plural)
-        if type(gettext.context) ~= "table" then return 0 end
-        local n = 0
-        for ctxt, tbl in pairs(src) do
-            if type(gettext.context[ctxt]) ~= "table" then
-                gettext.context[ctxt] = {}
+        local function add_context(src, plural)
+            if type(gettext.context) ~= "table" then return 0 end
+            local n = 0
+            for ctxt, tbl in pairs(src) do
+                if type(gettext.context[ctxt]) ~= "table" then
+                    gettext.context[ctxt] = {}
+                end
+                n = n + add_missing(gettext.context[ctxt], tbl, plural)
             end
-            n = n + add_missing(gettext.context[ctxt], tbl, plural)
+            return n
         end
-        return n
+        added = add_missing(gettext.translation, TRANSLATIONS)
+            + add_missing(gettext.translation, ALIASES)
+            + add_missing(gettext.translation, PLURAL_TRANSLATIONS, true)
+            + add_context(CONTEXT_TRANSLATIONS)
+            + add_context(CONTEXT_PLURAL_TRANSLATIONS, true)
+        applied_lang = cached_lang
     end
-    local added = add_missing(gettext.translation, TRANSLATIONS)
-        + add_missing(gettext.translation, ALIASES)
-        + add_missing(gettext.translation, PLURAL_TRANSLATIONS, true)
-        + add_context(CONTEXT_TRANSLATIONS)
-        + add_context(CONTEXT_PLURAL_TRANSLATIONS, true)
-    -- 確定済みラベルの差し替え類。失敗しても静かに諦める。
+    -- 確定済みラベルの差し替え類。適用済み言語でも、後から
+    -- 読み込まれたモジュール分だけ追いつく (済んだ分は即戻る)。
+    -- 失敗しても静かに諦める。
     for _, patch in ipairs({
         patch_collate_labels, patch_book_status_string,
         patch_option_labels, patch_dispatcher_names,
@@ -2793,7 +2826,6 @@ local function apply_translations()
         local ok, n = pcall(patch)
         if ok and type(n) == "number" then added = added + n end
     end
-    applied_lang = cached_lang
     if added > 0 then menu_rebuild_pending = true end
     return added
 end
@@ -2808,6 +2840,8 @@ if type(gettext.changeLang) == "function" and not gettext._jatranslation_wrapped
         -- 適用済みフラグを更新してから再適用する
         refresh_state_cache()
         applied_lang = nil
+        patched_modules = {}
+        lookup_cache = {}
         local ok, err = pcall(apply_translations)
         if not ok then logger.warn("JaTranslation: apply failed:", err) end
         return result
@@ -2904,6 +2938,8 @@ JaTranslation._internals = {
     patch_dispatcher_names = patch_dispatcher_names,
     refresh_state_cache = refresh_state_cache,
     applied_lang = function() return applied_lang end,
+    lookup_ja = lookup_ja,
+    patched_modules = function() return patched_modules end,
 }
 
 return JaTranslation

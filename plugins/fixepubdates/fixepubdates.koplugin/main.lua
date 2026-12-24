@@ -50,6 +50,10 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 シャットダウン等でアクセス日時が都度リセットされる端末でも、
 記録ファイル (と読書履歴) を元に最後に読んだ日の新しい順に
 並べられるため、都度日時修正を走らせる必要がない。
+この記録ファイルは他プラグインと共有する「最後に読んだ日」の
+正本でもある (形式は下の「最後に読んだ日の記録と復元」の節を
+参照。書き手は本プラグインのみで、読み手は記録が無い・壊れて
+いる・本プラグイン未導入でも従来動作にフォールバックする)。
 他のプラグインへの依存はない。対象フォルダはホームフォルダ、
 追加で指定したフォルダ、開いている本のフォルダ。
 
@@ -359,7 +363,8 @@ local function schedule_next(fn, delay)
     -- nextTick 直後再開だと入力イベントが挟まりにくいため、
     -- 間を空けてUIへ制御を戻す。手動処理は短く、起動時等の
     -- バックグラウンド処理は長く空けて占有率を下げる
-    -- (スライス12ms＋間隔90msで約1割。従来は20ms＋20msで約5割)。
+    -- (スライス8ms＋間隔150msで約5%。v1.8.0までは
+    -- 12ms＋90msで約12%、その前は20ms＋20msで約5割)。
     if UIManager.scheduleIn then
         local ok = pcall(UIManager.scheduleIn, UIManager,
             delay or 0.03, fn)
@@ -384,10 +389,12 @@ end
 -- 1スライスの上限 (秒)。Androidの「応答していない」を避けるため
 -- 1回の処理は数十msで切り上げ、進捗表示を更新して次へ回す。
 local SLICE_SECONDS = 0.03
-local SLICE_SECONDS_QUIET = 0.012 -- 起動時等のバックグラウンド用
+-- 起動時等のバックグラウンド用。手動用 (30ms＋30ms) は変えず、
+-- 自動用だけ占有率を下げる (8ms＋150msで約5%)。間隔を広げても
+-- ウォッチドッグの停滞判定 (25秒) には十分届かない長さに留める。
+local SLICE_SECONDS_QUIET = 0.008
 local GAP_SECONDS = 0.03
-
-local GAP_SECONDS_QUIET = 0.09
+local GAP_SECONDS_QUIET = 0.15
 
 ----------------------------------------------------------------------
 -- 処理チェックポイントと停滞ウォッチドッグ
@@ -657,7 +664,7 @@ end
 -- 動いて重くならないよう、settings/kai_startup_serial.lock を
 -- 共通ロックとして1つずつ実行する。ファイルには所有者名と
 -- 開始時刻をテキストで書く。更新時刻が10分以内のロックは
--- 保持中とみなし、自動処理は10秒ごとに再確認して待つ
+-- 保持中とみなし、自動処理は20秒ごとに再確認して待つ
 -- (上限30分。超えたらその起動では見送る)。10分以上古い
 -- ロックは残骸として奪う。処理中は区切りごとに更新時刻を
 -- 新しくし (heartbeat)、終了・中止・例外時は自分が所有者の
@@ -806,7 +813,7 @@ local function backup_tmp_active()
     return ok_dir and active or false
 end
 
--- 自動処理用: バックアップ作成中・他者保持中なら10秒ごとに
+-- 自動処理用: バックアップ作成中・他者保持中なら20秒ごとに
 -- 再確認して待ち、取得できたら on_ready を呼ぶ。on_ready が
 -- true を返したらロックは処理側が終了時に解放する約束とし、
 -- false ならここで解放する。待ち上限を超えたら on_giveup。
@@ -818,17 +825,20 @@ local function acquire_serial_slot(deadline, on_ready, on_giveup)
             if on_giveup then on_giveup() end
             return
         end
-        if backup_tmp_active()
+        -- バックアップ作成中の判定はフォルダ走査を伴うため、
+        -- 1回の確認で1度だけ行う (表示用に再判定しない)。
+        local backup_active = backup_tmp_active()
+        if backup_active
                 or not try_acquire_serial_lock() then
             local path = serial_lock_path()
             local owner = path and serial_lock_owner(path) or nil
             set_checkpoint({ state = "waiting",
                 stage = "順番待ち（"
-                    .. (backup_tmp_active()
+                    .. (backup_active
                         and "バックアップ作成中"
                         or ("保持中: " .. tostring(owner or "不明")))
                     .. "）" })
-            UIManager:scheduleIn(10, attempt)
+            UIManager:scheduleIn(20, attempt)
             return
         end
         local ok, keep = pcall(on_ready)
@@ -1774,6 +1784,31 @@ end
 -- 無効にしている間に読んだ分は戻ってしまう点に注意)。
 -- 記録が無い本は、読書履歴の日時があればそれを、無ければ現在の
 -- atime (正常な場合) を最初の記録として取り込む。
+--
+-- 【共有記録の形式 (他プラグインとの共通仕様)】
+-- このファイル settings/fixepubdates_lastread.lua が、最後に
+-- 読んだ日の共有記録の正本である。移行で壊さないため、形式は
+-- 変えないこと。
+--   形式: LuaSettings 風ファイル (本体の LuaSettings で読める形)。
+--     version    = 1
+--     updated_at = 保存時刻 (epoch秒)
+--     records    = {
+--         [正規化パス] = {
+--             last_read = 最後に読んだ日時 (epoch秒),
+--             name = ファイル名,      -- 移動・改名の引き継ぎ用
+--             size = バイト数,        -- 同上 (name+size が一意な
+--         },                          -- 場合だけ引き継ぐ)
+--         ...
+--     }
+--   キーの正規化パスは ffiutil.realpath 済みのパス (取れなければ
+--   元のパス)。last_read が異常値 (2000年より前・1日以上未来等)
+--   の記録は読み手側で無効として扱う。
+--   書き手は本プラグインのみ。他プラグインは読み取り専用で使い、
+--   ファイルが無い・壊れている・本プラグイン未導入の場合は
+--   読書履歴や従来の並び順へフォールバックし、決してエラーで
+--   止まらないこと。読み手はファイルの更新日時 (mtime) が
+--   変わった時だけ再読込するキャッシュにすること (一覧表示の
+--   たびに全記録を読み直さない)。
 ----------------------------------------------------------------------
 
 local LASTREAD_FILE = "fixepubdates_lastread.lua"
@@ -5164,6 +5199,13 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     end
 
     local function fixPhase()
+        -- 起動時の自動修正 (auto_fix) は走査と同じく低占有率で
+        -- 進める。手動実行と、起動時チェックの確認画面でユーザーが
+        -- 「修正する」を選んだ場合は従来の速さのままにする。
+        local fix_slice = opts.auto_fix and SLICE_SECONDS_QUIET
+            or SLICE_SECONDS
+        local fix_gap = opts.auto_fix and GAP_SECONDS_QUIET
+            or GAP_SECONDS
         local total_fix = #abnormal + #lastread_candidates
             + #progress_candidates
         local progress = ProgressReporter:new(
@@ -5186,7 +5228,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             local did = 0
             while index <= #abnormal and not cancelled
                     and (did == 0
-                        or now_seconds() - slice_start < SLICE_SECONDS) do
+                        or now_seconds() - slice_start < fix_slice) do
                 local item = abnormal[index]
                 progress:update(index - 1)
                 local ok, changed, source, actual_mtime =
@@ -5219,7 +5261,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             progress:update(index - 1)
             if index <= #abnormal and not cancelled then
-                scheduler:schedule(guard(step), GAP_SECONDS, job.stage)
+                scheduler:schedule(guard(step), fix_gap, job.stage)
                 return
             end
             -- 続けて最後に読んだ日の復元 (atime だけ戻す)
@@ -5227,7 +5269,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             while lr_index <= #lastread_candidates and not cancelled
                     and (lrdid == 0
                         or now_seconds() - slice_start
-                            < SLICE_SECONDS) do
+                            < fix_slice) do
                 local item = lastread_candidates[lr_index]
                 progress:update(#abnormal + lr_index - 1)
                 local ok_lr = self:restoreLastRead(item, os.time())
@@ -5241,7 +5283,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             progress:update(#abnormal + lr_index - 1)
             if lr_index <= #lastread_candidates and not cancelled then
-                scheduler:schedule(guard(step), GAP_SECONDS, job.stage)
+                scheduler:schedule(guard(step), fix_gap, job.stage)
                 return
             end
             -- 続けて進捗の書き換え (同じポップアップのまま)
@@ -5250,7 +5292,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             while pindex <= #progress_candidates and not cancelled
                     and (pdid == 0
                         or now_seconds() - slice_start
-                            < SLICE_SECONDS) do
+                            < fix_slice) do
                 local item = progress_candidates[pindex]
                 progress:update(#abnormal + #lastread_candidates
                     + pindex - 1)
@@ -5267,7 +5309,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             progress:update(#abnormal + #lastread_candidates
                 + pindex - 1)
             if pindex <= #progress_candidates and not cancelled then
-                scheduler:schedule(guard(step), GAP_SECONDS, job.stage)
+                scheduler:schedule(guard(step), fix_gap, job.stage)
                 return
             end
             progress:close()
@@ -5421,7 +5463,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         if opts.auto_fix and fixable > 0 then
             self:showInputShield(request_cancel)
-            scheduler:schedule(guard(fixPhase), GAP_SECONDS, "修正")
+            scheduler:schedule(guard(fixPhase), GAP_SECONDS_QUIET,
+                "修正")
             return
         end
         if not fix_mode then
@@ -5523,8 +5566,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         local entries_done = 0
         local hash_start = self._hash_computations or 0
         local parse_start = self._progress_parses or 0
-        local max_entries = opts.quiet_scan and 100 or 200
-        local max_hashes = opts.quiet_scan and 2 or 5
+        local max_entries = opts.quiet_scan and 50 or 200
+        local max_hashes = opts.quiet_scan and 1 or 5
         while #stack > 0 and not cancelled
                 and entries_done < max_entries
                 and (entries_done == 0
@@ -6514,7 +6557,7 @@ function FixEpubDates:tryAutoEpisodeRecount()
         return
     end
     -- 共通ロックの順番待ち: バックアップ作成中や他の自動処理が
-    -- 実行中なら10秒ごとに再確認し、上限30分を超えたら
+    -- 実行中なら20秒ごとに再確認し、上限30分を超えたら
     -- その起動では見送る (数え直しが必要な状態は残る)。
     episode_recount_waiting = true
     acquire_serial_slot(os.time() + SERIAL_WAIT_LIMIT, function()
@@ -6578,7 +6621,7 @@ function FixEpubDates:maybeStartupDateCheck()
         -- 初回は、従来版が起動のたびに全冊調べていたため、
         -- ここを起点として変更分だけから始める。
         -- 共通ロックの順番待ち: バックアップ作成中や他の自動
-        -- 処理が実行中なら10秒ごとに再確認し、上限30分を
+        -- 処理が実行中なら20秒ごとに再確認し、上限30分を
         -- 超えたらその起動では見送る。
         acquire_serial_slot(deadline, function()
             if self._running or date_fix_running then
