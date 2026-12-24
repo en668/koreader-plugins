@@ -4218,6 +4218,8 @@ local function sidecar_display_info(path)
         xpointer = type(data.last_xpointer) == "string"
             and data.last_xpointer or nil,
         percent = tonumber(data.percent_finished),
+        status = type(data.summary) == "table"
+            and data.summary.status or nil,
     }
     if sidecar_display_cache_count >= 2000
             and not sidecar_display_cache[path] then
@@ -4239,12 +4241,19 @@ local function compute_episode_display_string(path, mode)
         return nil, "EPUB以外"
     end
     local info = sidecar_display_info(path)
-    if not info or (not info.xpointer and not info.percent) then
+    -- 読了した本は位置・進捗が残っていない場合でも「読了」と
+    -- して扱う (本体表示が「○○ページ」等に変わって話数表示が
+    -- 消えるのを防ぐ)。
+    local finished = info ~= nil
+        and (info.status == "complete"
+            or (info.percent ~= nil and info.percent >= 0.999999))
+    if not info or (not info.xpointer and not info.percent
+            and not finished) then
         return nil, "未読・位置情報なし"
     end
     local percent_str = info.percent
         and string.format("%d%%", math.floor(info.percent * 100))
-        or nil
+        or (finished and "100%" or nil)
     if mode == "percent" then
         return percent_str, percent_str and "差し替え(%のみ)"
             or "進捗が保存されていない"
@@ -4253,6 +4262,16 @@ local function compute_episode_display_string(path, mode)
     local rec = episode_cache_record(path)
     if not rec then
         episode_reason = "話数キャッシュなし"
+        if finished then
+            episode_str = "読了"
+            episode_reason = "差し替え(読了・話数キャッシュなし)"
+        end
+    elseif finished then
+        -- 読了した本は現在位置によらず「10話/10話　読了」
+        local approx = rec.method == "spine" and "約" or ""
+        episode_str = string.format("%s%d話/%d話　読了",
+            approx, rec.total, rec.total)
+        episode_reason = "差し替え(話数・読了)"
     else
         local fragment = info.xpointer
             and tonumber(info.xpointer:match("DocFragment%[(%d+)%]"))
@@ -4531,7 +4550,17 @@ function FixEpubDates:installProgressDisplayPatch()
                 end
                 local _, suffix = text:match(
                     "^(%s*%d+%s*%%)(.*)$")
-                if not suffix then return text end
+                if not suffix then
+                    -- 読了した本は進捗%ではなく「読了」等に
+                    -- なるため、それも差し替え対象にする
+                    -- (ページ数等の並び順の表示は触らない)。
+                    if text:match("^読了")
+                            or text:match("^Finished") then
+                        suffix = ""
+                    else
+                        return text
+                    end
+                end
                 local ok_rep, replacement, reason = pcall(
                     episode_display_string, item.path)
                 note_display_attempt(item.path,
