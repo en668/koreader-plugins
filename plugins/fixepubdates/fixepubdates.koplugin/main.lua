@@ -1067,10 +1067,8 @@ function ProgressReporter:text()
     if self.detail then
         lines[#lines + 1] = self.detail
     end
-    lines[#lines + 1] = string.format("経過 %d 秒",
-        math.max(0, math.floor(now_seconds() - self.started_at)))
     if self.cancelable then
-        lines[#lines + 1] = "画面をタップすると中止できます"
+        lines[#lines + 1] = "タップで中止"
     end
     return table.concat(lines, "\n")
 end
@@ -1690,23 +1688,20 @@ end
 
 function FixEpubDates:confirmResetDateRecords()
     if self._running then
-        showInfo("日時の検出・修正を実行中です。終わるまでお待ちください。", 3)
+        showInfo("検出・修正を実行中です。", 3)
         return
     end
     self:loadDateRecords(true)
     local count = self:dateRecordCount()
     if count == 0 and not self._date_records_load_failed then
-        showInfo("記録した日時はまだありません。\n"
-            .. "正常な日時のEPUBを走査すると記録されます。", 5)
+        showInfo("記録した日時はまだありません。", 5)
         return
     end
     UIManager:show(ConfirmBox:new{
-        text = "記録した日時（" .. count .. " 冊分）を\n"
-            .. "すべてリセットしますか？\n\n"
-            .. "EPUBファイル自体は変更されません。\n"
-            .. "リセット後は、正常な日時を再び走査して\n"
-            .. "記録するまで、異常な日時は現在時刻へ修正されます。\n"
-            .. "最後に読んだ日の記録も消えます。",
+        text = "記録した日時（" .. count .. "冊分）を"
+            .. "すべてリセットしますか？\n"
+            .. "※EPUB自体は変更されません。最後に読んだ日の記録も"
+            .. "消え、再記録までは異常な日時は現在時刻へ修正されます。",
         ok_text = "リセットする",
         ok_callback = function()
             self._date_records = {}
@@ -4218,11 +4213,9 @@ function FixEpubDates:setProgressDisplayMode(mode)
     display_string_cache_count = 0
     self:installProgressDisplayPatch()
     self:refreshFileBrowser()
-    showInfo("ファイルブラウザの進捗表示を「"
+    showInfo("進捗表示を「"
         .. (mode_label(PROGRESS_DISPLAY_MODES, mode) or mode)
-        .. "」にしました。\n"
-        .. "話数がまだ出ない本は、一度「異常な日時と進捗を\n"
-        .. "検出して修正する」を実行して情報を集めてください。", 6)
+        .. "」にしました。", 4)
 end
 
 -- 表示用に sidecar の読書位置と進捗を覚える (sidecar の更新で無効化)。
@@ -4873,8 +4866,8 @@ end
 function FixEpubDates:addCustomRoot()
     local ok, PathChooser = pcall(require, "ui/widget/pathchooser")
     if not ok or not PathChooser then
-        showInfo("このKOReaderではフォルダ選択が使えません。\n"
-            .. "ホームフォルダを設定して使ってください。", 6)
+        showInfo("フォルダ選択が使えません。"
+            .. "ホームフォルダを設定してください。", 6)
         return
     end
     local start = G_reader_settings:readSetting("home_dir")
@@ -4892,7 +4885,7 @@ function FixEpubDates:addCustomRoot()
             local roots = self:customRoots()
             for _, existing in ipairs(roots) do
                 if canonical(existing) == canonical(dir) then
-                    showInfo("そのフォルダは既に対象に入っています。\n" .. dir, 4)
+                    showInfo("既に対象に入っています。\n" .. dir, 4)
                     return
                 end
             end
@@ -4911,10 +4904,8 @@ function FixEpubDates:clearCustomRoots()
         return
     end
     UIManager:show(ConfirmBox:new{
-        text = "追加した対象フォルダ（" .. #roots .. " 件）を\n"
-            .. "すべて解除しますか？\n"
-            .. "ホームフォルダと開いている本のフォルダは\n"
-            .. "引き続き対象になります。",
+        text = "追加した対象フォルダ（" .. #roots .. "件）を"
+            .. "すべて解除しますか？",
         ok_text = "解除する",
         ok_callback = function()
             G_reader_settings:saveSetting("fixepubdates_roots", {})
@@ -4926,8 +4917,7 @@ end
 function FixEpubDates:showRoots()
     local roots = self:dateFixRoots()
     if #roots == 0 then
-        showInfo("走査するフォルダが決まっていません。\n"
-            .. "ホームフォルダを設定するか、\n"
+        showInfo("走査フォルダが未設定です。ホームフォルダか"
             .. "「対象フォルダを追加」で指定してください。", 6)
         return
     end
@@ -4942,13 +4932,12 @@ end
 -- 実行できない場合は理由を表示して nil を返す。
 local function confirm_roots(self)
     if self._running or date_fix_running then
-        showInfo("日時・進捗の検出・修正を実行中です。終わるまでお待ちください。", 3)
+        showInfo("検出・修正を実行中です。", 3)
         return nil
     end
     local roots = self:dateFixRoots()
     if #roots == 0 then
-        showInfo("走査するフォルダが決まっていません。\n"
-            .. "ファイルブラウザでホームフォルダを設定するか、\n"
+        showInfo("走査フォルダが未設定です。ホームフォルダか"
             .. "「対象フォルダを追加」で指定してください。", 6)
         return nil
     end
@@ -5012,17 +5001,15 @@ local function make_scan_job(self, opts)
         return job.finished, job.stage
     end, function(stage)
         finish(opts.stall_text .. "\n"
-            .. "段階: " .. tostring(stage) .. "\n"
-            .. "もう一度実行してください。"
+            .. "段階: " .. tostring(stage)
             .. (opts.stall_suffix or ""))
     end)
     job.scheduler = scheduler
     schedule_fail_handler = function()
         set_checkpoint({ state = "error", stage = job.stage,
             error = "処理の再開予約に失敗しました" }, true)
-        finish("処理の再開予約に失敗したため中止しました。\n"
-            .. "段階: " .. job.stage .. "\n"
-            .. "もう一度実行してください。", "error")
+        finish("再開予約に失敗し中止しました。\n"
+            .. "段階: " .. job.stage, "error")
     end
     function job.guard(fn)
         return function(...)
@@ -5034,7 +5021,6 @@ local function make_scan_job(self, opts)
                     error = tostring(err) }, true)
                 finish(opts.error_text .. "\n"
                     .. "段階: " .. job.stage .. "\n"
-                    .. "もう一度実行してください。\n"
                     .. tostring(err), "error")
             end
         end
@@ -5059,53 +5045,25 @@ function FixEpubDates:confirmDateFix(fix_mode, opts)
     if not roots then return end
     local lines = {}
     if do_dates and do_progress then
-        table.insert(lines, "対象フォルダを1回走査して、EPUBの異常な更新日時と")
-        table.insert(lines, "ファイルブラウザ表示の読書進捗のずれを同時に調べます。")
+        table.insert(lines, "異常な日時と進捗のずれを調べますか？")
     elseif do_dates then
-        table.insert(lines, "EPUBの更新日時が異常な値（未来の日付、2000年より前、")
-        table.insert(lines, "1997年のような初期値など）になっていないか調べます。")
+        table.insert(lines, "異常な日時を調べますか？")
     else
-        table.insert(lines, "ファイルブラウザ表示の読書進捗を、保存済みの")
-        table.insert(lines, "読書位置から全冊再計算して取得し直します。")
+        table.insert(lines, "進捗を全冊再計算しますか？")
     end
-    if do_dates then
-        table.insert(lines, "正常な日時は記録しておき、異常になった場合は")
-        table.insert(lines, "記録していた日時へ戻します。")
+    if not fix_mode then
+        table.insert(lines, "検出のみで修正しません。")
+    elseif do_dates then
+        table.insert(lines,
+            "※日時を変えると同期アプリが再同期する場合があります。")
     end
-    if do_progress then
-        table.insert(lines, "進捗は、EPUBが更新されて章が増えた本と、")
-        table.insert(lines, "100%や総ページ数1のまま残っている本について、")
-        table.insert(lines, "読書位置から本文の割合で再計算します。")
-        table.insert(lines, "読書位置そのものは動かしません。本は開きません。")
-        if opts.progress_force then
-            table.insert(lines, "全冊再計算のため、冊数が多いと時間がかかります。")
-        end
+    if opts.progress_force then
+        table.insert(lines, "※全冊再計算のため時間がかかります。")
     end
-    table.insert(lines, "")
     table.insert(lines, "対象フォルダ:")
     for _, dir in ipairs(roots) do
         table.insert(lines, "・" .. dir)
     end
-    table.insert(lines, "")
-    if fix_mode then
-        table.insert(lines, "見つかったら、内容を確認してからまとめて修正します。")
-        table.insert(lines, "この画面ではまだ直しません。")
-        if do_dates then
-            table.insert(lines, "※ 日時を変えると、同期アプリが「更新された」と")
-            table.insert(lines, "　 判断して再同期する場合があります。")
-        end
-    else
-        table.insert(lines, "検出のみで、修正はしません。")
-        if do_dates then
-            table.insert(lines, "正常な日時の記録だけ更新します。")
-        end
-    end
-    if do_dates then
-        table.insert(lines, "正常な日時のファイル自体には触りません。")
-    end
-    table.insert(lines, "あわせて、ファイルブラウザの話数表示（123話/456話）に")
-    table.insert(lines, "使う総話数の情報も集めます（初回は少し時間がかかります）。")
-    table.insert(lines, "実行中は進捗が表示され、画面タップで中止できます。")
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
         ok_text = fix_mode and "検出する" or "検出のみ",
@@ -5117,8 +5075,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     opts = opts or {}
     if date_fix_running then
         if not opts.quiet_scan and not opts.episode_recount then
-            showInfo("日時・進捗の検出・修正を実行中です。"
-                .. "終わるまでお待ちください。", 3)
+            showInfo("検出・修正を実行中です。", 3)
         end
         return false
     end
@@ -5157,7 +5114,6 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         self._hash_cache = nil
         if not opts.quiet_scan and not opts.episode_recount then
             showInfo("検出を開始できませんでした。\n"
-                .. "もう一度実行してください。\n"
                 .. tostring(setup_err))
         end
         return false
@@ -5177,13 +5133,12 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     end
     local job = make_scan_job(self, {
         stage = "走査開始",
-        stall_text = "処理が途中で止まったため終了しました。",
-        stall_suffix = "\n詳しくは「話数表示の診断」を見てください。",
-        error_text = "日時・進捗の検出・修正中にエラーが発生しました。",
+        stall_text = "処理が止まったため終了しました。",
+        stall_suffix = "\n詳しくは「話数表示の診断」へ。",
+        error_text = "検出・修正中にエラーが発生しました。",
         log_label = "FixEpubDates: date fix error",
         before_release_fail_note =
-            "\n\n※ 日時の記録または話数表示の情報を"
-            .. "保存できませんでした。",
+            "\n※記録・話数情報を保存できませんでした。",
         before_release = function()
             -- 中止・エラー経路でも、走査中に記録した正常な
             -- 日時と話数情報は保存する
@@ -5200,8 +5155,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 save_failed = true
             end
             if save_failed then
-                return "\n\n※ 日時の記録または話数表示の情報を"
-                    .. "保存できませんでした。"
+                return "\n※記録・話数情報を保存できませんでした。"
             end
         end,
         after_release = function() self._hash_cache = nil end,
@@ -5251,17 +5205,17 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
 
     local function summary_lines()
         local lines = {
-            string.format("EPUB %d 冊を調べました。", scanned),
-            string.format("異常な日時: %d 冊", #abnormal),
+            string.format("調べたEPUB: %d冊", scanned),
+            string.format("異常な日時: %d冊", #abnormal),
         }
         if #abnormal > 0 then
             table.insert(lines, string.format(
-                "記録した日時で修正: %d 冊／記録なし（現在時刻）: %d 冊",
+                "　記録日時で修正: %d冊／記録なし（現在時刻）: %d冊",
                 recorded_candidates, now_candidates))
         end
         if do_dates then
             table.insert(lines, string.format(
-                "最後に読んだ日が記録と異なる本: %d 冊",
+                "最後に読んだ日のずれ: %d冊",
                 #lastread_candidates))
         end
         -- 題名は列挙せず、異常の理由ごとの件数だけ出す
@@ -5285,7 +5239,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         if do_progress then
             table.insert(lines, string.format(
-                "進捗がずれている本: %d 冊", #progress_candidates))
+                "進捗のずれ: %d冊", #progress_candidates))
             -- 題名は列挙せず、理由ごとの件数だけ出す
             local candidate_reasons, approx_count = {}, 0
             for _, item in ipairs(progress_candidates) do
@@ -5314,14 +5268,14 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             if #progress_candidates > 0 then
                 table.insert(lines,
-                    "※ 進捗は章サイズ比の概算です（数%ずれる場合あり）")
+                    "※進捗は概算です（数%ずれる場合あり）")
             end
             table.insert(lines, string.format(
-                "進捗が正常な本: %d 冊／未読: %d 冊／対象外: %d 冊",
+                "進捗正常: %d冊／未読: %d冊／対象外: %d冊",
                 progress_normal, progress_unopened, progress_skipped))
             if #progress_failed > 0 then
                 table.insert(lines, string.format(
-                    "進捗を調べられなかった本: %d 冊",
+                    "進捗を調べられなかった本: %d冊",
                     #progress_failed))
             end
             -- 理由別内訳 (多い順)。失敗は実際のエラー例も出す (題名は出さない)
@@ -5345,21 +5299,13 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         if episode_stats and (episode_stats.cached > 0
                 or episode_stats.failed > 0) then
             table.insert(lines, string.format(
-                "話数表示の情報: %d 冊更新（目次基準 %d／spine基準 %d）",
+                "話数情報: %d冊更新（目次%d／spine%d）",
                 episode_stats.cached, episode_stats.toc,
                 episode_stats.spine))
-            local ex = episode_stats.example
-            if ex then
-                table.insert(lines, string.format(
-                    "　例: 全%d話・前付け%d件・%s",
-                    ex.total, ex.offset,
-                    ex.method == "spine" and "spine基準"
-                        or "目次基準"))
-            end
             if episode_stats.failed > 0 then
                 table.insert(lines, string.format(
-                    "　話数を数えられなかった本: %d 冊"
-                    .. "（%%表示のままになります）",
+                    "　話数を数えられなかった本: %d冊"
+                    .. "（%%表示のまま）",
                     episode_stats.failed))
                 if episode_stats.first_error then
                     table.insert(lines, "　エラー例: "
@@ -5367,16 +5313,8 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 end
             end
         end
-        local patch_status = tostring(display_diag.list)
-            :match("^[^\n]*") or ""
-        if #patch_status > 60 then
-            patch_status = patch_status:sub(1, 60) .. "…"
-        end
-        table.insert(lines, string.format(
-            "話数表示: 詳細リストのパッチ%s／キャッシュ %d 冊",
-            patch_status, episode_cache_count()))
         if truncated then
-            table.insert(lines, "※ 件数が多いため途中で打ち切りました。")
+            table.insert(lines, "※件数が多いため打ち切りました。")
         end
         return lines
     end
@@ -5516,52 +5454,46 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 record_save_failed = true
             end
             local lines = summary_lines()
-            table.insert(lines, "")
             table.insert(lines, string.format(
-                "日時を直した件数: %d 冊（記録 %d／現在時刻 %d）",
+                "日時を修正: %d冊（記録%d／現在時刻%d）",
                 fixed_recorded + fixed_now, fixed_recorded, fixed_now))
             if do_dates then
                 table.insert(lines, string.format(
-                    "最後に読んだ日を戻した件数: %d 冊",
+                    "最後に読んだ日を復元: %d冊",
                     lastread_fixed))
             end
             if do_progress then
                 table.insert(lines, string.format(
-                    "進捗を直した件数: %d 冊", progress_fixed))
+                    "進捗を修正: %d冊", progress_fixed))
             end
             local total_failed = failed + lastread_failed
                 + #progress_fix_failed + #progress_failed
             if total_failed > 0 then
                 table.insert(lines, string.format(
-                    "失敗件数: %d 件", total_failed))
+                    "失敗: %d件", total_failed))
             end
             if #progress_fix_failed > 0 then
                 local f = progress_fix_failed[1]
                 table.insert(lines, string.format(
-                    "進捗を直せなかったエラー例: %s", f.error))
+                    "エラー例: %s", f.error))
             end
             if cancelled then
                 local remaining = total_fix
                     - (fixed_recorded + fixed_now + failed
                         + lastread_fixed + lastread_failed
                         + progress_fixed + #progress_fix_failed)
-                table.insert(lines, "")
                 table.insert(lines, string.format(
-                    "中止しました。未処理: %d 冊",
+                    "中止しました。未処理: %d冊",
                     math.max(remaining, 0)))
             end
             if failed > 0 then
                 table.insert(lines, string.format(
-                    "直せなかった本: %d 冊", failed))
-                table.insert(lines,
-                    "SDカード側で日時の変更が許可されていない")
-                table.insert(lines,
-                    "可能性があります（端末・保存場所依存）。")
+                    "直せなかった本: %d冊"
+                    .. "（SDカード側で日時変更が許可されていない可能性）",
+                    failed))
                 if fixed_recorded == 0 and recorded_candidates > 0 then
                     table.insert(lines,
-                        "記録日時への復元は現在時刻への変更より")
-                    table.insert(lines,
-                        "許可されない場合があります。")
+                        "※記録日時への復元は許可されない場合があります。")
                 end
             end
             finish(table.concat(lines, "\n"))
@@ -5619,18 +5551,18 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             local failed = episode_stats
                 and episode_stats.failed or 0
             local done_lines = {
-                "話数の数え直しが終わりました。",
+                "話数の数え直し完了",
                 string.format(
-                    "EPUB %d 冊を調べ、話数表示の情報を %d 冊更新しました"
-                    .. "（目次基準 %d／spine基準 %d）。",
+                    "調べたEPUB: %d冊／話数情報: %d冊更新"
+                    .. "（目次%d／spine%d）",
                     scanned, updated,
                     episode_stats and episode_stats.toc or 0,
                     episode_stats and episode_stats.spine or 0),
             }
             if failed > 0 then
                 table.insert(done_lines, string.format(
-                    "話数を数えられなかった本: %d 冊"
-                    .. "（%%表示のままになります）", failed))
+                    "話数を数えられなかった本: %d冊"
+                    .. "（%%表示のまま）", failed))
                 if episode_stats and episode_stats.first_error then
                     table.insert(done_lines, "エラー例: "
                         .. tostring(episode_stats.first_error))
@@ -5638,8 +5570,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
             if truncated then
                 table.insert(done_lines,
-                    "※ 件数が多いため途中で打ち切りました。"
-                    .. "残りは次回起動時にまた自動で数え直します。")
+                    "※打ち切りました。残りは次回起動時に数え直します。")
             end
             -- 完了通知は消さず、読書中なら本を閉じた後まで
             -- 保留する (finish 側がモジュール共有の読書中
@@ -5661,23 +5592,15 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             return
         end
         if not fix_mode then
-            table.insert(lines, "")
-            table.insert(lines,
-                "検出のみのため、修正はしていません。")
+            table.insert(lines, "検出のみ（修正なし）。")
             if do_dates then
                 table.insert(lines, "正常な日時の記録は更新しました。")
-            end
-            if fixable > 0 then
-                table.insert(lines,
-                    "直す場合は「異常な日時と進捗を検出して修正する」を")
-                table.insert(lines, "実行してください。")
             end
             finish(table.concat(lines, "\n"))
             return
         end
         if fixable == 0 then
-            table.insert(lines, "")
-            table.insert(lines, "直す必要のある本はありませんでした。")
+            table.insert(lines, "直す必要のある本はありません。")
             if do_dates then
                 table.insert(lines, "正常な日時は記録しました。")
             end
@@ -5700,16 +5623,10 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             UIManager:show(ConfirmBox:new{
                 dismissable = false,
                 text = (opts.startup
-                        and "起動時チェックで直すものが見つかりました。\n\n" or "")
+                        and "起動時チェックで見つかりました。\n" or "")
                     .. table.concat(lines, "\n") .. "\n\n"
                     .. "まとめて修正しますか？\n"
-                    .. "日時は記録した日時へ（記録が無い本は現在時刻へ）、\n"
-                    .. "最後に読んだ日は記録した日時へ、\n"
-                    .. "進捗は読書位置から再計算した値へ直します。\n"
-                    .. "本文や読書位置には影響しません。\n"
-                    .. "※ 日時を変えると同期アプリが「更新された」と\n"
-                    .. "　 判断して再同期する場合があります。\n"
-                    .. "修正中は画面タップで中止できます。",
+                    .. "※日時を変えると同期アプリが再同期する場合があります。",
                 ok_text = "修正する",
                 cancel_text = "中止",
                 other_buttons = { {
@@ -5718,7 +5635,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                         callback = function()
                             scheduler.waiting = false
                             finish(table.concat(lines, "\n")
-                                .. "\n\n検出のみのため、修正はしていません。"
+                                .. "\n検出のみ（修正なし）。"
                                 .. (do_dates
                                     and "\n正常な日時の記録は更新しました。"
                                     or ""))
@@ -5733,7 +5650,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 end),
                 cancel_callback = function()
                     scheduler.waiting = false
-                    finish("中止しました。修正はしていません。", "cancelled")
+                    finish("中止しました（修正なし）。", "cancelled")
                 end,
             })
         end
@@ -5748,7 +5665,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     if not opts.quiet_scan then
         progress = ProgressReporter:new(
             opts.episode_recount
-                and "話数の数え方を更新したため、自動で数え直しています…"
+                and "話数を数え直しています…"
                 or do_dates and do_progress
                 and "EPUBの日時と進捗を調べています…"
                 or do_progress and "EPUBの進捗を調べています…"
@@ -5944,7 +5861,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         if progress then
             progress:update(scanned, string.format(
-                "確認中のフォルダ: %d 件", #stack))
+                "残りフォルダ: %d件", #stack))
         end
         if #stack > 0 and not cancelled then
             scheduler:schedule(guard(scanStep), gap, "走査中")
@@ -5956,14 +5873,12 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                 -- 中止した起動中は自動で再開しない。数え直しが
                 -- 必要な状態は残し、次回起動時にまた走らせる。
                 episode_recount_cancelled = true
-                finish("話数の数え直しを中止しました。\n"
-                    .. "次回起動時にまた自動で数え直します。")
+                finish("話数の数え直しを中止しました"
+                    .. "（次回起動時に再開）。")
                 return
             end
             local lines = summary_lines()
-            table.insert(lines, "")
-            table.insert(lines,
-                "中止しました。修正はしていません。")
+            table.insert(lines, "中止しました（修正なし）。")
             if do_dates then
                 table.insert(lines,
                     "調べた分の正常な日時の記録は更新しました。")
@@ -5978,7 +5893,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         if not opts.quiet_scan and #episode_pending > 0 then
             ep_progress = ProgressReporter:new(
                 opts.episode_recount
-                    and "話数の数え方を更新したため、自動で数え直しています…"
+                    and "話数を数え直しています…"
                     or "話数表示の情報を集めています…",
                 #episode_pending, "冊")
             ep_progress.cancelable = true
@@ -6010,8 +5925,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     if episode_stats
                             and episode_stats.failed > 0 then
                         detail = string.format(
-                            "数えられなかった本: %d 冊"
-                            .. "（飛ばして続行中）",
+                            "数えられなかった本: %d冊",
                             episode_stats.failed)
                     end
                     ep_progress:update(ep_index - 1, detail)
@@ -6082,14 +5996,12 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                         and episode_stats.cached or 0
                     finish("話数の数え直しを中止しました。\n"
                         .. string.format(
-                            "ここまで %d 冊分は更新しました。\n", done)
-                        .. "残りは次回起動時にまた自動で数え直します。")
+                            "更新済み: %d冊（残りは次回起動時に再開）",
+                            done))
                     return
                 end
                 local lines = summary_lines()
-                table.insert(lines, "")
-                table.insert(lines,
-                    "中止しました。修正はしていません。")
+                table.insert(lines, "中止しました（修正なし）。")
                 finish(table.concat(lines, "\n"))
                 return
             end
@@ -6104,7 +6016,7 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
     if not ok_dispatch then
         logger.warn("FixEpubDates: date fix dispatch error", dispatch_err)
         if progress then progress:close() end
-        finish("検出を開始できませんでした。\nもう一度実行してください。\n"
+        finish("検出を開始できませんでした。\n"
             .. tostring(dispatch_err))
     end
 end
@@ -6137,22 +6049,22 @@ end
 local CLEANUP_LABELS = {
     old_backup = "書籍設定の旧バックアップ（.old）",
     temp = "古い一時ファイル（.part/.tmp等）",
-    conflict = "同期コンフリクト（本体より新しくない）",
-    duplicate = "本体と同一内容の複製（(1)等）",
+    conflict = "同期コンフリクト",
+    duplicate = "同一内容の複製（(1)等）",
     empty_json = "空のJSON",
     os_junk = "OSの残骸（.DS_Store等）",
     empty_sdr = "空の.sdrフォルダ",
 }
 local CLEANUP_AMBIGUOUS_LABELS = {
-    old_newer = "本体より新しい.old（残します）",
-    old_orphan = "本体が無い.old（残します）",
-    conflict_newer = "本体より新しいコンフリクト（残します）",
-    conflict_orphan = "本体が見つからないコンフリクト（残します）",
-    duplicate_diff = "内容が違う複製らしいファイル（残します）",
-    json_unknown = "用途不明のJSON（残します）",
-    temp_recent = "最近の一時ファイル（残します）",
-    orphan_sidecar = "本が見つからない書籍設定（残します）",
-    current_book = "開いている本に関係するもの（残します）",
+    old_newer = "本体より新しい.old",
+    old_orphan = "本体が無い.old",
+    conflict_newer = "本体より新しいコンフリクト",
+    conflict_orphan = "本体が見つからないコンフリクト",
+    duplicate_diff = "内容が違う複製らしいファイル",
+    json_unknown = "用途不明のJSON",
+    temp_recent = "最近の一時ファイル",
+    orphan_sidecar = "本が見つからない書籍設定",
+    current_book = "開いている本に関係するもの",
 }
 local CLEANUP_TEMP_AGE = 24 * 60 * 60
 local CLEANUP_MAX_ENTRIES = 60000
@@ -6368,26 +6280,13 @@ function FixEpubDates:confirmCleanup()
     local roots = confirm_roots(self)
     if not roots then return end
     local lines = {
-        "対象フォルダ配下の、余計なキャッシュ・残骸・",
-        "同期コンフリクトを調べて、確認してから消します。",
-        "",
-        "消すもの: 本体より新しくない.old、古い一時ファイル、",
-        "本体があって本体より新しくないコンフリクト、",
-        "本体と同一内容の複製、空のJSON、OSの残骸、空の.sdr。",
-        "",
-        "消さないもの: metadata.*.lua 本体（読書位置・設定）、",
-        "用途不明のJSON、本体が無い/本体より新しいもの、",
-        "内容が違う複製、最近の一時ファイル。",
-        "判断がつかないものは件数だけ表示して残します。",
-        "",
+        "余計なキャッシュ・残骸・コンフリクトを調べますか？",
+        "※metadata.*.lua本体（読書位置・設定）は消しません。",
         "対象フォルダ:",
     }
     for _, dir in ipairs(roots) do
         table.insert(lines, "・" .. dir)
     end
-    table.insert(lines, "")
-    table.insert(lines, "この画面ではまだ消しません。")
-    table.insert(lines, "実行中は進捗が表示され、画面タップで中止できます。")
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
         ok_text = "調べる",
@@ -6399,8 +6298,7 @@ function FixEpubDates:runCleanup(roots)
     -- 日時・進捗の走査とは全体ロックを共有し、別インスタンス
     -- 同士でも重ならないようにする
     if date_fix_running then
-        showInfo("日時・進捗の検出・修正を実行中です。"
-            .. "終わるまでお待ちください。", 3)
+        showInfo("検出・修正を実行中です。", 3)
         return false
     end
     date_fix_running = true
@@ -6412,7 +6310,7 @@ function FixEpubDates:runCleanup(roots)
     self:showInputShield(request_cancel)
     local job = make_scan_job(self, {
         stage = "掃除の走査中",
-        stall_text = "掃除が途中で止まったため終了しました。",
+        stall_text = "掃除が止まったため終了しました。",
         error_text = "掃除中にエラーが発生しました。",
         log_label = "FixEpubDates: cleanup error",
         refresh_after_hide = true,
@@ -6453,12 +6351,12 @@ function FixEpubDates:runCleanup(roots)
         add_kind_lines(by_kind, CLEANUP_LABELS)
         if next(ambiguous) ~= nil then
             table.insert(lines, "")
-            table.insert(lines, "判断がつかないため残すもの:")
+            table.insert(lines, "残すもの（判断不可）:")
             add_kind_lines(ambiguous, CLEANUP_AMBIGUOUS_LABELS)
         end
         if truncated then
             table.insert(lines,
-                "※ 件数が多いため途中で打ち切りました。")
+                "※件数が多いため打ち切りました。")
         end
         return lines
     end
@@ -6524,25 +6422,24 @@ function FixEpubDates:runCleanup(roots)
             end
             del_progress:close()
             local lines = {
-                string.format("消した件数: %d 件", deleted),
+                string.format("削除: %d件", deleted),
             }
             if failed > 0 then
                 table.insert(lines, string.format(
-                    "消せなかった件数: %d 件", failed))
+                    "削除失敗: %d件", failed))
                 if first_error then
                     table.insert(lines, "エラー例: " .. first_error)
                 end
             end
             if skipped > 0 then
                 table.insert(lines, string.format(
-                    "走査後に変わっていたため見送り: %d 件", skipped))
+                    "見送り（走査後に変更）: %d件", skipped))
             end
             if cancelled then
                 table.insert(lines, string.format(
-                    "中止しました。未処理: %d 件",
+                    "中止しました。未処理: %d件",
                     math.max(#candidates - index + 1, 0)))
             end
-            table.insert(lines, "")
             for _, line in ipairs(counts_lines(candidates,
                     ambiguous)) do
                 table.insert(lines, line)
@@ -6564,7 +6461,6 @@ function FixEpubDates:runCleanup(roots)
             files, dirs, os.time(), hash_fn, current_file)
         if #candidates == 0 then
             local lines = { "消すものはありませんでした。" }
-            table.insert(lines, "")
             for _, line in ipairs(counts_lines(candidates,
                     ambiguous)) do
                 table.insert(lines, line)
@@ -6579,17 +6475,14 @@ function FixEpubDates:runCleanup(roots)
         scheduler.waiting = true
         scheduler:touch(job.stage, { entries = entries_seen })
         local lines = {
-            string.format("消すもの: %d 件", #candidates),
-            "",
+            string.format("消すもの: %d件", #candidates),
         }
         for _, line in ipairs(counts_lines(candidates, ambiguous)) do
             table.insert(lines, line)
         end
-        table.insert(lines, "")
         table.insert(lines,
-            "metadata.*.lua 本体や読書位置・履歴は消しません。")
+            "※metadata.*.lua本体・読書位置・履歴は消しません。")
         table.insert(lines, "まとめて消しますか？")
-        table.insert(lines, "削除中は画面タップで中止できます。")
         UIManager:show(ConfirmBox:new{
             dismissable = false,
             text = table.concat(lines, "\n"),
@@ -6696,7 +6589,6 @@ function FixEpubDates:runCleanup(roots)
             dispatch_err)
         progress:close()
         finish("掃除を開始できませんでした。\n"
-            .. "もう一度実行してください。\n"
             .. tostring(dispatch_err))
     end
 end

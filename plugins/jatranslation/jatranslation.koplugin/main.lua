@@ -2879,7 +2879,7 @@ function JaTranslation:addToMainMenu(menu_items)
                     end
                     cached_enabled = new_enabled
                     UIManager:show(InfoMessage:new{
-                        text = "設定を変えました。KOReaderを再起動すると反映されます。",
+                        text = "再起動で反映されます。",
                     })
                 end,
             },
@@ -2887,11 +2887,9 @@ function JaTranslation:addToMainMenu(menu_items)
                 text = "使い方",
                 callback = function()
                     UIManager:show(InfoMessage:new{
-                        text = "KOReader本体で翻訳されていないメニューや"
-                            .. "ダイアログの文言を、日本語で補います。\n\n"
-                            .. "表示言語が日本語のときだけ働きます。"
-                            .. "本体に既に訳がある文言はそのまま使います。\n\n"
-                            .. "オン/オフの切り替えは再起動後に反映されます。",
+                        text = "未翻訳の文言を日本語で補います。\n"
+                            .. "日本語表示のときだけ働き、本体の訳は上書きしません。\n"
+                            .. "オン/オフは再起動で反映されます。",
                     })
                 end,
             },

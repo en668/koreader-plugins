@@ -1552,10 +1552,10 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
             local ok, err = pcall(fn)
             if not ok then done(nil, tostring(err)) end
         end) then
-            done(nil, "処理の予約に失敗しました (scheduleIn)。")
+            done(nil, "処理を開始できませんでした。")
         end
     end
-    progress(entry.fullname .. " をダウンロード中…\n段階: 接続中")
+    progress(entry.fullname .. " ダウンロード中… 接続中")
     local last_dl_shown, last_dl_stage = 0, nil
     local dl = async_http_get(zip_url, {
         dest_path = zip_path,
@@ -1572,49 +1572,49 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
                 return
             end
             last_dl_stage, last_dl_shown = st, t
-            progress(string.format("%s をダウンロード中…\n段階: %s / %.1f MB受信",
+            progress(string.format("%s ダウンロード中… %s / %.1f MB",
                 entry.fullname, st, (received or 0) / 1048576))
         end,
         on_retry = function(n, err)
-            progress(entry.fullname .. " をダウンロード中…\n再試行します ("
+            progress(entry.fullname .. " ダウンロード中… 再試行 ("
                 .. n .. "回目)\n" .. tostring(err))
         end,
     }, function(fetched, fetch_err)
         if handle.aborted then os.remove(zip_path) done(nil, "中止しました。") return end
         if not fetched then done(nil, fetch_err) return end
-        progress(entry.fullname .. " の内容を照合中…")
+        progress(entry.fullname .. " 照合中…")
         stage(function()
             local zip_size = file_size(zip_path)
             if not zip_size or zip_size > MAX_ZIP_BYTES then
                 os.remove(zip_path)
-                done(nil, "ダウンロードしたzipが大きすぎます (上限 "
+                done(nil, "zipが大きすぎます (上限 "
                     .. tostring(MAX_ZIP_BYTES) .. " バイト)。") return
             end
             local data = read_file(zip_path)
             if not data then
                 os.remove(zip_path)
-                done(nil, "ダウンロードしたzipが読めません。") return
+                done(nil, "zipが読めません。") return
             end
             if looks_like_html(data) then
                 os.remove(zip_path)
-                done(nil, "zipではなくWebページが返りました: " .. zip_url) return
+                done(nil, "zipではなくWebページです: " .. zip_url) return
             end
             if data:sub(1, 2) ~= "PK" then
                 os.remove(zip_path)
-                done(nil, "ダウンロードしたファイルがzipではありません。") return
+                done(nil, "zipではありません。") return
             end
             if entry.sha256 then
-                progress(entry.fullname .. " のハッシュを照合中…")
+                progress(entry.fullname .. " ハッシュ照合中…")
                 local digest = sha256_hex(data)
                 if digest ~= entry.sha256 then
                     os.remove(zip_path)
-                    done(nil, "sha256が一致しません。更新を中止しました。\n"
+                    done(nil, "sha256不一致:\n"
                         .. "期待値: " .. entry.sha256 .. "\n実際: " .. digest)
                     return
                 end
             end
             data = nil
-            progress(entry.fullname .. " を展開・検証中…")
+            progress(entry.fullname .. " 展開・検証中…")
             stage(function()
                 local extracted, extract_err = extract_zip(zip_path, staging_dir, entry.name)
                 if not extracted then os.remove(zip_path) done(nil, extract_err) return end
@@ -1623,7 +1623,7 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
                     remove_tree(staging_dir); os.remove(zip_path)
                     done(nil, valid_err) return
                 end
-                progress(entry.fullname .. " を入れ替え中…")
+                progress(entry.fullname .. " 入れ替え中…")
                 stage(function()
                     local backup_path
                     if is_dir(target_dir) then
@@ -1631,7 +1631,7 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
                             entry.name)
                         if not move_tree(target_dir, backup_path) then
                             remove_tree(staging_dir)
-                            done(nil, "現在のプラグインをバックアップへ退避できません。") return
+                            done(nil, "現在のプラグインを退避できません。") return
                         end
                     end
                     local staged_plugin = staging_dir .. "/" .. entry.name .. ".koplugin"
@@ -1641,7 +1641,7 @@ function PluginUpdater:installUpdateAsync(entry, source, progress, on_done)
                             move_tree(backup_path, target_dir)
                         end
                         remove_tree(staging_dir)
-                        done(nil, "新しいプラグインを配置できませんでした。元の状態へ戻しました。")
+                        done(nil, "配置できませんでした。元に戻しました。")
                         return
                     end
                     remove_tree(staging_dir)
@@ -1930,7 +1930,7 @@ local function wait_for_serial(progress, max_wait,
         end
         if progress then
             progress(string.format(
-                "順番待ち中…\n段階: 他の自動処理（%s）と重ならないよう待機中 / %d秒経過",
+                "順番待ち…（%s）%d秒",
                 tostring(info and info.owner or "不明"),
                 math.floor(elapsed)))
         end
@@ -1996,8 +1996,8 @@ function PluginUpdater:showProgress(label, on_cancel)
     self:hideProgress()
     local dialog = InfoMessage:new{
         text = label .. (on_cancel
-            and "\nタップで中止できます。"
-            or "\n終わるまで画面は操作できません。"),
+            and "\n（タップで中止）"
+            or "\n（操作できません）"),
         dismissable = on_cancel ~= nil,
         modal = true,
         dismiss_callback = on_cancel,
@@ -2042,8 +2042,7 @@ function PluginUpdater:beginStaged(title)
             and previous.owner ~= SERIAL_LOCK_OWNER then
         first_label = title
             .. "\n他の自動処理（" .. tostring(previous.owner)
-            .. "）が実行中でしたが、手動のため開始します。"
-            .. "終わるまで次の自動処理は順番待ちします。"
+            .. "）実行中。手動で開始します。"
     end
     local function on_cancel()
         ctx.cancelled = true
@@ -2059,7 +2058,7 @@ function PluginUpdater:beginStaged(title)
         release_serial(lock_start)
         pcall(function() self:hideProgress() end)
         pcall(function() self:hideInputShield() end)
-        showInfo("処理を開始できませんでした。\n" .. tostring(setup_err), 6)
+        showInfo("開始できませんでした:\n" .. tostring(setup_err), 6)
         return nil
     end
     function ctx.progress(label)
@@ -2097,9 +2096,7 @@ end
 
 function PluginUpdater:essentialErrorText()
     if #essential_errors == 0 then return nil end
-    return "必須モジュールを読み込めなかったため、"
-        .. "このプラグインは使えません。\n"
-        .. "読み込みに失敗したモジュール: "
+    return "必須モジュールを読み込めません:\n"
         .. table.concat(essential_errors, ", ")
 end
 
@@ -2236,7 +2233,7 @@ local function wait_for_backup(progress, max_wait, next_fn, poll_seconds)
         end
         if progress then
             progress(string.format(
-                "バックアップ完了待ち…\n段階: 自動バックアップと重ならないよう待機中 / %d秒経過",
+                "バックアップ待ち… %d秒",
                 math.floor(now - started)))
         end
         if not schedule_in(poll_seconds or MANUAL_BACKUP_POLL_SECONDS, poll) then next_fn() end
@@ -2268,22 +2265,22 @@ function PluginUpdater:fetchManifestAsync(source, progress, fetch_opts, on_done)
         local t = now_sec()
         if t - last_shown < 0.5 and stage ~= "connect" then return end
         last_shown = t
-        progress(string.format("マニフェストを取得中…\n段階: %s / %d秒経過 / %dバイト",
+        progress(string.format("マニフェスト取得中… %s / %d秒 / %dバイト",
             stage_names[stage] or stage,
             math.floor(t - started), received or 0))
     end
     opts.on_retry = function(n, err)
         if progress then
             progress(string.format(
-                "マニフェストを取得中…\n通信が止まったため再試行します (%d回目)\n%s",
+                "マニフェスト取得中… 再試行%d回目\n%s",
                 n, tostring(err)))
         end
     end
-    if progress then progress("マニフェストを取得中…\n段階: 接続中 / 0秒経過") end
+    if progress then progress("マニフェスト取得中… 接続中") end
     return async_http_get(source.manifest_url, opts, function(text, err)
         if not text then on_done(nil, err) return end
         if looks_like_html(text) then
-            on_done(nil, "マニフェストではなくWebページが返りました: "
+            on_done(nil, "マニフェストではなくWebページです: "
                 .. source.manifest_url)
             return
         end
@@ -2391,9 +2388,7 @@ function PluginUpdater:addToMainMenu(menu_items)
                         function() return self:autoCheckEnabled() end,
                         function()
                             self:setAutoCheckEnabled(true)
-                            showInfo("起動時の自動確認をオンにしました。\n"
-                                .. "次回起動時から、更新がある場合だけ"
-                                .. "知らせます。", 4)
+                            showInfo("自動確認をオンにしました。", 3)
                         end),
                     choice_item("オフ",
                         function()
@@ -2401,7 +2396,7 @@ function PluginUpdater:addToMainMenu(menu_items)
                         end,
                         function()
                             self:setAutoCheckEnabled(false)
-                            showInfo("起動時の自動確認をオフにしました。", 3)
+                            showInfo("自動確認をオフにしました。", 3)
                         end),
                     {
                         text_func = function()
@@ -2441,11 +2436,8 @@ function PluginUpdater:promptManifestUrl()
         title = "更新元マニフェストURL",
         input = self:manifestUrl(),
         input_hint = "https://…/manifest.json",
-        description = "未設定の場合は既定のGitHub URLを使います。"
-            .. "変更する場合は、自分で管理する場所に置いた "
-            .. "manifest.json のURLを設定してください。そこに置かれた"
-            .. "zipがコードとして実行されます。空欄で保存するか"
-            .. "「既定に戻す」を押すと既定URLに戻ります。",
+        description = "空欄で保存／「既定に戻す」で既定URLに戻ります。\n"
+            .. "注意: 指定先のzipがコードとして実行されます。",
         buttons = {
             {
                 {
@@ -2507,7 +2499,7 @@ function PluginUpdater:checkForUpdates()
     local wait_handle = wait_for_backup(ctx.progress, 600, function()
     if ctx.cancelled then
         ctx.finish()
-        showInfo("更新確認を中止しました。もう一度実行できます。", 4)
+        showInfo("更新確認を中止しました。", 3)
         return
     end
     handle = self:fetchManifestAsync(source, ctx.progress, nil,
@@ -2515,13 +2507,13 @@ function PluginUpdater:checkForUpdates()
             ctx.cancel_fn = nil
             if ctx.cancelled then
                 ctx.finish()
-                showInfo("更新確認を中止しました。もう一度実行できます。", 4)
+                showInfo("更新確認を中止しました。", 3)
                 return
             end
             if not text then
                 ctx.finish()
-                showInfo("更新確認に失敗しました。\n" .. tostring(fetch_err)
-                    .. "\nもう一度「更新を確認する」を実行できます。", 8)
+                showInfo("更新確認に失敗しました:\n"
+                    .. tostring(fetch_err), 8)
                 return
             end
             ctx.progress("マニフェストを解析中…")
@@ -2533,7 +2525,7 @@ function PluginUpdater:checkForUpdates()
                 else validate_err = decode_err end
                 ctx.finish()
                 if not entries then
-                    showInfo("更新確認に失敗しました。\n"
+                    showInfo("更新確認に失敗しました:\n"
                         .. tostring(validate_err), 8)
                     return
                 end
@@ -2542,7 +2534,7 @@ function PluginUpdater:checkForUpdates()
                 self:showUpdateList(entries, source, order)
             end) then
                 ctx.finish()
-                showInfo("処理の予約に失敗しました。もう一度お試しください。", 6)
+                showInfo("処理を開始できませんでした。", 6)
             end
         end)
     ctx.cancel_fn = function() if handle then handle.abort() end end
@@ -2551,7 +2543,7 @@ function PluginUpdater:checkForUpdates()
         if wait_handle then wait_handle.abort() end
         if handle then handle.abort() end
         ctx.finish()
-        showInfo("更新確認を中止しました。もう一度実行できます。", 4)
+        showInfo("更新確認を中止しました。", 3)
     end
 end
 
@@ -2787,10 +2779,9 @@ function PluginUpdater:runAutoCheck()
                         for _, entry in ipairs(new_plugins) do
                             names[#names + 1] = "・" .. entry.fullname
                         end
-                        local text = "新しい自作プラグインがあります:\n"
+                        local text = "新しいプラグイン:\n"
                             .. table.concat(names, "\n")
-                            .. "\n入れる場合はツール→「自作プラグインの更新」"
-                            .. "→「更新を確認する」から選んでください。"
+                            .. "\n「更新を確認する」から入れられます。"
                         -- 読書中は出さず、本を閉じた後に表示する。
                         defer_until_not_reading(function()
                             showInfo(text, 8)
@@ -2800,10 +2791,8 @@ function PluginUpdater:runAutoCheck()
                 end
                 local lines = {
                     string.format(
-                        "自作プラグインに %d件の更新があります。",
+                        "%d件の更新があります。まとめて更新しますか？",
                         #updates),
-                    "まとめて更新しますか？",
-                    "",
                 }
                 for _, update in ipairs(updates) do
                     lines[#lines + 1] = string.format("・%s: %s → %s",
@@ -2812,16 +2801,13 @@ function PluginUpdater:runAutoCheck()
                         update.entry.version)
                 end
                 if #new_plugins > 0 then
-                    lines[#lines + 1] = ""
-                    lines[#lines + 1] = "新しいプラグインも公開されています"
-                        .. "（まとめて更新には含まれません）:"
+                    lines[#lines + 1] = "新しいプラグイン（含まれません）:"
                     for _, entry in ipairs(new_plugins) do
                         lines[#lines + 1] = "・" .. entry.fullname
                     end
                 end
-                lines[#lines + 1] = ""
-                lines[#lines + 1] = "更新前にバックアップを取ります。"
-                lines[#lines + 1] = "更新後はKOReaderの再起動が必要です。"
+                lines[#lines + 1] =
+                    "更新前にバックアップ。更新後は再起動が必要です。"
                 local text = table.concat(lines, "\n")
                 -- 読書中は出さず、本を閉じた後に表示する。
                 -- 保留後に表示された場合、更新実行は最新の
@@ -2982,7 +2968,7 @@ function PluginUpdater:showUpdateList(entries, source, order)
         })
     end
     if #items == 0 then
-        showInfo("対象プラグインの情報がありませんでした。", 5)
+        showInfo("対象プラグインがありません。", 4)
         return
     end
     self:showMenu("自作プラグインの更新", items)
@@ -3003,19 +2989,16 @@ function PluginUpdater:confirmInstall(entries, source)
             lines[#lines + 1] = "　" .. entry.notes
         end
         if entry.readme_url then
-            lines[#lines + 1] = "　詳しい変更履歴（README）: "
+            lines[#lines + 1] = "　README: "
                 .. (resolve_url(source and source.manifest_url,
                     entry.readme_url) or entry.readme_url)
         end
     end
     table.insert(lines, 1, all_new
-        and "次のプラグインを新しく入れますか？"
-        or "次のプラグインを更新しますか？")
-    lines[#lines + 1] = ""
-    if not all_new then
-        lines[#lines + 1] = "更新前にバックアップを取ります。"
-    end
-    lines[#lines + 1] = "入れた後はKOReaderの再起動が必要です。"
+        and "新しく入れますか？" or "更新しますか？")
+    lines[#lines + 1] = all_new
+        and "入れた後は再起動が必要です。"
+        or "更新前にバックアップ。更新後は再起動が必要です。"
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
         ok_text = all_new and "入れる" or "更新する",
@@ -3046,7 +3029,7 @@ function PluginUpdater:runInstall(entries, source)
     ctx.cancel_fn = function()
         if wait_handle then wait_handle.abort() end
         ctx.finish()
-        showInfo("更新を中止しました。もう一度実行できます。", 4)
+        showInfo("更新を中止しました。", 3)
     end
     local done_list, failed = {}, {}
     local index = 0
@@ -3054,14 +3037,14 @@ function PluginUpdater:runInstall(entries, source)
         ctx.finish()
         local lines = {}
         if #done_list > 0 then
-            lines[#lines + 1] = "完了しました:"
+            lines[#lines + 1] = "完了:"
             for _, entry in ipairs(done_list) do
                 lines[#lines + 1] = string.format("・%s %s",
                     entry.fullname, entry.version)
             end
         end
         if #failed > 0 then
-            lines[#lines + 1] = "失敗しました:"
+            lines[#lines + 1] = "失敗:"
             for _, message in ipairs(failed) do
                 lines[#lines + 1] = "・" .. message
             end
@@ -3070,9 +3053,7 @@ function PluginUpdater:runInstall(entries, source)
             showInfo(table.concat(lines, "\n"), 10)
             return
         end
-        lines[#lines + 1] = ""
-        lines[#lines + 1] = "反映にはKOReaderの再起動が必要です。"
-        lines[#lines + 1] = "今すぐ再起動しますか？"
+        lines[#lines + 1] = "再起動しますか？（反映に必要）"
         UIManager:show(ConfirmBox:new{
             text = table.concat(lines, "\n"),
             ok_text = "今すぐ再起動",
@@ -3082,8 +3063,8 @@ function PluginUpdater:runInstall(entries, source)
                     return UIManager:restartKOReader()
                 end)
                 if not ok then
-                    showInfo("自動再起動できませんでした。\n"
-                        .. "KOReaderを手動で再起動してください。", 6)
+                    showInfo("再起動できませんでした。"
+                        .. "手動で再起動してください。", 6)
                 end
             end,
         })
@@ -3125,7 +3106,7 @@ function PluginUpdater:runInstall(entries, source)
     ctx._start_install = function()
         if not schedule_in(0.05, next_plugin) then
             ctx.finish()
-            showInfo("処理の予約に失敗しました。もう一度お試しください。", 6)
+            showInfo("処理を開始できませんでした。", 6)
         end
     end
     if ctx._backup_wait_done then ctx._start_install() end
@@ -3172,16 +3153,14 @@ function PluginUpdater:promptRestore()
                             .. " をバックアップ（"
                             .. (backup_version or "バージョン不明")
                             .. "）へ戻しますか？\n"
-                            .. "現在のフォルダもバックアップとして残します。\n"
-                            .. "反映には再起動が必要です。",
+                            .. "現在のフォルダも残します。再起動が必要です。",
                         ok_text = "戻す",
                         ok_callback = function()
                             local ok, err = self:restoreBackup(allow.name)
                             if ok then
-                                showInfo("戻しました。\n"
-                                    .. "KOReaderを再起動してください。", 6)
+                                showInfo("戻しました。再起動してください。", 6)
                             else
-                                showInfo("戻せませんでした。\n"
+                                showInfo("戻せませんでした:\n"
                                     .. tostring(err), 6)
                             end
                         end,
@@ -3191,8 +3170,7 @@ function PluginUpdater:promptRestore()
         end
     end
     if #items == 0 then
-        showInfo("バックアップはまだありません。\n"
-            .. "更新を実行すると自動で作られます。", 5)
+        showInfo("バックアップはありません。", 4)
         return
     end
     self:showMenu("バックアップから戻す", items)

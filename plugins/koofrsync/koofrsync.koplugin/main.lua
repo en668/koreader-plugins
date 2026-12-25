@@ -1707,7 +1707,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.13",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.14",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -2403,8 +2403,8 @@ function KoofrSync:sync(opts)
                 and not shared.sync_state.finished then
             self:_abortSync(shared.sync_state, result)
         elseif not (opts and opts.quiet) then
-            self:showMessage("Koofrから書籍を更新:\n"
-                .. "開始できませんでした: " .. tostring(result))
+            self:showMessage("開始できませんでした: "
+                .. tostring(result))
         end
         return false
     end
@@ -2419,9 +2419,7 @@ function KoofrSync:_syncImpl(opts)
     end
     if shared.aux_busy then
         if not opts.quiet then
-            self:showMessage("Koofrから書籍を更新:\n"
-                .. "フォルダ一覧などを取得中です。"
-                .. "終わってからもう一度実行してください。")
+            self:showMessage("取得中です。")
         end
         return false
     end
@@ -2445,18 +2443,15 @@ function KoofrSync:_syncImpl(opts)
             finished_at = os.time(),
         })
         if not opts.quiet then
-            self:showMessage("Koofrから書籍を更新:\n"
-                .. "Wi-FiがOFFのため取得しません。\n"
-                .. "Wi-Fiに接続してからもう一度実行してください。")
+            self:showMessage("Wi-Fi OFFのため取得しません。")
         end
         return false
     end
     if not self:isConfigured() then
         if not opts.quiet then
-            self:showMessage("Koofrから書籍を更新:\n"
-                .. "メールアドレス、アプリパスワード、対象フォルダ、"
-                .. "保存先フォルダを設定してください。\n"
-                .. "ツール →「Koofrから書籍を更新」から設定できます。")
+            self:showMessage("未設定です。メールアドレス・"
+                .. "アプリパスワード・対象フォルダ・保存先を"
+                .. "設定してください。")
         end
         return false
     end
@@ -2506,8 +2501,8 @@ function KoofrSync:_syncImpl(opts)
     local ok_dir, dir_result = pcall(ensure_dir, state.local_root)
     if not ok_dir or not dir_result then
         if not opts.quiet then
-            self:showMessage("Koofrから書籍を更新:\n"
-                .. "保存先フォルダを作れません: " .. state.local_root
+            self:showMessage("保存先フォルダを作れません: "
+                .. state.local_root
                 .. (not ok_dir
                     and ("\n" .. tostring(dir_result)) or ""))
         end
@@ -3299,21 +3294,21 @@ function KoofrSync:_finish(state, timed_out)
             and state.downloaded == 0 and state.failed == 0
             and state.deferred == 0 then
         notify_finish_message(self,
-            "Koofrから書籍を更新: 変更はありませんでした", 3)
+            "Koofr更新: 変更なし", 3)
         return
     end
-    local lines = { "Koofrから書籍を更新" }
+    local lines = { "Koofr更新" }
     if state.wifi_note then
         lines[#lines + 1] = state.wifi_note
     elseif timed_out then
-        lines[#lines + 1] = "通信が進まないため中断しました。"
+        lines[#lines + 1] = "通信停滞で中断しました。"
     end
     lines[#lines + 1] = string.format(
         "確認 %d 冊 / 更新 %d 冊 / 変更なし %d 冊 / 失敗 %d 件",
         state.checked, state.downloaded, state.skipped, state.failed)
     if state.deferred and state.deferred > 0 then
         lines[#lines + 1] = string.format(
-            "開いているため後回し: %d 冊 (閉じた後の次回同期で取り込みます)",
+            "後回し（開いている本）: %d 冊",
             state.deferred)
     end
     if state.date_restore_failed and state.date_restore_failed > 0 then
@@ -3340,25 +3335,21 @@ end
 
 -- 対象フォルダ選択と接続診断で共通の補助取得。更新中・取得中・
 -- Wi-Fi OFF のガード、非同期取得の開始と失敗表示をまとめる。
--- opts: title, syncing_tail, start_text, show_fail_text,
+-- opts: title, start_text, show_fail_text,
 --       start_fail_text, log_name
 -- on_entries(entries, err) は取得結果の表示だけを担う。
 function KoofrSync:_auxList(rel, opts, on_entries)
     if shared.syncing then
-        self:showMessage(opts.title .. "\n更新中です。"
-            .. opts.syncing_tail)
+        self:showMessage(opts.title .. "\n更新中です。")
         return
     end
     if shared.aux_busy then
-        self:showMessage(opts.title .. "\n"
-            .. "取得中です。少し待ってからもう一度"
-            .. "実行してください。")
+        self:showMessage(opts.title .. "\n取得中です。")
         return
     end
     if wifi_state() == false then
-        self:showMessage(opts.title .. "\n"
-            .. "Wi-FiがOFFのため取得しません。\n"
-            .. "Wi-Fiに接続してからもう一度実行してください。")
+        self:showMessage(opts.title
+            .. "\nWi-Fi OFFのため取得しません。")
         return
     end
     shared.aux_busy = true
@@ -3392,8 +3383,7 @@ end
 function KoofrSync:browseRemote(rel)
     rel = (rel or ""):gsub("^/+", ""):gsub("/+$", "")
     self:_auxList(rel, {
-        title = "Koofrから書籍を更新:",
-        syncing_tail = "終わってから対象フォルダを選んでください。",
+        title = "Koofr更新:",
         start_text = "フォルダ一覧を取得しています…",
         show_fail_text = "フォルダ一覧の表示に失敗しました:",
         start_fail_text = "フォルダ一覧を取得できませんでした:",
@@ -3410,7 +3400,7 @@ function KoofrSync:browseRemote(rel)
                 .. (rel == "" and " (ルート)" or ""),
             callback = function()
                 self:setSetting("remote_folder", rel)
-                self:showMessage("対象フォルダを設定しました:\n/"
+                self:showMessage("対象フォルダ: /"
                     .. rel)
             end,
         }
@@ -3530,7 +3520,7 @@ function KoofrSync:chooseLocalFolder()
         show_files = false,
         onConfirm = function(path)
             self:setSetting("local_folder", path)
-            self:showMessage("保存先フォルダを設定しました:\n" .. path)
+            self:showMessage("保存先: " .. path)
         end,
     }
     UIManager:show(chooser)
@@ -3538,17 +3528,14 @@ end
 
 function KoofrSync:diagnose()
     self:_auxList("", {
-        title = "Koofrから書籍を更新: 診断",
-        syncing_tail = "終わってから診断してください。",
+        title = "Koofr更新: 診断",
         start_text = "接続を確認しています…",
-        show_fail_text = "Koofrから書籍を更新: 診断\n診断に失敗しました:",
-        start_fail_text = "Koofrから書籍を更新: 診断\n"
-            .. "接続確認を開始できませんでした:",
+        show_fail_text = "診断に失敗しました:",
+        start_fail_text = "接続確認を開始できませんでした:",
         log_name = "diagnose",
     }, function(entries, err)
         if not entries then
-            self:showMessage("Koofrから書籍を更新: 診断\n"
-                .. "ルート一覧の取得に失敗しました:\n"
+            self:showMessage("ルート一覧の取得に失敗しました:\n"
                 .. tostring(err))
             return
         end
@@ -3557,10 +3544,9 @@ function KoofrSync:diagnose()
             if e.is_dir then dirs = dirs + 1 else files = files + 1 end
         end
         self:showMessage(string.format(
-            "Koofrから書籍を更新: 診断\n"
-            .. "接続できました。ルート直下: フォルダ %d 件 / "
-            .. "ファイル %d 件\n"
-            .. "対象フォルダ: /%s\n保存先: %s",
+            "診断: 接続OK\n"
+            .. "フォルダ %d 件 / ファイル %d 件\n"
+            .. "対象: /%s\n保存先: %s",
             dirs, files,
             trim(self:getSetting("remote_folder", "(未設定)")),
             trim(self:getSetting("local_folder", "(未設定)"))))
@@ -3864,28 +3850,12 @@ function KoofrSync:addToMainMenu(menu_items)
                 text = "使い方",
                 callback = function()
                     self:showMessage(
-                        "1. KoofrのWebサイトで Preferences → Password"
-                        .. " → App passwords からアプリパスワードを"
-                        .. "生成します。\n"
-                        .. "2. メールアドレスとアプリパスワードを"
-                        .. "設定します。\n"
-                        .. "3. 対象フォルダを選びます (連携した"
-                        .. "Google Driveのフォルダが見える場合は"
-                        .. "それを選べます)。\n"
-                        .. "4. 保存先フォルダを選び、「今すぐ更新"
-                        .. "する」を実行します。\n\n"
-                        .. "更新の進み具合は上部メニューの更新マークのタブ先頭の「Koofr更新の状況」画面"
-                        .. "で確認できます。画面を閉じても更新は"
-                        .. "続きます。起動時の自動更新は1日1回までで、"
-                        .. "手動の「今すぐ更新する」はいつでも実行"
-                        .. "できます (手動で更新した日は自動更新を"
-                        .. "重ねません)。本を読んでいる間に実行した"
-                        .. "場合は裏で進み、結果は本を閉じた後に"
-                        .. "出ます (読書中は通知で中断しません)。"
-                        .. "開いている本の更新は閉じた後の次回同期"
-                        .. "で取り込みます。端末側のファイルは削除"
-                        .. "しません。アプリパスワードは設定"
-                        .. "ファイルに平文で保存されます。")
+                        "1. Koofrでアプリパスワードを生成\n"
+                        .. "2. メールアドレスとアプリパスワードを設定\n"
+                        .. "3. 対象フォルダを選ぶ（連携Driveも可）\n"
+                        .. "4. 保存先を選び「今すぐ更新する」\n"
+                        .. "端末側のファイルは削除しません。"
+                        .. "アプリパスワードは平文保存されます。")
                 end,
             },
         },

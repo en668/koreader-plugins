@@ -578,12 +578,8 @@ end
 -- 必須モジュールが読めていない場合は、ダミーのまま進めず明示して止める
 local function essential_ok()
     if #essential_errors == 0 then return true end
-    pcall(showInfo, "必須モジュールを読み込めなかったため、\n"
-        .. "このプラグインは使えません。\n"
-        .. "読み込みに失敗したモジュール: "
-        .. table.concat(essential_errors, ", ") .. "\n"
-        .. "KOReaderのバージョンが古いか、\n"
-        .. "プラグインのファイルが壊れている可能性があります。", 10)
+    pcall(showInfo, "プラグインを使えません。\n読み込み失敗: "
+        .. table.concat(essential_errors, ", "), 10)
     return false
 end
 
@@ -763,17 +759,13 @@ safe_call = function(fn, stage)
     if not ok then
         logger.warn("BookSearch: error at", stage, err)
         local lines = {
-            "表示中にエラーが発生しました。",
-            "段階: " .. (stage or "不明"),
+            "エラー（段階: " .. (stage or "不明") .. "）",
             truncate_middle(tostring(err), 300),
         }
         if #load_errors > 0 then
-            lines[#lines + 1] = "読み込みに失敗したモジュール: "
+            lines[#lines + 1] = "読み込み失敗: "
                 .. table.concat(load_errors, ", ")
         end
-        lines[#lines + 1] = "この画面の内容を教えてもらえると直せます。"
-        lines[#lines + 1] = "索引を再スキャンしても直らない場合は、"
-            .. "「索引を削除して作り直す」も試してください。"
         pcall(showInfo, table.concat(lines, "\n"), 10)
     end
     return ok
@@ -1024,13 +1016,12 @@ function ProgressReporter:text()
             self.done, self.total, self.unit, self:percent() or 0)
     else
         -- 総数がまだ分からない走査中は、見つかった冊数を出す
-        lines[#lines + 1] = string.format("%d %s見つかりました",
+        lines[#lines + 1] = string.format("%d %s",
             self.done, self.unit)
     end
     if self.label and self.label ~= "" then
         lines[#lines + 1] = self.label
     end
-    lines[#lines + 1] = "終わるまで画面は操作できません。"
     return table.concat(lines, "\n")
 end
 
@@ -1163,8 +1154,8 @@ function BookSearch:addCustomRoot()
     if not essential_ok() then return end
     local ok, PathChooser = pcall(require, "ui/widget/pathchooser")
     if not ok or not PathChooser then
-        showInfo("このKOReaderではフォルダ選択が使えません。\n"
-            .. "ホームフォルダを設定して使ってください。", 6)
+        showInfo("フォルダ選択が使えません。\n"
+            .. "ホームフォルダを設定してください。", 6)
         return
     end
     local start = G_reader_settings:readSetting("home_dir")
@@ -1181,14 +1172,14 @@ function BookSearch:addCustomRoot()
             local roots = self:customRoots()
             for _, existing in ipairs(roots) do
                 if canonical(existing) == canonical(dir) then
-                    showInfo("そのフォルダは既に対象に入っています。\n" .. dir, 4)
+                    showInfo("既に対象です:\n" .. dir, 4)
                     return
                 end
             end
             table.insert(roots, dir)
             G_reader_settings:saveSetting("booksearch_roots", roots)
-            showInfo("対象フォルダを追加しました。\n" .. dir
-                .. "\n索引を再スキャンすると反映されます。", 5)
+            showInfo("追加しました:\n" .. dir
+                .. "\n再スキャンで反映されます。", 5)
         end,
     }
     UIManager:show(chooser)
@@ -1198,19 +1189,16 @@ function BookSearch:clearCustomRoots()
     if not essential_ok() then return end
     local roots = self:customRoots()
     if #roots == 0 then
-        showInfo("追加した対象フォルダはありません。", 3)
+        showInfo("追加フォルダはありません。", 3)
         return
     end
     UIManager:show(ConfirmBox:new{
-        text = "追加した対象フォルダ（" .. #roots .. " 件）を\n"
-            .. "すべて解除しますか？\n"
-            .. "ホームフォルダと開いている本のフォルダは\n"
-            .. "引き続き対象になります。",
+        text = "追加フォルダ " .. #roots .. "件を解除しますか？\n"
+            .. "ホームと開いている本のフォルダは対象のままです。",
         ok_text = "解除する",
         ok_callback = function()
             G_reader_settings:saveSetting("booksearch_roots", {})
-            showInfo("追加した対象フォルダを解除しました。\n"
-                .. "索引を再スキャンすると反映されます。", 4)
+            showInfo("解除しました。再スキャンで反映されます。", 4)
         end,
     })
 end
@@ -1219,9 +1207,8 @@ function BookSearch:showRoots()
     if not essential_ok() then return end
     local roots = self:roots()
     if #roots == 0 then
-        showInfo("対象フォルダが決まっていません。\n"
-            .. "ホームフォルダを設定するか、\n"
-            .. "「対象フォルダを追加」で指定してください。", 6)
+        showInfo("対象フォルダ未設定です。\n"
+            .. "ホーム設定かフォルダ追加で指定してください。", 6)
         return
     end
     local lines = { "対象フォルダ:" }
@@ -1230,15 +1217,13 @@ function BookSearch:showRoots()
     end
     local index = self:loadIndex()
     if index then
-        table.insert(lines, "")
         table.insert(lines, string.format("索引: %d 冊", #index.books))
         if index.scanned_at then
             table.insert(lines, "最終スキャン: "
                 .. os.date("%Y-%m-%d %H:%M", index.scanned_at))
         end
     else
-        table.insert(lines, "")
-        table.insert(lines, "索引はまだ作られていません。")
+        table.insert(lines, "索引: なし")
     end
     showInfo(table.concat(lines, "\n"))
 end
@@ -1368,14 +1353,12 @@ end
 function BookSearch:confirmRebuildIndex()
     if not essential_ok() then return end
     if self._running then
-        showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
+        showInfo("スキャン実行中です。", 3)
         return
     end
     UIManager:show(ConfirmBox:new{
-        text = "索引ファイルを削除して、\n"
-            .. "まっさらな状態から作り直しますか？\n"
-            .. "本のファイル自体は消えません。\n"
-            .. "メタデータの再取得に時間がかかる場合があります。",
+        text = "索引を削除して作り直しますか？\n"
+            .. "本は消えません。時間がかかる場合があります。",
         ok_text = "削除して作り直す",
         ok_callback = function()
             safe_call(function()
@@ -1413,13 +1396,9 @@ function BookSearch:withIndex(callback)
         return
     end
     local text = (self._index_corrupt
-        and "索引ファイルが壊れているため、\n"
-            .. "作り直す必要があります。\n"
-            .. "対象フォルダを走査して索引を作り直しますか？\n"
-        or "本の索引がまだ作られていません。\n"
-            .. "対象フォルダを走査して索引を作りますか？\n")
-        .. "冊数が多いと時間がかかります。\n"
-        .. "実行中は画面を操作できません。"
+        and "索引が壊れています。作り直しますか？\n"
+        or "索引がありません。作りますか？\n")
+        .. "冊数が多いと時間がかかります。"
     UIManager:show(ConfirmBox:new{
         text = text,
         ok_text = "索引を作る",
@@ -1436,28 +1415,22 @@ end
 function BookSearch:confirmScan()
     if not essential_ok() then return end
     if self._running then
-        showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
+        showInfo("スキャン実行中です。", 3)
         return
     end
     local roots = self:roots()
     if #roots == 0 then
-        showInfo("対象フォルダが決まっていません。\n"
-            .. "ファイルブラウザでホームフォルダを設定するか、\n"
-            .. "「対象フォルダを追加」で指定してください。", 6)
+        showInfo("対象フォルダ未設定です。\n"
+            .. "ホーム設定かフォルダ追加で指定してください。", 6)
         return
     end
     local lines = {
-        "対象フォルダ配下の書籍を走査して、",
-        "著者・題名の索引を作り直します。",
-        "",
+        "索引を作り直しますか？",
         "対象フォルダ:",
     }
     for _, dir in ipairs(roots) do
         table.insert(lines, "・" .. dir)
     end
-    table.insert(lines, "")
-    table.insert(lines, "変わっていない本は前回の索引を使います。")
-    table.insert(lines, "実行中は画面を操作できません。")
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
         ok_text = "再スキャン",
@@ -1568,7 +1541,7 @@ local SCAN_SLICE_SECONDS = 0.05
 -- エラー時は実際のエラー文を表示する。
 function BookSearch:runScan(on_done)
     if self._running then
-        showInfo("スキャンを実行中です。終わるまでお待ちください。", 3)
+        showInfo("スキャン実行中です。", 3)
         if on_done then
             local ok_done, err_done = pcall(on_done, false)
             if not ok_done then
@@ -1610,9 +1583,8 @@ function BookSearch:runScan(on_done)
         if old_index and not self._index then
             self._index = old_index
         end
-        finish("スキャン中にエラーが発生しました。\n"
-            .. truncate_middle(tostring(err), 300) .. "\n"
-            .. "もう一度実行してください。", false, 10)
+        finish("スキャン失敗:\n"
+            .. truncate_middle(tostring(err), 300), false, 10)
     end
     local function guard(fn)
         return function(...)
@@ -1625,16 +1597,15 @@ function BookSearch:runScan(on_done)
     local ok_setup, setup_err = pcall(function()
         local roots = self:roots()
         if #roots == 0 then
-            finish("対象フォルダが決まっていません。\n"
-                .. "ホームフォルダを設定するか、\n"
-                .. "「対象フォルダを追加」で指定してください。", false, 6)
+            finish("対象フォルダ未設定です。\n"
+                .. "ホーム設定かフォルダ追加で指定してください。", false, 6)
             return
         end
         self._author_groups_cache = nil
         self:showInputShield()
         -- 総数は走査が終わるまで分からないので、まず総数なしで出す
-        progress = ProgressReporter:new("本の索引を作成中…", nil, "冊")
-        progress:update(0, "対象フォルダを走査中…", true)
+        progress = ProgressReporter:new("索引作成中…", nil, "冊")
+        progress:update(0, "走査中…", true)
 
         local phase = "prepare"
         -- 前回の索引 (パス → 項目)。サイズと更新日時が同じなら再利用。
@@ -1663,7 +1634,7 @@ function BookSearch:runScan(on_done)
         local function schedule()
             if finished then return end
             if not defer(guard(step)) then
-                fail("次の処理を予約できませんでした。")
+                fail("処理を続けられませんでした。")
             end
         end
 
@@ -1804,7 +1775,7 @@ function BookSearch:runScan(on_done)
                     now_seconds() + SCAN_SLICE_SECONDS)
                 progress:update(#files, current
                     and ("走査中: " .. truncate_middle(current.dir, 40))
-                    or "対象フォルダを走査中…")
+                    or "走査中…")
                 if not done then
                     schedule()
                     return
@@ -1814,7 +1785,7 @@ function BookSearch:runScan(on_done)
                 schedule()
             elseif phase == "sort" then
                 table.sort(files, function(a, b) return a.path < b.path end)
-                progress:setTotal(#files, "本の索引を作成中…")
+                progress:setTotal(#files, "索引作成中…")
                 if #files > 0 then
                     progress:update(0, filename_of(files[1].path), true)
                 end
@@ -1834,7 +1805,7 @@ function BookSearch:runScan(on_done)
                     return
                 end
                 phase = "save"
-                progress:update(#files, "索引を保存中…", true)
+                progress:update(#files, "保存中…", true)
                 schedule()
             elseif phase == "save" then
                 local ok_save, save_err = pcall(function()
@@ -1845,24 +1816,23 @@ function BookSearch:runScan(on_done)
                     if old_index and not self._index then
                         self._index = old_index
                     end
-                    finish("索引の保存に失敗しました。\n"
+                    finish("保存失敗:\n"
                         .. truncate_middle(tostring(save_err), 300),
                         false, 10)
                     return
                 end
                 local lines = {
-                    string.format("索引を作りました: %d 冊", #books),
-                    string.format("前回の索引を再利用: %d 冊", reused),
-                    string.format("メタデータを取得: %d 冊", fetched),
+                    string.format("索引を作りました（%d冊）", #books),
+                    string.format("再利用 %d冊 / 取得 %d冊",
+                        reused, fetched),
                 }
                 if filename_only > 0 then
                     table.insert(lines, string.format(
-                        "メタデータが取れずファイル名で表示: %d 冊",
-                        filename_only))
+                        "ファイル名のみ: %d冊", filename_only))
                 end
                 if truncated then
                     table.insert(lines,
-                        "※ 件数が多いため途中で打ち切りました。")
+                        "※多すぎるため打ち切りました。")
                 end
                 finish(table.concat(lines, "\n"), true)
             end
@@ -2955,7 +2925,7 @@ function BookSearch:showMoveDialog(book, position, total, do_move)
         end)
     end
     if not ButtonDialog then
-        showInfo("このKOReaderでは移動ダイアログが使えません。", 5)
+        showInfo("移動ダイアログが使えません。", 5)
         return
     end
     local dialog
@@ -3301,7 +3271,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
     offset = offset or 1
     opts = opts or {}
     if type(books) ~= "table" or #books == 0 then
-        showInfo("該当する本がありませんでした。", 4)
+        showInfo("該当する本はありません。", 4)
         return
     end
     local author_name = opts.author_name
@@ -3390,7 +3360,7 @@ function BookSearch:showBookList(title, books, back_state, offset, replace, opts
     end
     local total = #ordered
     if total == 0 then
-        showInfo("該当する本がありませんでした。", 4)
+        showInfo("該当する本はありません。", 4)
         return
     end
     if offset > total then offset = math.max(1, total - LIST_CHUNK + 1) end
@@ -3659,13 +3629,13 @@ function BookSearch:showAuthors(offset, replace, opts)
             self:_buildAuthorsList(offset, opts)
         if not list_title then
             if items_or_reason == "index" then
-                showInfo("索引が読み込めませんでした。\n"
+                showInfo("索引を読めません。\n"
                     .. "「索引を削除して作り直す」を試してください。", 6)
             elseif min_books and min_books > 1 then
                 showInfo(string.format(
                     "著書が%d冊以上ある著者はいません。", min_books), 5)
             else
-                showInfo("索引に本がありません。\n索引を再スキャンしてください。", 5)
+                showInfo("索引に本がありません。再スキャンしてください。", 5)
             end
             return
         end
@@ -3789,9 +3759,8 @@ function BookSearch:showSameAuthorBooks(file, book_props)
             end
             local names = BookSearch.splitAuthors(authors_text)
             if #names == 0 then
-                showInfo("この本の著者が分かりませんでした。\n"
-                    .. "メタデータに著者が無い本では使えません。\n"
-                    .. "索引を再スキャンすると直る場合があります。", 6)
+                showInfo("著者が分かりません。\n"
+                    .. "再スキャンで直る場合があります。", 6)
                 return
             end
             local fallback_book = indexed_book or {
@@ -3883,13 +3852,13 @@ function BookSearch:doSearch(query, field)
     safe_call(function()
         local index = self:loadIndex()
         if not index then
-            showInfo("索引が読み込めませんでした。\n"
+            showInfo("索引を読めません。\n"
                 .. "「索引を削除して作り直す」を試してください。", 6)
             return
         end
         local results = BookSearch.searchBooks(index.books, query, field)
         if #results == 0 then
-            showInfo(string.format("「%s」に該当する本が\nありませんでした。",
+            showInfo(string.format("「%s」は見つかりませんでした。",
                 truncate_middle(query, 40)), 4)
             return
         end
@@ -3972,7 +3941,7 @@ function BookSearch:endOfBookContext(current_path)
             BookSearch.nextInChain(chain, next_entry.path)
         if not following then
             defer(function()
-                showInfo("次の作品のファイルが見つかりませんでした。", 5)
+                showInfo("次の作品が見つかりません。", 5)
             end)
             return nil
         end
@@ -4279,9 +4248,9 @@ end
 
 function BookSearch:openBook(book)
     if type(book) ~= "table" or not is_file(book.path) then
-        showInfo("ファイルが見つかりません。\n"
+        showInfo("ファイルがありません:\n"
             .. truncate_middle(book and book.path or "", 80)
-            .. "\n索引を再スキャンしてください。", 6)
+            .. "\n再スキャンしてください。", 6)
         return
     end
     -- 先に一覧Menuを閉じ、次の描画タイミングで本を開く

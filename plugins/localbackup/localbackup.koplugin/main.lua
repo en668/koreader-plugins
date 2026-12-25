@@ -616,10 +616,8 @@ local function essential_error_text(scope, ...)
         end
     end
     if #failed == 0 then return nil end
-    return "必須モジュールを読み込めなかったため、"
-        .. scope .. "は使えません。\n"
-        .. "読み込みに失敗したモジュール: "
-        .. table.concat(failed, ", ")
+    return scope .. "は使えません（必須モジュール不足）。\n"
+        .. "失敗: " .. table.concat(failed, ", ")
 end
 
 function LocalBackup:essentialErrorText()
@@ -803,7 +801,7 @@ function LocalBackup:collectCategory(cat_id, progress)
             end
         else
             notes[#notes + 1] =
-                "ホームフォルダ未設定のため、.sdr は対象外です。"
+                "ホームフォルダ未設定: .sdrは対象外"
         end
     elseif cat_id == "booksearch" then
         -- 著者一覧・著書一覧の設定 (手動順、並び順モード、著者履歴)。
@@ -812,7 +810,7 @@ function LocalBackup:collectCategory(cat_id, progress)
                 data_dir .. "/settings/booksearch_order.lua",
                 "settings/booksearch_order.lua") then
             notes[#notes + 1] =
-                "検索プラグインの設定ファイルがまだありません。"
+                "検索プラグイン設定: なし"
         end
     elseif cat_id == "style" then
         prefix_walk("styletweaks")
@@ -834,7 +832,7 @@ function LocalBackup:collectCategory(cat_id, progress)
             end
         else
             notes[#notes + 1] =
-                "ホームフォルダ未設定のため、本は対象外です。"
+                "ホームフォルダ未設定: 本は対象外"
         end
     end
     return files, notes, cancelled
@@ -1389,8 +1387,7 @@ function LocalBackup:showProgress(label, force)
     self._progress_shown_at = now
     self:hideProgress()
     self._progress_dialog = InfoMessage:new{
-        text = label
-            .. "\n画面をタップすると中止できます。",
+        text = label .. "\nタップで中止",
         dismissable = false,
         modal = true,
     }
@@ -1604,8 +1601,7 @@ function LocalBackup:confirmAndBackup()
     if essential then showInfo(essential, 6) return end
     local selected = self:selectedCategories()
     if not any_category_selected(selected) then
-        showInfo("バックアップ対象が選ばれていません。\n"
-            .. "「バックアップ対象」から選んでください。", 5)
+        showInfo("バックアップ対象が選ばれていません。", 5)
         return
     end
     self:runWithProgress("対象ファイルを集めています…", function(progress)
@@ -1626,7 +1622,7 @@ function LocalBackup:confirmAndBackup()
             showInfo("バックアップ対象のファイルがありません。", 5)
             return
         end
-        local lines = { "この内容でバックアップしますか？", "" }
+        local lines = { "バックアップしますか？" }
         for _, group in ipairs(result.plan) do
             lines[#lines + 1] = string.format("・%s: %d件",
                 CATEGORY_BY_ID[group.cat].label, #group.files)
@@ -1663,11 +1659,11 @@ function LocalBackup:doBackup(selected)
             end
             G_reader_settings:saveSetting(SETTING_LAST_BACKUP, os.time())
             local text = string.format(
-                "バックアップが完了しました。\n%d件\n%s",
+                "バックアップ完了: %d件\n%s",
                 result.count, result.path)
             if result.deleted > 0 then
                 text = text .. string.format(
-                    "\n古いバックアップを%d件削除しました。", result.deleted)
+                    "\n古いバックアップ%d件を削除", result.deleted)
             end
             showInfo(text, 6)
         end)
@@ -1734,8 +1730,7 @@ function LocalBackup:prepareRestore(item)
             return
         end
         if #result.entries == 0 then
-            showInfo("このバックアップには復元できる"
-                .. "ファイルがありません。", 5)
+            showInfo("復元できるファイルがありません。", 5)
             return
         end
         self:showRestoreCategorySelect(item, result.present)
@@ -1785,10 +1780,9 @@ function LocalBackup:confirmRestore(item, selected)
         return
     end
     local text = string.format(
-        "%s のバックアップから復元しますか？\n\n項目: %s\n\n"
-        .. "現在のファイルは上書きされます。"
-        .. "復元前に現在の状態のスナップショットを自動で作るため、"
-        .. "あとから戻すこともできます。",
+        "%s から復元しますか？\n項目: %s\n"
+        .. "※現在のファイルは上書きされます"
+        .. "（復元前にスナップショットを作成）。",
         item.label, table.concat(labels, "、"))
     UIManager:show(ConfirmBox:new{
         text = text,
@@ -1806,7 +1800,7 @@ function LocalBackup:doRestore(item, selected)
             local snapshot_path, snapshot_err = self:createBackup(
                 selected, "snapshot", progress)
             if not snapshot_path then
-                return nil, "スナップショットを作れなかったため、"
+                return nil, "スナップショット作成に失敗し、"
                     .. "復元を中止しました。\n" .. tostring(snapshot_err)
             end
             progress("復元中…")
@@ -1828,8 +1822,8 @@ function LocalBackup:doRestore(item, selected)
         end, function(result, err, cancelled)
             if cancelled then
                 showInfo("復元を中止しました。\n"
-                    .. "途中まで戻したファイルがある場合は、"
-                    .. "復元前スナップショットから戻せます。", 8)
+                    .. "※途中まで戻した分はスナップショットから"
+                    .. "戻せます。", 8)
                 return
             end
             if err then
@@ -1837,13 +1831,12 @@ function LocalBackup:doRestore(item, selected)
                 return
             end
             local text = string.format(
-                "復元が完了しました。%d件を戻しました。\n"
-                .. "反映にはKOReaderの再起動が必要です。\n"
-                .. "今すぐ再起動しますか？",
+                "復元完了: %d件\n"
+                .. "反映には再起動が必要です。今すぐ再起動しますか？",
                 result.restored)
             if result.skipped > 0 then
                 text = text .. string.format(
-                    "\n※%d件は配置先が決められず戻せませんでした。",
+                    "\n※%d件は戻せませんでした。",
                     result.skipped)
             end
             UIManager:show(ConfirmBox:new{
@@ -1854,8 +1847,8 @@ function LocalBackup:doRestore(item, selected)
                     if UIManager.restartKOReader then
                         return UIManager:restartKOReader()
                     end
-                    showInfo("自動再起動できませんでした。\n"
-                        .. "KOReaderを手動で再起動してください。", 6)
+                    showInfo("自動再起動できませんでした。"
+                        .. "手動で再起動してください。", 6)
                 end,
             })
         end)
@@ -1907,8 +1900,7 @@ function LocalBackup:promptFolder()
             title = "保存先フォルダのパス",
             input = self:backupFolder() or "",
             input_hint = "/sdcard/koreader/backups",
-            description = "バックアップzipを保存するフォルダのパスを"
-                .. "入力してください。",
+            description = "保存先フォルダのパス",
             on_submit = function(path)
                 if path ~= "" then self:saveFolder(path) end
             end,
@@ -4164,30 +4156,24 @@ function LocalBackup:syncWithPeer(ip)
         local hint
         local err_text = tostring(connect_err)
         if classify_connect_error(connect_err) == "refused" then
-            hint = "そのIP・ポートでは待ち受けていませんでした。"
-                .. "相手側の受付画面がOK表示でも、IPが違う"
-                .. "(Wi-Fi候補でない)、受付の3分を過ぎた、"
-                .. "相手が別端末、といった場合にこうなります。"
-                .. "受付側のWi-Fi候補IPと残り時間を確認して"
-                .. "ください。"
+            hint = "相手が待ち受けていません。受付側の"
+                .. "Wi-Fi候補IPと残り時間（3分）を確認してください。"
         elseif classify_connect_error(connect_err) == "timeout" then
-            hint = "相手に届きませんでした。IPアドレスが合って"
-                .. "いるか、同じWi-Fi (同じSSID) か、VPNや"
-                .. "モバイル回線が邪魔していないか確認して"
-                .. "ください。ルーターのプライバシーセパレーター"
-                .. "が有効だと端末同士は通信できません。"
+            hint = "相手に届きません。IP・同じWi-Fiか"
+                .. "確認してください（VPN/モバイル回線/"
+                .. "プライバシーセパレーターが原因の場合あり）。"
         else
             hint = "相手側で「受付を開始」しているか、同じWi-Fiか"
                 .. "確認してください。"
         end
         local my_ip = self:localIP()
         if my_ip and not same_subnet24(my_ip, ip) then
-            hint = hint .. "\nこの端末のIP (" .. my_ip .. ") と"
-                .. "相手 (" .. ip .. ") が別セグメントのようです。"
+            hint = hint .. "\n※別セグメント: この端末 "
+                .. my_ip .. " / 相手 " .. ip
         end
         showInfo(string.format(
-            "相手に接続できませんでした。\n%s\n"
-            .. "宛先: %s:%d / 種類: %s / %.1f秒 / %s",
+            "接続できませんでした。\n%s\n"
+            .. "宛先: %s:%d / %s / %.1f秒 / %s",
             hint, ip, SYNC_PORT,
             classify_connect_error(connect_err),
             connect_elapsed, err_text), 10)
@@ -4230,83 +4216,73 @@ end
 
 function LocalBackup:showSyncResult(peer_name, stats)
     local lines = {
-        "同期が終わりました。",
+        "同期完了",
         "相手: " .. tostring(peer_name or "不明"),
-        string.format("読書位置: 全%d冊（この端末へ適用 %d冊、"
-            .. "対象外 %d冊）",
+        string.format("読書位置: 全%d冊（適用%d／対象外%d）",
             stats.positions_total, stats.positions_applied,
             stats.positions_skipped),
-        string.format("著者・著書一覧設定: 著者%d件を統合",
+        string.format("著者・著書一覧: 著者%d件を統合",
             stats.bs_stats and stats.bs_stats.authors or 0),
-        string.format("読書履歴: 全%d冊（この端末の履歴 %d冊、"
-            .. "新規/更新 %d冊、ファイルなし（削除済表示） %d冊、"
-            .. "対象外 %d冊）",
+        string.format("読書履歴: 全%d冊（既存%d／新規・更新%d／"
+            .. "ファイルなし%d／対象外%d）",
             stats.history_total or 0,
             stats.history_detail and stats.history_detail.kept or 0,
             stats.history_applied or 0,
             stats.history_detail
                 and stats.history_detail.missing_file or 0,
             stats.history_skipped or 0),
-        string.format("読書統計: 全%d件（追加 %d件、重複 %d件）",
+        string.format("読書統計: 全%d件（追加%d／重複%d）",
             stats.stats_total or 0, stats.stats_inserted or 0,
             stats.stats_existing or 0),
     }
     if stats.history_detail
             and stats.history_detail.truncated > 0 then
         lines[#lines + 1] = string.format(
-            "履歴の上限（%d冊）を超えた古い%d冊は入りませんでした。"
-            .. "履歴の表示件数を増やすと揃います。",
+            "※履歴上限（%d冊）超過の古い%d冊は未取込"
+            .. "（表示件数を増やすと揃います）",
             stats.history_detail.limit or 0,
             stats.history_detail.truncated)
     end
     if stats.history_detail
             and (stats.history_detail.duplicates_cleaned or 0) > 0 then
         lines[#lines + 1] = string.format(
-            "同じ本の重複履歴 %d件を掃除しました"
-            .. "（「削除済」表示との重複を含む）。",
+            "重複履歴%d件を掃除しました。",
             stats.history_detail.duplicates_cleaned)
     end
     if stats.history_detail
             and (stats.history_detail.rematched or 0) > 0 then
         lines[#lines + 1] = string.format(
-            "「削除済」だった履歴 %d冊を実ファイルへ付け替えました。",
+            "「削除済」履歴%d冊を実ファイルへ付け替えました。",
             stats.history_detail.rematched)
     end
     if stats.history_detail
             and (stats.history_detail.missing_skipped or 0) > 0 then
         lines[#lines + 1] = string.format(
-            "ファイルが見つからない %d冊は履歴に入れていません"
-            .. "（設定による）。冊数はその分揃いません。",
+            "※ファイルなし%d冊は履歴に入れていません（設定による）。",
             stats.history_detail.missing_skipped)
     elseif stats.history_detail
             and (stats.history_detail.missing_file or 0) > 0 then
-        lines[#lines + 1] = "ファイルが見つからない本は「削除済」"
-            .. "表示で履歴に残しています。Wi-Fi同期メニューの"
-            .. "「ファイルが無い本も履歴に残す」を切ると、"
-            .. "次回同期で削除済表示は消えます（冊数は揃わなくなります）。"
+        lines[#lines + 1] = "※ファイルなしの本は「削除済」で"
+            .. "履歴に残しています。"
     end
     if stats.history_detail
             and stats.history_detail.autoremove_missing
             and stats.history_detail.missing_file > 0 then
-        lines[#lines + 1] = "「削除された項目を履歴から自動で除く」"
-            .. "設定が有効なため、ファイルなしの履歴は再起動時に"
-            .. "消える場合があります。"
+        lines[#lines + 1] = "※自動削除設定のため、ファイルなし"
+            .. "履歴は再起動時に消える場合があります。"
     end
     if stats.stats_ok == false then
         lines[#lines + 1] = "読書統計は同期できませんでした: "
             .. tostring(stats.stats_err)
     end
     if stats.stats_truncated then
-        lines[#lines + 1] = "読書統計が多いため、"
-            .. "新しい分だけ同期しました。"
+        lines[#lines + 1] = "※読書統計は新しい分だけ同期しました。"
     end
     if not stats.booksearch_ok then
         lines[#lines + 1] = "設定の保存に失敗: "
             .. tostring(stats.booksearch_err)
     end
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = "履歴・統計・著者一覧の表示へ反映するには、"
-        .. "KOReaderの再起動が必要な場合があります。"
+    lines[#lines + 1] = "※反映には再起動が必要な場合があります。"
     showInfo(table.concat(lines, "\n"), 10)
 end
 
@@ -4330,15 +4306,15 @@ function LocalBackup:startReceiving()
     local ok, bind_err = server:bind("0.0.0.0", SYNC_PORT)
     if not ok then
         server:close()
-        showInfo("受付を開始できませんでした (TCP待ち受け失敗)。\n"
+        showInfo("受付を開始できませんでした。\n"
             .. tostring(bind_err or err) .. "\n"
-            .. "KOReaderを再起動してからもう一度試してください。", 10)
+            .. "再起動して試してください。", 10)
         return
     end
     local listen_ok, listen_err = server:listen(5)
     if not listen_ok then
         server:close()
-        showInfo("受付を開始できませんでした (listen失敗)。\n"
+        showInfo("受付を開始できませんでした。\n"
             .. tostring(listen_err), 10)
         return
     end
@@ -4412,43 +4388,36 @@ function LocalBackup:startReceiving()
             has_private = true
             ip_lines[#ip_lines + 1] = ip .. " (Wi-Fi候補)"
         else
-            ip_lines[#ip_lines + 1] = ip
-                .. " (Wi-Fi以外かも: モバイル回線/VPN等)"
+            ip_lines[#ip_lines + 1] = ip .. " (Wi-Fi以外かも)"
         end
     end
     if #ip_lines == 0 then ip_lines[1] = "不明" end
     local warning = ""
     if not has_private then
-        warning = "\n※Wi-FiらしいIPが見つかりません。"
-            .. "Wi-Fiに接続されているか、VPNやモバイル回線が"
-            .. "優先されていないか確認してください。"
+        warning = "\n※Wi-FiらしいIPがありません。"
+            .. "Wi-Fi接続・VPN/モバイル回線を確認してください。"
     end
     if not self_test_ok then
-        warning = warning .. "\n※自己接続テストに失敗しました ("
+        warning = warning .. "\n※自己接続テスト失敗 ("
             .. tostring(self_test_err) .. ")。"
-            .. "IPv4で待ち受けできていない可能性があります。"
-            .. "KOReaderを完全終了して再起動し、もう一度"
-            .. "受付を開始してください。"
+            .. "再起動して受付し直してください。"
     end
     if not udp_ok then
-        warning = warning .. "\n※自動発見用UDPの待ち受けに"
-            .. "失敗しました (" .. tostring(udp_err) .. ")。"
-            .. "相手側ではIPアドレス直接入力を使ってください。"
+        warning = warning .. "\n※自動発見UDP失敗 ("
+            .. tostring(udp_err) .. ")。"
+            .. "相手はIP直接入力を使ってください。"
     end
     local dialog
     dialog = ConfirmBox:new{
         text = string.format(
-            "同期の受付中です。\n\n"
-            .. "この端末: %s\nIPアドレス:\n%s\n"
-            .. "ポート: %d (TCP待ち受け: %s / 自動発見UDP: %s)\n"
-            .. "ペアリングコード: %s\n\n"
-            .. "もう一方の端末で「同期相手を探して同期」を"
-            .. "実行してください。見つからない場合は上の"
-            .. "Wi-Fi候補のIPを直接入力してください。\n"
-            .. "3分で自動的に受付を終了します。%s",
+            "同期の受付中（3分で終了）\n"
+            .. "この端末: %s\nIP:\n%s\n"
+            .. "ポート: %d (TCP: %s / UDP: %s)\n"
+            .. "ペアリングコード: %s\n"
+            .. "相手で「同期相手を探して同期」を実行してください。%s",
             self:deviceName(), table.concat(ip_lines, "\n"),
             bound_port,
-            self_test_ok and "OK (自己接続確認済み)" or "要確認",
+            self_test_ok and "OK" or "要確認",
             udp_ok and "OK" or "失敗",
             self:pairingCode(), warning),
         ok_text = "受付をやめる",
@@ -4460,9 +4429,9 @@ function LocalBackup:startReceiving()
         cancel_callback = function()
             -- 閉じても受付は続く (ポーリングは止めない)
             self._receive_dialog = nil
-            showInfo("受付は続いています (残り約"
+            showInfo("受付は続いています（残り約"
                 .. math.max(0, (self._receive_deadline or 0)
-                    - os.time()) .. "秒)。", 4)
+                    - os.time()) .. "秒）", 4)
         end,
     }
     self._receive_dialog = dialog
@@ -4508,8 +4477,8 @@ function LocalBackup:pollReceiving()
         end
         if not self._poll_error_shown then
             self._poll_error_shown = true
-            showInfo("受付中にエラーが起きましたが、受付は"
-                .. "続けています。\n" .. tostring(err), 8)
+            showInfo("受付中にエラー（受付は継続中）。\n"
+                .. tostring(err), 8)
         end
     end
     if self._server and UIManager.scheduleIn then
@@ -4669,8 +4638,7 @@ end
 function LocalBackup:findAndSync()
     local essential = self:syncEssentialErrorText()
     if essential then showInfo(essential, 6) return end
-    showInfo("同期相手を探しています…\n"
-        .. "相手側で「受付を開始」したまま待ってください。", 8)
+    showInfo("同期相手を探しています…", 8)
     pcall(function() UIManager:forceRePaint() end)
     local peers, diag = self:discoverPeers(12)
     if #peers == 0 then
@@ -4681,29 +4649,21 @@ function LocalBackup:findAndSync()
         end
         local lines = {
             "相手が見つかりませんでした。",
-            "",
-            "確認してください:",
-            "・相手側で「受付を開始」して3分以内か",
-            "・両端末が同じWi-Fi (同じSSID) か",
-            "・VPN (AdGuard等) やモバイル回線が優先されて"
-                .. "いないか (一時的に切るとつながる場合あり)",
-            "・ルーターのプライバシーセパレーターが無効か",
-            "※ペアリングコードの不一致では「見つからない」"
-                .. "にはなりません (接続後の確認です)。",
-            "",
+            "確認: 相手が受付中（3分以内）／同じWi-Fi／"
+                .. "VPN・モバイル回線が優先されていないか／"
+                .. "プライバシーセパレーター無効",
             "この端末のIP: " .. (#my_ips > 0
                 and table.concat(my_ips, ", ") or "不明"),
         }
         if not has_private then
-            lines[#lines + 1] = "※Wi-FiらしいIPがありません。"
-                .. "この端末がモバイル回線/VPN経由になって"
-                .. "いる可能性があります。"
+            lines[#lines + 1] = "※Wi-FiらしいIPがありません"
+                .. "（モバイル回線/VPN経由かも）。"
         end
         if diag then
             lines[#lines + 1] = string.format(
-                "診断: %.1f秒探して、UDP発見要求をブロードキャスト"
-                .. "%d件/ユニキャスト%d件送信 (送信失敗%d件%s)、"
-                .. "受信%d件 (うち対象外%d件)、待ち受けポート%s",
+                "診断: %.1f秒 / UDP送信 ブロードキャスト%d・"
+                .. "ユニキャスト%d（失敗%d%s）/ 受信%d（対象外%d）"
+                .. " / ポート%s",
                 diag.elapsed or 0, diag.sent_broadcast or 0,
                 diag.sent_unicast or 0, diag.send_errors or 0,
                 diag.first_send_error
@@ -4720,18 +4680,7 @@ function LocalBackup:findAndSync()
                 lines[#lines + 1] = "UDPオプション: "
                     .. diag.udp_options
             end
-            lines[#lines + 1] = "※IPアドレス末尾の桁数"
-                .. " (83と243など) は関係ありません。"
-                .. "192.168.0.〜同士なら同じ範囲です。"
-            lines[#lines + 1] = "受信0件なら発見要求が相手に"
-                .. "届いていないか、応答が戻っていません。"
-                .. "受付側の「状態・説明を表示」で発見要求の"
-                .. "件数を確認してください (0件なら届いていない、"
-                .. "増えていれば応答が戻っていない)。"
         end
-        lines[#lines + 1] = ""
-        lines[#lines + 1] = "受付側の画面に表示されたWi-Fi候補の"
-            .. "IPアドレスを直接入力しても同期できます。"
         UIManager:show(ConfirmBox:new{
             text = table.concat(lines, "\n"),
             ok_text = "IPアドレスを直接入力",
@@ -4761,9 +4710,7 @@ function LocalBackup:promptPeerIP()
         input = G_reader_settings:readSetting(
             SETTING_SYNC_LAST_PEER) or "",
         input_hint = "192.168.1.10",
-        description = "受付中の相手端末に表示された"
-            .. "Wi-Fi候補のIPアドレス (192.168.〜等) を"
-            .. "入力してください。",
+        description = "受付中の相手に表示されたIPアドレス",
         ok_text = "同期する",
         on_submit = function(ip)
             if ip:match("^%d+%.%d+%.%d+%.%d+$") then
@@ -4780,8 +4727,7 @@ function LocalBackup:promptCode()
         title = "ペアリングコード",
         input = self:pairingCode(),
         input_hint = "6桁の数字",
-        description = "両方の端末で同じ4〜8桁の数字を"
-            .. "設定してください。",
+        description = "両端末で同じ4〜8桁の数字",
         on_submit = function(code)
             if valid_code(code) then
                 G_reader_settings:saveSetting(
@@ -4798,7 +4744,7 @@ function LocalBackup:promptDeviceName()
     prompt_text{
         title = "この端末の名前",
         input = self:deviceName(),
-        description = "相手を探したときに表示される名前です。",
+        description = "相手を探したときに表示される名前",
         on_submit = function(name)
             if name ~= "" then
                 G_reader_settings:saveSetting(
@@ -4917,7 +4863,7 @@ function LocalBackup:checkReminder()
         local ok = pcall(function()
             UIManager:show(ConfirmBox:new{
                 text = string.format(
-                    "前回のバックアップから%d日以上経っています。\n"
+                    "前回から%d日以上経っています。\n"
                     .. "今すぐバックアップしますか？", current_days),
                 ok_text = "今すぐバックアップ",
                 cancel_text = "後で",
@@ -5010,10 +4956,10 @@ function LocalBackup:runAutoBackup()
                 return
             end
             G_reader_settings:saveSetting(SETTING_LAST_BACKUP, os.time())
-            local text = "自動バックアップが完了しました。"
+            local text = "自動バックアップ完了"
             if result.deleted > 0 then
                 text = text .. string.format(
-                    "\n古いバックアップを%d件削除しました。",
+                    "\n古いバックアップ%d件を削除",
                     result.deleted)
             end
             -- 読書中なら完了通知は本を閉じた後まで保留する
@@ -5230,13 +5176,9 @@ function LocalBackup:addToMainMenu(menu_items)
                             local enabled = not self:autoDailyEnabled()
                             self:setAutoDailyEnabled(enabled)
                             showInfo(enabled
-                                and "1日1回の自動バックアップを"
-                                    .. "オンにしました。\n"
-                                    .. "次回起動時から、その日まだ"
-                                    .. "バックアップが無ければ自動で"
-                                    .. "取ります。"
-                                or "1日1回の自動バックアップを"
-                                    .. "オフにしました。", 4)
+                                and "自動バックアップをオンにしました"
+                                    .. "（次回起動時から）。"
+                                or "自動バックアップをオフにしました。", 4)
                         end,
                         keep_menu_open = true,
                     },
