@@ -77,10 +77,14 @@ Koofrに連携したGoogle DriveのフォルダがWebDAVのルート
      失敗しても元のファイルは壊れない。
   4. 端末側のファイルは削除しない (クラウド側で消えても残る)。
   5. 本を読んでいる間 (読書画面から実行、または起動時自動更新) は
-    バックグラウンドで動作し、状況画面は開かず完了時だけ短く
-    通知する。現在開いている本が更新対象の場合は、読書位置を
-    壊さないため置き換えを後回しにし、次回同期 (本を閉じた後)
-    で取り込む。
+    バックグラウンドで動作し、状況画面は開かない。読書を中断
+    しないため、同期完了・失敗の通知が読書中に来たら保留し、
+    本を閉じてファイルブラウザへ戻った後に少し遅らせて表示する
+    (次の本を開いていたらさらに保留する。状況画面を開いている
+    場合は従来どおり通知しない)。手動操作への即時エラー表示
+    (Wi-Fi OFF等) は従来どおりその場で出す。現在開いている本が
+    更新対象の場合は、読書位置を壊さないため置き換えを後回しに
+    し、次回同期 (本を閉じた後) で取り込む。
   6. 通信が長時間進まない場合は無応答タイムアウトと
     ウォッチドッグで中断し、ロックを必ず解除する。
 
@@ -222,6 +226,10 @@ local shared = {
     aux_busy = false, -- 対象フォルダ選択/接続診断の取得中
     aux_req = nil,
     open_path = nil, -- 現在開いている本 (読書画面のinitで更新)
+    reading = false, -- 読書中か (init/onReaderReady/onCloseDocumentで更新)
+    pending_message = nil, -- 読書中に保留した完了・失敗通知 {text, timeout}
+    pending_scheduled = false,
+    instance = nil, -- 最新のインスタンス (保留通知の表示用)
     icon_name = nil, -- ⟲アイコンの判定結果 (メニュー構築で再判定しない)
     checkpoint_loaded = false, -- 前回記録の読み込みは1起動1回
     last_status_refresh = 0,
@@ -512,6 +520,70 @@ local function schedule(delay, fn)
         logger.warn("KoofrSync: UIManager.scheduleIn unavailable")
     end
     return false
+end
+
+-- 読書中判定。init時にui.documentがあれば読書中、onReaderReadyで
+-- 読書中、onCloseDocumentとファイルブラウザ側initで読書中で
+-- なくなる。既存のshared.open_pathも併せて見る (閉じた本と
+-- 開いている本がずれた場合に、読書中の通知を誤って出さないため)。
+local function is_reading()
+    return shared.reading or shared.open_path ~= nil
+end
+
+-- 本を閉じた直後は画面遷移中なので、少し遅らせてから表示する。
+-- 表示直前に読書中でないことを再確認し、次の本を開いていたら
+-- 保留を続ける。
+local DEFERRED_MESSAGE_DELAY_SECONDS = 3
+
+-- 保留中の完了・失敗通知を出す試み。状況画面を開いている場合は
+-- そこで結果が見えるため、保留分も出さずに捨てる。scheduleInが
+-- 無い/失敗した場合は保留したままにし、allow_directの時
+-- (ファイルブラウザ側init) だけその場で表示する。
+local function flush_pending_message(allow_direct)
+    if is_reading() or not shared.pending_message
+            or shared.pending_scheduled then
+        return
+    end
+    if shared.status_menu then
+        shared.pending_message = nil
+        return
+    end
+    local function show_pending()
+        if is_reading() or not shared.pending_message then return end
+        if shared.status_menu then
+            shared.pending_message = nil
+            return
+        end
+        local msg = shared.pending_message
+        shared.pending_message = nil
+        local inst = shared.instance
+        if inst and inst.showMessage then
+            inst:showMessage(msg.text, msg.timeout)
+        end
+    end
+    shared.pending_scheduled = true
+    if schedule(DEFERRED_MESSAGE_DELAY_SECONDS, function()
+            shared.pending_scheduled = false
+            show_pending()
+        end) then
+        return
+    end
+    shared.pending_scheduled = false
+    if allow_direct then show_pending() end
+end
+
+-- 同期完了・失敗の通知用 (_finishから)。読書中なら保留し、
+-- 本を閉じた後にflush_pending_messageで表示する。読書中で
+-- なければ従来どおりその場で表示する。手動操作への即時エラー
+-- 表示はここを通さず、従来どおりshowMessageを直接使う。
+local function notify_finish_message(self, text, timeout)
+    if self then shared.instance = self end
+    if is_reading() then
+        -- 最新の結果だけ残す (古い通知を重ねて出さない)。
+        shared.pending_message = { text = text, timeout = timeout }
+        return
+    end
+    self:showMessage(text, timeout)
 end
 
 ----------------------------------------------------------------------
@@ -1635,7 +1707,7 @@ local PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
 
 function KoofrSync:authHeaders(extra)
     local headers = {
-        ["User-Agent"] = "KOReader-KoofrSync/0.6.12",
+        ["User-Agent"] = "KOReader-KoofrSync/0.6.13",
         ["Authorization"] = "Basic " .. base64(
             trim(self:getSetting("email", "")) .. ":"
             .. trim(self:getSetting("password", ""))),
@@ -2409,8 +2481,8 @@ function KoofrSync:_syncImpl(opts)
         serial_lock = false, -- 順番待ちロック保持中か
         serial_lock_pending = false, -- 他者保持中で空き待ちか
         serial_lock_next_try = 0,
-        -- 読書中または自動実行はバックグラウンド: 状況画面を開かず
-        -- 完了時だけ短く通知する
+        -- 読書中または自動実行はバックグラウンド: 状況画面を開かず、
+        -- 完了・失敗の通知は読書中なら本を閉じた後まで保留する
         background = opts.quiet
             or (self.ui ~= nil and self.ui.document ~= nil),
         deferred = 0,
@@ -3217,7 +3289,8 @@ function KoofrSync:_finish(state, timed_out)
         end)
     end
     -- 状況画面を開いている場合はそこで結果が見えるため通知しない。
-    -- 自動実行で変化が無ければ無表示。読書中は完了時だけ短く通知。
+    -- 自動実行で変化が無ければ無表示。読書中は通知を保留し、
+    -- 本を閉じた後に表示する (notify_finish_message)。
     if shared.status_menu then return end
     if state.quiet and state.downloaded == 0 and state.failed == 0 then
         return
@@ -3225,7 +3298,8 @@ function KoofrSync:_finish(state, timed_out)
     if state.background and not state.quiet
             and state.downloaded == 0 and state.failed == 0
             and state.deferred == 0 then
-        self:showMessage("Koofrから書籍を更新: 変更はありませんでした", 3)
+        notify_finish_message(self,
+            "Koofrから書籍を更新: 変更はありませんでした", 3)
         return
     end
     local lines = { "Koofrから書籍を更新" }
@@ -3257,7 +3331,7 @@ function KoofrSync:_finish(state, timed_out)
     if state.first_error then
         lines[#lines + 1] = "最初のエラー: " .. state.first_error
     end
-    self:showMessage(table.concat(lines, "\n"), 5)
+    notify_finish_message(self, table.concat(lines, "\n"), 5)
 end
 
 ----------------------------------------------------------------------
@@ -3806,7 +3880,8 @@ function KoofrSync:addToMainMenu(menu_items)
                         .. "手動の「今すぐ更新する」はいつでも実行"
                         .. "できます (手動で更新した日は自動更新を"
                         .. "重ねません)。本を読んでいる間に実行した"
-                        .. "場合は裏で進み、完了時だけ結果が出ます。"
+                        .. "場合は裏で進み、結果は本を閉じた後に"
+                        .. "出ます (読書中は通知で中断しません)。"
                         .. "開いている本の更新は閉じた後の次回同期"
                         .. "で取り込みます。端末側のファイルは削除"
                         .. "しません。アプリパスワードは設定"
@@ -3818,14 +3893,19 @@ function KoofrSync:addToMainMenu(menu_items)
 end
 
 function KoofrSync:init()
+    shared.instance = self
     pcall(function() self:_loadCheckpointOnce() end)
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
-    if self.ui and self.ui.document and self.ui.document.file then
-        shared.open_path = self.ui.document.file
+    if self.ui and self.ui.document then
+        shared.reading = true
+        if self.ui.document.file then
+            shared.open_path = self.ui.document.file
+        end
     elseif self.ui and self.ui.file_chooser then
         -- ファイルマネージャ側のinitは本を閉じて戻った時なので、
         -- 開いている本の記録を消す (古い記録で後回し続けない)。
+        shared.reading = false
         shared.open_path = nil
     end
     if self.ui and self.ui.menu
@@ -3989,14 +4069,31 @@ function KoofrSync:init()
             shared.auto_scheduled = true
         end
     end
+    -- 読書中に保留した完了・失敗通知があれば、ファイルブラウザへ
+    -- 戻ったここで表示を試みる (少し遅らせて再確認する)。
+    if self.ui and self.ui.file_chooser and not self.ui.document then
+        flush_pending_message(true)
+    end
+end
+
+function KoofrSync:onReaderReady()
+    shared.instance = self
+    shared.reading = true
+    if self.ui and self.ui.document and self.ui.document.file then
+        shared.open_path = self.ui.document.file
+    end
 end
 
 function KoofrSync:onCloseDocument()
+    shared.reading = false
     local file = self.ui and self.ui.document
         and self.ui.document.file
     if file and shared.open_path == file then
         shared.open_path = nil
     end
+    -- 本を閉じた後、少し遅らせて保留通知を出す。次の本を
+    -- 開いていたら表示直前の再確認で保留が続く。
+    flush_pending_message(false)
 end
 
 -- スタブ検証用に内部関数を公開する
@@ -4032,6 +4129,10 @@ KoofrSync._internals = {
     backup_tmp_active = backup_tmp_active,
     shared = shared,
     schedule = schedule,
+    is_reading = is_reading,
+    flush_pending_message = flush_pending_message,
+    notify_finish_message = notify_finish_message,
+    deferred_message_delay_seconds = DEFERRED_MESSAGE_DELAY_SECONDS,
     normalized_path = normalized_path,
     install_tab_icon = install_tab_icon,
     save_checkpoint_table = save_checkpoint_table,

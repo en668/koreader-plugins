@@ -34,7 +34,12 @@ URLを設定しなくてもそのまま更新を確認できる。保存済み�
   できるよう記録する)。確認間隔は毎起動 / 1日1回 / 1週間1回から
   選べ、自動確認自体をオフにもできる。未導入プラグインは自動確認
   では勝手に入れず、新しく公開されたものがある場合だけ1回知らせる。
-  導入は手動の「更新を確認する」の一覧から選んで行う。
+  導入は手動の「更新を確認する」の一覧から選んで行う。読書を
+  中断しないため、結果表示 (新しいプラグインの通知と「まとめて
+  更新しますか？」) が読書中に来たら保留し、本を閉じてファイル
+  ブラウザへ戻った後に少し遅らせて表示する (次の本を開いていたら
+  さらに保留する)。手動の更新確認・インストール確認・進捗・
+  再起動確認は従来どおりその場で表示する。
 
 起動時の自動処理の直列化:
   自動確認は、自動バックアップの完了待ちに加え、共通ロック
@@ -290,6 +295,24 @@ local auto_check_state = { scheduled = false, done = false,
 local cancel_auto_check
 local plugin_init_at = os.time()
 
+-- 読書中判定と、自動確認の結果表示の保留。ファイルマネージャと
+-- 読書画面でインスタンスが別々に作られるためモジュール共有にする。
+-- init時にui.documentがあれば読書中、onReaderReadyで読書中、
+-- onCloseDocumentとファイルブラウザ側initで読書中でなくなる。
+-- open_pathも併せて見る (閉じた本と開いている本がずれた場合に、
+-- 読書中の表示を誤って出さないため)。
+local reading_state = {
+    reading = false,
+    open_path = nil,
+    pending = nil, -- 読書中に保留した表示 (関数1件だけ)
+    pending_scheduled = false,
+    instance = nil, -- 最新のインスタンス (保留表示からの更新実行用)
+}
+-- 本を閉じた直後は画面遷移中なので、少し遅らせてから表示する。
+-- 表示直前に読書中でないことを再確認し、次の本を開いていたら
+-- 保留を続ける。
+local DEFERRED_SHOW_DELAY_SECONDS = 3
+
 -- 未設定時の既定の更新元。ユーザーがURLを保存している場合は
 -- 保存済みURLを優先する。
 local DEFAULT_MANIFEST_URL =
@@ -312,6 +335,66 @@ local function showInfo(text, timeout)
         text = text,
         timeout = timeout or 4,
     })
+end
+
+local function is_reading()
+    return reading_state.reading or reading_state.open_path ~= nil
+end
+
+-- 保留中の表示を出す試み。読書中でなければ少し遅らせて予約し、
+-- 表示直前に読書中でないことを再確認する (遅らせている間に
+-- 次の本を開いたら保留を続ける)。scheduleInが無い/失敗した
+-- 場合は保留したままにし、allow_directの時 (ファイルブラウザ側
+-- init) だけその場で表示する。
+local function flush_deferred_show(allow_direct)
+    if is_reading() or not reading_state.pending
+            or reading_state.pending_scheduled then
+        return
+    end
+    if UIManager.scheduleIn then
+        reading_state.pending_scheduled = true
+        local ok, err = pcall(UIManager.scheduleIn, UIManager,
+            DEFERRED_SHOW_DELAY_SECONDS, function()
+                reading_state.pending_scheduled = false
+                if is_reading() or not reading_state.pending then
+                    return
+                end
+                local fn = reading_state.pending
+                reading_state.pending = nil
+                local ok_show, show_err = pcall(fn)
+                if not ok_show then
+                    logger.warn("PluginUpdater: deferred show failed:",
+                        tostring(show_err))
+                end
+            end)
+        if ok then return end
+        reading_state.pending_scheduled = false
+        logger.warn("PluginUpdater: scheduleIn failed:", tostring(err))
+    end
+    if allow_direct and not is_reading() and reading_state.pending then
+        local fn = reading_state.pending
+        reading_state.pending = nil
+        local ok_show, show_err = pcall(fn)
+        if not ok_show then
+            logger.warn("PluginUpdater: deferred show failed:",
+                tostring(show_err))
+        end
+    end
+end
+
+-- 自動確認の結果表示用。読書中なら保留し、本を閉じた後に
+-- flush_deferred_showで表示する。読書中でなければ従来どおり
+-- その場で表示する。
+local function defer_until_not_reading(fn)
+    if is_reading() then
+        reading_state.pending = fn
+        return
+    end
+    fn()
+end
+
+local function clear_deferred_show()
+    reading_state.pending = nil
 end
 
 -- 入口はツール配下。順序テーブルへの差し込みは、ユーザー設定で
@@ -2209,6 +2292,18 @@ function PluginUpdater:fetchManifestAsync(source, progress, fetch_opts, on_done)
 end
 
 function PluginUpdater:init()
+    reading_state.instance = self
+    if self.ui and self.ui.document then
+        reading_state.reading = true
+        if self.ui.document.file then
+            reading_state.open_path = self.ui.document.file
+        end
+    elseif self.ui and self.ui.file_chooser then
+        -- ファイルブラウザ側のinitは本を閉じて戻った時なので、
+        -- 読書中の記録を消す。
+        reading_state.reading = false
+        reading_state.open_path = nil
+    end
     pcall(function() self:cleanupLegacySettings() end)
     if self.ui and self.ui.menu
             and type(self.ui.menu.registerToMainMenu) == "function" then
@@ -2224,6 +2319,31 @@ function PluginUpdater:init()
     if not ok then
         logger.warn("PluginUpdater: scheduleAutoCheck failed", err)
     end
+    -- 読書中に保留した自動確認の結果があれば、ファイルブラウザへ
+    -- 戻ったここで表示を試みる (少し遅らせて再確認する)。
+    if self.ui and self.ui.file_chooser and not self.ui.document then
+        flush_deferred_show(true)
+    end
+end
+
+function PluginUpdater:onReaderReady()
+    reading_state.instance = self
+    reading_state.reading = true
+    if self.ui and self.ui.document and self.ui.document.file then
+        reading_state.open_path = self.ui.document.file
+    end
+end
+
+function PluginUpdater:onCloseDocument()
+    reading_state.reading = false
+    local file = self.ui and self.ui.document
+        and self.ui.document.file
+    if file and reading_state.open_path == file then
+        reading_state.open_path = nil
+    end
+    -- 本を閉じた後、少し遅らせて保留表示を出す。次の本を
+    -- 開いていたら表示直前の再確認で保留が続く。
+    flush_deferred_show(false)
 end
 
 function PluginUpdater:addToMainMenu(menu_items)
@@ -2602,6 +2722,9 @@ function PluginUpdater:runAutoCheck()
     -- 手動実行に追い越されたら、待機・取得を止めてロックを返す。
     -- 記録はしない (手動確認が成功すればそちらで記録される)。
     cancel_auto_check = function()
+        -- 手動実行が追い越したら、読書中に保留した自動確認の
+        -- 結果も古くなるため出さない (手動側の表示で足りる)。
+        clear_deferred_show()
         if not auto_check_state.active then return end
         cancelled = true
         if wait_handle then wait_handle.abort() end
@@ -2664,10 +2787,14 @@ function PluginUpdater:runAutoCheck()
                         for _, entry in ipairs(new_plugins) do
                             names[#names + 1] = "・" .. entry.fullname
                         end
-                        showInfo("新しい自作プラグインがあります:\n"
+                        local text = "新しい自作プラグインがあります:\n"
                             .. table.concat(names, "\n")
                             .. "\n入れる場合はツール→「自作プラグインの更新」"
-                            .. "→「更新を確認する」から選んでください。", 8)
+                            .. "→「更新を確認する」から選んでください。"
+                        -- 読書中は出さず、本を閉じた後に表示する。
+                        defer_until_not_reading(function()
+                            showInfo(text, 8)
+                        end)
                     end
                     return
                 end
@@ -2695,18 +2822,25 @@ function PluginUpdater:runAutoCheck()
                 lines[#lines + 1] = ""
                 lines[#lines + 1] = "更新前にバックアップを取ります。"
                 lines[#lines + 1] = "更新後はKOReaderの再起動が必要です。"
-                UIManager:show(ConfirmBox:new{
-                    text = table.concat(lines, "\n"),
-                    ok_text = "まとめて更新",
-                    cancel_text = "あとで",
-                    ok_callback = function()
-                        local to_install = {}
-                        for _, update in ipairs(updates) do
-                            to_install[#to_install + 1] = update.entry
-                        end
-                        self:runInstall(to_install, source)
-                    end,
-                })
+                local text = table.concat(lines, "\n")
+                -- 読書中は出さず、本を閉じた後に表示する。
+                -- 保留後に表示された場合、更新実行は最新の
+                -- インスタンス (ファイルブラウザ側) で行う。
+                defer_until_not_reading(function()
+                    UIManager:show(ConfirmBox:new{
+                        text = text,
+                        ok_text = "まとめて更新",
+                        cancel_text = "あとで",
+                        ok_callback = function()
+                            local to_install = {}
+                            for _, update in ipairs(updates) do
+                                to_install[#to_install + 1] = update.entry
+                            end
+                            local inst = reading_state.instance or self
+                            inst:runInstall(to_install, source)
+                        end,
+                    })
+                end)
             end)
             if not ok_cb then
                 logger.warn("PluginUpdater: auto check error:",
@@ -3118,6 +3252,12 @@ PluginUpdater._test = {
     defer = defer,
     insert_into_tools = insert_into_tools,
     is_running = function() return run_state.running end,
+    reading_state = reading_state,
+    is_reading = is_reading,
+    defer_until_not_reading = defer_until_not_reading,
+    flush_deferred_show = flush_deferred_show,
+    clear_deferred_show = clear_deferred_show,
+    deferred_show_delay_seconds = DEFERRED_SHOW_DELAY_SECONDS,
 }
 
 return PluginUpdater

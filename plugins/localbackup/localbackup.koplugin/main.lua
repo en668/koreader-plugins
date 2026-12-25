@@ -26,9 +26,12 @@ Wi-Fi同期機能も内蔵する (旧 lansync.koplugin を統合)。
   - 対象収集とzip作成は段階的に進め、合間にUIへ制御を戻す。
     自動バックアップ時は手動時よりスライスを短く・間隔を広くして
     起動直後の占有率を下げる (手動時の速さは変えない)。
-    進捗表示をタップすると中止でき、中止・失敗時は作成中の
-    一時ファイルを消す。途中で落ちて残った一時ファイルは、
-    次回起動時や次回バックアップ時に掃除する。
+    手動時は進捗表示をタップすると中止でき、中止・失敗時は
+    作成中の一時ファイルを消す。自動バックアップは進捗表示も
+    入力ロックも出さず、完了通知と定期リマインダーは読書中なら
+    本を閉じた後まで保留して読書を中断しない。途中で落ちて
+    残った一時ファイルは、次回起動時や次回バックアップ時に
+    掃除する。
   - zip作成・展開はKOReader公式の ffi/archiver
     (Archiver.Writer / Reader、2025.08以降) を使う。
     古いKOReaderでは ffi/zipwriter (作成) と
@@ -302,6 +305,68 @@ local function showInfo(text, timeout)
         text = text,
         timeout = timeout or 4,
     })
+end
+
+----------------------------------------------------------------------
+-- 読書中判定と通知の保留
+--
+-- プラグインはファイルブラウザ側と読書画面側で別インスタンスに
+-- なるため、読書中かどうかはモジュール共有フラグで持つ
+-- (init で ui.document があれば読書中、onReaderReady で true、
+-- onCloseDocument で false)。自動処理の通知・確認は読書中に
+-- 出さず保留し、本を閉じた数秒後に、読書中でないことを
+-- 再確認してから表示する (次の本を開いていたらさらに保留)。
+-- scheduleIn が使えない場合は保留したまま、次回の
+-- onCloseDocument / init (ファイルブラウザ側) で表示を試みる。
+----------------------------------------------------------------------
+
+local reading_state = { reading = false, pending = {}, generation = 0 }
+
+local function is_reading()
+    return reading_state.reading == true
+end
+
+local function flush_pending_notices()
+    while #reading_state.pending > 0 and not is_reading() do
+        local fn = table.remove(reading_state.pending, 1)
+        local ok, err = pcall(fn)
+        if not ok then
+            logger.warn("LocalBackup: deferred notice failed", err)
+        end
+    end
+    return #reading_state.pending
+end
+
+local function schedule_pending_flush(delay)
+    if #reading_state.pending == 0 or is_reading() then return end
+    if UIManager.scheduleIn then
+        reading_state.generation = reading_state.generation + 1
+        local generation = reading_state.generation
+        local ok = pcall(UIManager.scheduleIn, UIManager,
+            delay or 3, function()
+                -- 後から張り直した予約があればそちらに任せる
+                -- (本を閉じてすぐ次の本を開き、また閉じた場合等)
+                if generation ~= reading_state.generation then
+                    return
+                end
+                flush_pending_notices()
+            end)
+        if ok then return end
+    end
+    -- scheduleIn が無い/失敗した場合は、この呼び出し
+    -- (onCloseDocument / ファイルブラウザ側 init) で直接試みる
+    flush_pending_notices()
+end
+
+-- 読書中なら保留し、そうでなければすぐ実行する。
+-- 戻り値: すぐ実行したら true、保留したら false。
+local function defer_until_not_reading(fn)
+    if is_reading() then
+        reading_state.pending[#reading_state.pending + 1] = fn
+        return false
+    end
+    fn()
+    return true
 end
 
 local function shallow_copy(t)
@@ -1346,12 +1411,19 @@ end
 -- maybe_yield() の区切りでUIへ制御を戻す。画面タップで中止を
 -- 要求でき、work 側は区切りで中止を受け取って後片付けする。
 -- done(result, err, cancelled)。err == "cancelled" の場合は
--- cancelled が true になる。opts.auto のときだけ自動用ペース
--- (短いスライス・広い間隔・進捗再描画も控えめ) で進める。
+-- cancelled が true になる。opts.auto のときは自動用ペース
+-- (短いスライス・広い間隔) で進め、進捗ダイアログも入力
+-- シールドも出さない (読書中のタップで中止されたりページ送り
+-- が塞がれたりしない)。自動実行が「すでに実行中」で始まれ
+-- ない場合もポップアップは出さない。手動実行の進捗・中止・
+-- 実行中通知は従来どおり。
 function LocalBackup:runWithProgress(title, work, done, opts)
+    local silent = opts and opts.auto and true or false
     if self._running or backup_job_state.running then
-        showInfo("すでに実行中です。", 3)
-        return
+        if not silent then
+            showInfo("すでに実行中です。", 3)
+        end
+        return false
     end
     self._running = true
     backup_job_state.running = true
@@ -1361,13 +1433,19 @@ function LocalBackup:runWithProgress(title, work, done, opts)
     local function request_cancel()
         if finished or cancelled then return end
         cancelled = true
-        self:showProgress("中止しています…", true)
+        if not silent then
+            self:showProgress("中止しています…", true)
+        end
     end
-    self:showInputShield(request_cancel)
-    self:showProgress(title, true)
+    if not silent then
+        self:showInputShield(request_cancel)
+        self:showProgress(title, true)
+    end
     local co = coroutine.create(function()
         return work(function(label, force)
-            self:showProgress(label, force)
+            if not silent then
+                self:showProgress(label, force)
+            end
         end)
     end)
     local function finish(result, err)
@@ -1416,6 +1494,7 @@ function LocalBackup:runWithProgress(title, work, done, opts)
         end
     end
     defer(step)
+    return true
 end
 
 ----------------------------------------------------------------------
@@ -4799,7 +4878,11 @@ end
 -- リマインダー
 ----------------------------------------------------------------------
 
+-- リマインダーが保留中かどうか (保留中に何度も積まないため)
+local reminder_pending = false
+
 function LocalBackup:checkReminder()
+    if reminder_pending then return end
     -- 自動バックアップがオンなら自動で取るため知らせない
     if self:autoDailyEnabled() then return end
     local days = self:reminderDays()
@@ -4811,17 +4894,43 @@ function LocalBackup:checkReminder()
     if G_reader_settings:readSetting(SETTING_LAST_REMIND) == today then
         return
     end
-    G_reader_settings:saveSetting(SETTING_LAST_REMIND, today)
-    UIManager:show(ConfirmBox:new{
-        text = string.format(
-            "前回のバックアップから%d日以上経っています。\n"
-            .. "今すぐバックアップしますか？", days),
-        ok_text = "今すぐバックアップ",
-        cancel_text = "後で",
-        ok_callback = function()
-            self:confirmAndBackup()
-        end,
-    })
+    -- 読書中は出さず、本を閉じた後に表示する。その日の
+    -- 通知済み記録は、実際に表示した時に付ける (保留中に
+    -- バックアップが済んだ・設定が変わった場合は出さない)。
+    reminder_pending = true
+    defer_until_not_reading(function()
+        reminder_pending = false
+        if self:autoDailyEnabled() then return end
+        local current_days = self:reminderDays()
+        if current_days <= 0 then return end
+        local current_last = tonumber(
+            G_reader_settings:readSetting(SETTING_LAST_BACKUP))
+        if not reminder_due(current_last, os.time(),
+                current_days) then
+            return
+        end
+        local shown_day = os.date("%Y-%m-%d")
+        if G_reader_settings:readSetting(SETTING_LAST_REMIND)
+                == shown_day then
+            return
+        end
+        local ok = pcall(function()
+            UIManager:show(ConfirmBox:new{
+                text = string.format(
+                    "前回のバックアップから%d日以上経っています。\n"
+                    .. "今すぐバックアップしますか？", current_days),
+                ok_text = "今すぐバックアップ",
+                cancel_text = "後で",
+                ok_callback = function()
+                    self:confirmAndBackup()
+                end,
+            })
+        end)
+        if ok then
+            G_reader_settings:saveSetting(
+                SETTING_LAST_REMIND, shown_day)
+        end
+    end)
 end
 
 ----------------------------------------------------------------------
@@ -4907,7 +5016,10 @@ function LocalBackup:runAutoBackup()
                     "\n古いバックアップを%d件削除しました。",
                     result.deleted)
             end
-            showInfo(text, 4)
+            -- 読書中なら完了通知は本を閉じた後まで保留する
+            defer_until_not_reading(function()
+                showInfo(text, 4)
+            end)
         end, { auto = true })
 end
 
@@ -4916,6 +5028,13 @@ end
 ----------------------------------------------------------------------
 
 function LocalBackup:init()
+    if self.ui and self.ui.document then
+        reading_state.reading = true
+    else
+        -- ファイルブラウザ側の init。保留中の通知があれば
+        -- 表示を試みる (読書中フラグが立っていれば出さない)
+        schedule_pending_flush()
+    end
     if self.ui and self.ui.menu
             and type(self.ui.menu.registerToMainMenu) == "function" then
         local ok, err = pcall(self.ui.menu.registerToMainMenu,
@@ -4949,6 +5068,15 @@ function LocalBackup:init()
     if not ok_auto then
         logger.warn("LocalBackup: scheduleAutoBackup failed", err_auto)
     end
+end
+
+function LocalBackup:onReaderReady()
+    reading_state.reading = true
+end
+
+function LocalBackup:onCloseDocument()
+    reading_state.reading = false
+    schedule_pending_flush()
 end
 
 function LocalBackup:addToMainMenu(menu_items)
@@ -5142,6 +5270,18 @@ LocalBackup._test = {
     default_auto_daily = DEFAULT_AUTO_DAILY,
     pacing_manual = PACING_MANUAL,
     pacing_auto = PACING_AUTO,
+    reading = {
+        is_reading = is_reading,
+        defer_until_not_reading = defer_until_not_reading,
+        flush_pending_notices = flush_pending_notices,
+        schedule_pending_flush = schedule_pending_flush,
+        pending_count = function()
+            return #reading_state.pending
+        end,
+        set_reading = function(on)
+            reading_state.reading = on and true or false
+        end,
+    },
     lastread_rel = "settings/fixepubdates_lastread.lua",
     safe_relpath = safe_relpath,
     format_size = format_size,

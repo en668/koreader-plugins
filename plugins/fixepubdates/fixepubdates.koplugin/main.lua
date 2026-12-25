@@ -38,7 +38,9 @@ percent_finished を直す。読書位置そのものは動かさない。本を
 失敗しても本体表示のままになる。数え方を変えて古いキャッシュを
 捨てた場合は、起動後に自動で数え直しの走査を走らせる
 （読書中は延期し、低負荷のバックグラウンド処理として
-操作を妨げずに進め、完了時だけ知らせる）。
+操作を妨げずに進める。完了通知や起動時チェックの結果・
+修正確認は、読書中なら本を閉じた後まで保留して読書を
+中断しない）。
 
 あわせて、本のフォルダに残る余計なキャッシュ・残骸・同期
 コンフリクトを、確認してから消す掃除もできる。書籍設定本体
@@ -154,7 +156,78 @@ local lastread_collate_diag = "未適用"
 local lastread_sort_cache = nil
 local lastread_sort_cache_at = 0
 
+----------------------------------------------------------------------
+-- 読書中判定と通知の保留
+--
+-- プラグインはファイルブラウザ側と読書画面側で別インスタンスに
+-- なるため、読書中かどうかはモジュール共有フラグで持つ
+-- (init で ui.document があれば読書中、onReaderReady で true、
+-- onCloseDocument で false)。ファイルブラウザ側インスタンスの
+-- self.ui.document では読書中を判定できない。自動処理の結果・
+-- 修正確認・完了通知は読書中に出さず保留し、本を閉じた数秒後に、
+-- 読書中でないことを再確認してから表示する (次の本を開いて
+-- いたらさらに保留)。scheduleIn が使えない場合は保留したまま、
+-- 次回の onCloseDocument / init (ファイルブラウザ側) で表示を
+-- 試みる。手動走査・掃除の進捗・確認・結果は従来どおり。
+----------------------------------------------------------------------
+
+local reading_state = { reading = false, pending = {}, generation = 0 }
+
+local function is_reading()
+    return reading_state.reading == true
+end
+
+local function flush_pending_notices()
+    while #reading_state.pending > 0 and not is_reading() do
+        local fn = table.remove(reading_state.pending, 1)
+        local ok, err = pcall(fn)
+        if not ok then
+            logger.warn("FixEpubDates: deferred notice failed", err)
+        end
+    end
+    return #reading_state.pending
+end
+
+local function schedule_pending_flush(delay)
+    if #reading_state.pending == 0 or is_reading() then return end
+    if UIManager.scheduleIn then
+        reading_state.generation = reading_state.generation + 1
+        local generation = reading_state.generation
+        local ok = pcall(UIManager.scheduleIn, UIManager,
+            delay or 3, function()
+                -- 後から張り直した予約があればそちらに任せる
+                -- (本を閉じてすぐ次の本を開き、また閉じた場合等)
+                if generation ~= reading_state.generation then
+                    return
+                end
+                flush_pending_notices()
+            end)
+        if ok then return end
+    end
+    -- scheduleIn が無い/失敗した場合は、この呼び出し
+    -- (onCloseDocument / ファイルブラウザ側 init) で直接試みる
+    flush_pending_notices()
+end
+
+-- 読書中なら保留し、そうでなければすぐ実行する。
+-- 戻り値: すぐ実行したら true、保留したら false。
+local function defer_until_not_reading(fn)
+    if is_reading() then
+        reading_state.pending[#reading_state.pending + 1] = fn
+        return false
+    end
+    fn()
+    return true
+end
+
 function FixEpubDates:init()
+    if self.ui and self.ui.document then
+        reading_state.reading = true
+    else
+        -- ファイルブラウザ側の init。保留中の通知があれば
+        -- 表示を試みる (読書中フラグが立っていれば出さない)
+        schedule_pending_flush()
+    end
     self.ui.menu:registerToMainMenu(self)
     -- ファイルブラウザの並び順に「読書履歴順」を追加する。
     self:installLastReadCollate()
@@ -186,6 +259,7 @@ function FixEpubDates:onFileManagerReady()
 end
 
 function FixEpubDates:onReaderReady()
+    reading_state.reading = true
     self:installProgressDisplayPatch()
     -- 最後に読んだ日を随時記録する (読みを邪魔しないよう
     -- 保存は少し遅らせてまとめる)。
@@ -195,6 +269,8 @@ end
 function FixEpubDates:onCloseDocument()
     -- 閉じた時点を最後に読んだ日時として確定し、すぐ保存する。
     pcall(function() self:recordLastReadNow(true) end)
+    reading_state.reading = false
+    schedule_pending_flush()
 end
 
 -- 本体に FileManagerReady イベントは無いため、実際に飛んでくる
@@ -959,11 +1035,15 @@ local ProgressReporter = {}
 ProgressReporter.__index = ProgressReporter
 
 -- total が nil の場合は件数だけを表示する (履歴Pullなど総数不明時)
-function ProgressReporter:new(title, total, unit)
+-- silent のときはダイアログを一切出さない (自動修正の修正
+-- フェーズ等、読書を中断しないバックグラウンド処理用。
+-- 件数の記録だけ進み、結果は完了通知で知らせる)。
+function ProgressReporter:new(title, total, unit, silent)
     local self = setmetatable({
         title = title, total = total, unit = unit or "冊",
         done = 0, dialog = nil, last_shown = 0,
         cancelable = false, on_render = nil,
+        silent = silent and true or false,
     }, ProgressReporter)
     self.detail = nil
     self.started_at = now_seconds()
@@ -996,6 +1076,7 @@ function ProgressReporter:text()
 end
 
 function ProgressReporter:render(force)
+    if self.silent then return end
     local now = now_seconds()
     -- 再描画を抑えるため、InfoMessage 方式は0.5秒に1回まで。
     -- ただし最初と最後 (done == total) は必ず表示する。
@@ -4914,7 +4995,17 @@ local function make_scan_job(self, opts)
             end
         end)
         if text and note then text = text .. note end
-        if text then pcall(showInfo, text) end
+        if text then
+            if opts.defer_result_if_reading then
+                -- 起動時チェック・話数数え直し等の自動処理の
+                -- 結果は、読書中なら本を閉じた後まで保留する
+                defer_until_not_reading(function()
+                    pcall(showInfo, text)
+                end)
+            else
+                pcall(showInfo, text)
+            end
+        end
     end
     job.finish = finish
     scheduler = make_step_scheduler(function()
@@ -5114,6 +5205,10 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             end
         end,
         after_release = function() self._hash_cache = nil end,
+        -- 自動処理 (quiet_scan) の結果表示は読書中なら保留する。
+        -- 手動走査の結果は従来どおりすぐ出す。
+        defer_result_if_reading = opts.quiet_scan
+            or opts.episode_recount or opts.startup or false,
         on_finish_ui = function()
             if not opts.quiet_scan or opts.episode_recount then
                 -- 走査で増えた話数キャッシュを既存の一覧へ反映する
@@ -5296,12 +5391,23 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             or GAP_SECONDS
         local total_fix = #abnormal + #lastread_candidates
             + #progress_candidates
+        -- 自動修正 (auto_fix) の修正フェーズは、quiet_scan 時は
+        -- 進捗ダイアログも入力シールドも出さない (読書中の
+        -- タップで中止されたりページ送りが塞がれたりしない)。
+        -- 起動時チェックの確認画面でユーザーが「修正する」を
+        -- 選んだ場合 (auto_fix でない) は従来どおり表示する。
+        local silent_fix = opts.auto_fix and opts.quiet_scan
+            and true or false
         local progress = ProgressReporter:new(
-            "日時と進捗を修正中…", total_fix, "冊")
-        progress.cancelable = true
-        progress.on_render = function() self:raiseInputShield() end
-        self:showInputShield(request_cancel)
-        self:raiseInputShield()
+            "日時と進捗を修正中…", total_fix, "冊", silent_fix)
+        progress.cancelable = not silent_fix
+        if not silent_fix then
+            progress.on_render = function()
+                self:raiseInputShield()
+            end
+            self:showInputShield(request_cancel)
+            self:raiseInputShield()
+        end
         local index = 1
         local fixed_recorded, fixed_now, failed = 0, 0, 0
         local progress_fixed, progress_fix_failed = 0, {}
@@ -5535,14 +5641,11 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
                     "※ 件数が多いため途中で打ち切りました。"
                     .. "残りは次回起動時にまた自動で数え直します。")
             end
-            -- バックグラウンド処理中に読書を始めていたら、
-            -- 完了通知で邪魔しない
-            if self.ui and self.ui.document
-                    and self.ui.document.file then
-                finish(nil)
-            else
-                finish(table.concat(done_lines, "\n"))
-            end
+            -- 完了通知は消さず、読書中なら本を閉じた後まで
+            -- 保留する (finish 側がモジュール共有の読書中
+            -- フラグで判定する。ファイルブラウザ側インスタンス
+            -- の self.ui.document では判定できない)。
+            finish(table.concat(done_lines, "\n"))
             return
         end
         if opts.startup and fixable == 0 then
@@ -5550,7 +5653,9 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
             return
         end
         if opts.auto_fix and fixable > 0 then
-            self:showInputShield(request_cancel)
+            if not opts.quiet_scan then
+                self:showInputShield(request_cancel)
+            end
             scheduler:schedule(guard(fixPhase), GAP_SECONDS_QUIET,
                 "修正")
             return
@@ -5581,50 +5686,62 @@ function FixEpubDates:runDateFix(fix_mode, roots, opts)
         end
         -- 修正はファイル日時を変えるため、結果を見せて改めて確認する。
         -- 確認待ちの間は共通ロックを解放し、他を待たせない。
+        -- 起動時チェック (quiet_scan) の確認は、読書中なら
+        -- 本を閉じた後まで保留する (dismissable = false の
+        -- 確認画面で読書を中断しない)。手動走査の確認は
+        -- 従来どおりすぐ出す。保留中も scheduler.waiting の
+        -- ままなのでウォッチドッグの停滞判定にはならない。
         release_serial_lock()
         self:hideInputShield()
         job.stage = "修正の確認待ち"
         scheduler.waiting = true
         scheduler:touch(job.stage, { scanned = scanned })
-        UIManager:show(ConfirmBox:new{
-            dismissable = false,
-            text = (opts.startup
-                    and "起動時チェックで直すものが見つかりました。\n\n" or "")
-                .. table.concat(lines, "\n") .. "\n\n"
-                .. "まとめて修正しますか？\n"
-                .. "日時は記録した日時へ（記録が無い本は現在時刻へ）、\n"
-                .. "最後に読んだ日は記録した日時へ、\n"
-                .. "進捗は読書位置から再計算した値へ直します。\n"
-                .. "本文や読書位置には影響しません。\n"
-                .. "※ 日時を変えると同期アプリが「更新された」と\n"
-                .. "　 判断して再同期する場合があります。\n"
-                .. "修正中は画面タップで中止できます。",
-            ok_text = "修正する",
-            cancel_text = "中止",
-            other_buttons = { {
-                {
-                    text = "検出のみで終了",
-                    callback = function()
-                        scheduler.waiting = false
-                        finish(table.concat(lines, "\n")
-                            .. "\n\n検出のみのため、修正はしていません。"
-                            .. (do_dates
-                                and "\n正常な日時の記録は更新しました。"
-                                or ""))
-                    end,
-                },
-            } },
-            ok_callback = guard(function()
-                scheduler.waiting = false
-                try_acquire_serial_lock()
-                self:showInputShield(request_cancel)
-                scheduler:schedule(guard(fixPhase), GAP_SECONDS, "修正")
-            end),
-            cancel_callback = function()
-                scheduler.waiting = false
-                finish("中止しました。修正はしていません。", "cancelled")
-            end,
-        })
+        local function show_fix_confirm()
+            UIManager:show(ConfirmBox:new{
+                dismissable = false,
+                text = (opts.startup
+                        and "起動時チェックで直すものが見つかりました。\n\n" or "")
+                    .. table.concat(lines, "\n") .. "\n\n"
+                    .. "まとめて修正しますか？\n"
+                    .. "日時は記録した日時へ（記録が無い本は現在時刻へ）、\n"
+                    .. "最後に読んだ日は記録した日時へ、\n"
+                    .. "進捗は読書位置から再計算した値へ直します。\n"
+                    .. "本文や読書位置には影響しません。\n"
+                    .. "※ 日時を変えると同期アプリが「更新された」と\n"
+                    .. "　 判断して再同期する場合があります。\n"
+                    .. "修正中は画面タップで中止できます。",
+                ok_text = "修正する",
+                cancel_text = "中止",
+                other_buttons = { {
+                    {
+                        text = "検出のみで終了",
+                        callback = function()
+                            scheduler.waiting = false
+                            finish(table.concat(lines, "\n")
+                                .. "\n\n検出のみのため、修正はしていません。"
+                                .. (do_dates
+                                    and "\n正常な日時の記録は更新しました。"
+                                    or ""))
+                        end,
+                    },
+                } },
+                ok_callback = guard(function()
+                    scheduler.waiting = false
+                    try_acquire_serial_lock()
+                    self:showInputShield(request_cancel)
+                    scheduler:schedule(guard(fixPhase), GAP_SECONDS, "修正")
+                end),
+                cancel_callback = function()
+                    scheduler.waiting = false
+                    finish("中止しました。修正はしていません。", "cancelled")
+                end,
+            })
+        end
+        if opts.quiet_scan or opts.startup then
+            defer_until_not_reading(show_fix_confirm)
+        else
+            show_fix_confirm()
+        end
     end
 
     local progress
@@ -6236,6 +6353,16 @@ FixEpubDates._set_checkpoint = set_checkpoint
 FixEpubDates._cleanup_classify = cleanup_classify
 FixEpubDates._cleanup_conflict_base = cleanup_conflict_base
 FixEpubDates._cleanup_duplicate_base = cleanup_duplicate_base
+FixEpubDates._reading = {
+    is_reading = is_reading,
+    defer_until_not_reading = defer_until_not_reading,
+    flush_pending_notices = flush_pending_notices,
+    schedule_pending_flush = schedule_pending_flush,
+    pending_count = function() return #reading_state.pending end,
+    set_reading = function(on)
+        reading_state.reading = on and true or false
+    end,
+}
 
 function FixEpubDates:confirmCleanup()
     local roots = confirm_roots(self)
@@ -6598,7 +6725,7 @@ end
 -- 起動時処理と重なるため大きく待ち、読書中や他の走査中は
 -- 延期する。走査は進捗ダイアログや入力ロックを出さない
 -- 低負荷のバックグラウンド処理として進め、完了時だけ知らせる
--- (読書中なら完了通知も出さない)。途中で終了した分は
+-- (読書中なら完了通知は本を閉じた後まで保留する)。途中で終了した分は
 -- 次回起動時にまた自動で数え直す。
 function FixEpubDates:maybeAutoEpisodeRecount(delay, force_schedule)
     if episode_recount_scheduled or episode_recount_waiting
@@ -6632,7 +6759,11 @@ function FixEpubDates:tryAutoEpisodeRecount()
     end
     -- 読書中は邪魔しない。ファイルブラウザへ戻った時
     -- (onPathChanged) か、1分ごとの再確認で走らせる。
-    if self.ui and self.ui.document and self.ui.document.file then
+    -- 判定はモジュール共有フラグを使う (このインスタンスが
+    -- ファイルブラウザ側でも読書中を検出できるように)。
+    if is_reading()
+            or (self.ui and self.ui.document
+                and self.ui.document.file) then
         self:maybeAutoEpisodeRecount(60, true)
         return
     end
@@ -6652,6 +6783,7 @@ function FixEpubDates:tryAutoEpisodeRecount()
         episode_recount_waiting = false
         if episode_recount_cancelled then return false end
         if self._running or date_fix_running
+                or is_reading()
                 or (self.ui and self.ui.document
                     and self.ui.document.file) then
             self:maybeAutoEpisodeRecount(60, true)

@@ -143,6 +143,13 @@ local START_WITH_AUTHORS = "booksearch_authors"
 -- 起動画面としての著者一覧は1回の起動で1度だけ表示する
 -- (本を閉じてファイルブラウザへ戻るたびに出さない)。
 local startup_authors_done = false
+-- 読書中かどうか (モジュール共有)。ファイルブラウザ側と読書画面側で
+-- 別インスタンスになるため、インスタンス変数ではなくここに置く。
+-- 自動表示 (起動時の著者一覧の遅延表示) が読書中に割り込まないよう、
+-- 表示直前にこれを見て保留する。更新は init (ファイルブラウザなら
+-- 読書中でない、それ以外は読書中)、onReaderReady (読書中)、
+-- onCloseDocument (読書中でない)。
+local is_reading = false
 
 -- 壁時計 (秒)。socket が無い環境では os.clock で代替する。
 local function now_seconds()
@@ -178,6 +185,30 @@ local function defer_after(seconds, fn)
     -- scheduleIn が使えない場合は次の描画タイミングへ回す。
     -- それも失敗したら同期実行せず、ログだけ残す。
     return defer(fn)
+end
+
+-- 自動表示用: 読書中なら表示を保留し、数秒ごとに読書中でないか
+-- 再確認してから表示する (本を閉じた後に表示される)。読書を
+-- 中断しないための保留で、手動操作への応答には使わない。
+-- (読書中判定は init / onReaderReady / onCloseDocument で更新する)
+-- scheduleIn が無い環境では次の描画タイミングで回し続けて
+-- 空転するため、その場合は表示を諦めてログだけ残す。
+local function show_when_not_reading(fn)
+    if not is_reading then
+        fn()
+        return
+    end
+    if not UIManager.scheduleIn then
+        logger.warn("BookSearch: deferred display dropped"
+            .. " (scheduleIn unavailable while reading)")
+        return
+    end
+    if not defer_after(3, function()
+            show_when_not_reading(fn)
+        end) then
+        logger.warn("BookSearch: deferred display could not"
+            .. " be rescheduled")
+    end
 end
 
 -- 入口は上部メニューの🔎 (検索) タブの一番上に置く。
@@ -375,6 +406,16 @@ pcall(hook_start_with_menu)
 local safe_call
 
 function BookSearch:init()
+    -- 読書中フラグの更新。プラグインの init が呼ばれる画面は
+    -- ファイルブラウザ (addFileDialogButtons がある) と読書画面
+    -- だけなので、後者では ui.document がまだ無くても読書中とする
+    -- (本を開く途中の遅延表示の割り込みも防ぐ)。
+    if self.ui
+            and type(self.ui.addFileDialogButtons) == "function" then
+        is_reading = false
+    elseif self.ui then
+        is_reading = true
+    end
     pcall(function() self:installEndOfBookDialogPatch() end)
     pcall(ensure_default_orders)
     pcall(hook_menu_sorter)
@@ -2715,6 +2756,9 @@ function BookSearch:showStartupAuthorsIfSelected()
     -- するまで少し遅らせる (表示自体は従来通り)。予約に失敗
     -- したら表示しない (同期実行へは戻さない)。
     defer_after(0.5, function()
+        -- 遅延の間に本を開いて読書中になっていたら、著者一覧を
+        -- 読書画面へ割り込ませず、本を閉じた後に表示する。
+        show_when_not_reading(function()
         safe_call(function()
             if not essential_ok() then return end
             local ok, index = pcall(function()
@@ -2734,6 +2778,7 @@ function BookSearch:showStartupAuthorsIfSelected()
             if #groups == 0 then return end
             self:showAuthors(1, false, { min_books = 2 })
         end, "起動時の著者一覧の表示")
+        end)
     end)
 end
 
@@ -4036,12 +4081,17 @@ local function end_of_book_too_soon(current_path)
 end
 
 function BookSearch:onReaderReady()
+    is_reading = true
     local path = self.ui and self.ui.document
         and self.ui.document.file
     if type(path) == "string" then
         reader_ready_path = path
         reader_ready_at = now_seconds()
     end
+end
+
+function BookSearch:onCloseDocument()
+    is_reading = false
 end
 
 local function get_upvalue(func, wanted)
